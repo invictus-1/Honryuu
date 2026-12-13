@@ -504,7 +504,14 @@ function lookAt(found) {
   refresh();
 }
 
+let linkBox = null;
 function magnet(start = "") {
+  // One window for all of them, however many a website sends.
+  if (linkBox) {
+    const had = linkBox.value.split(/\s+/).filter(Boolean);
+    linkBox.value = [...had, ...start.split(/\s+/).filter(l => l && !had.includes(l))].join("\n");
+    return;
+  }
   const link = h("textarea", { autofocus: true, spellcheck: false, placeholder: "magnet:?xt=urn:btih:…", value: start, "aria-label": "Magnet links" });
   const wrong = h("p.wrong", { role: "alert" }), later = h("input", { type: "checkbox" }), go = h("button.go", {}, "Add");
   box(close => {
@@ -528,7 +535,27 @@ function magnet(start = "") {
       h("div.inside", {}, link, wrong, h("label.check", {}, later, "Add it paused")),
       h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Cancel"), go),
     ];
-  });
+  }, { onclose: () => { linkBox = null; } });
+  linkBox = link;
+}
+
+/** What Windows opened with Honryuu: a torrent file, or a magnet link on a website. */
+let fetching = false, moreOpened = false;
+async function opened() {
+  if ($("app").hidden) return; // the first start asks its questions first
+  if (fetching) { moreOpened = true; return; }
+  fetching = true;
+  do {
+    moreOpened = false;
+    // Several files come one by one. This way they end up in one window.
+    await new Promise(ok => setTimeout(ok, 300));
+    try {
+      const o = await invoke("opened");
+      looked(o.torrents);
+      if (o.links.length) magnet(o.links.join("\n"));
+    } catch (e) { bad(e); }
+  } while (moreOpened);
+  fetching = false;
 }
 
 // ---------- details ----------
@@ -766,9 +793,36 @@ function clock(c, k) {
   });
   return i;
 }
+/** The switch for Windows, and what's still missing after it. */
+function opening(o) {
+  const b = h("button.switch", { role: "switch", "aria-label": "Open torrent files and magnet links" });
+  const left = h("small"), choose = h("button.plain", { onclick: () => invoke("opens_choose").catch(bad) }, "Choose in Windows");
+  const all = h("div", {}, set("Open torrent files and magnet links", "A double click on a torrent file, or a magnet link on a website, comes to Honryuu. It still asks before it adds anything.", b), h("div.set", {}, h("span", {}, left), h("div.put", {}, choose)));
+  const draw = () => {
+    b.setAttribute("aria-checked", o.on);
+    all.lastChild.hidden = !o.on;
+    choose.hidden = o.torrents && o.magnets;
+    text(left, o.torrents && o.magnets ? "Windows opens both with Honryuu." : o.torrents ? "Torrent files open with Honryuu. Magnet links still go to another program: choose Honryuu for them too." : o.magnets ? "Magnet links open with Honryuu. Torrent files still go to another program: choose Honryuu for them too." : "One more step, and only you can do it: choose Honryuu for both on Windows' own page.");
+  };
+  const look = async () => { try { o = await invoke("opens_state"); draw(); } catch (e) { bad(e); } };
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try {
+      await invoke("opens_set", { on: !o.on });
+      if (!o.on) await invoke("opens_choose");
+    } catch (e) { bad(e); }
+    b.disabled = false;
+    await look();
+  });
+  // Back from Windows' page: what did they choose?
+  const back = () => { if (all.isConnected) look(); else removeEventListener("focus", back); };
+  addEventListener("focus", back);
+  draw();
+  return all;
+}
 async function settings() {
-  let c;
-  try { c = await invoke("settings"); } catch (e) { bad(e); return; }
+  let c, o;
+  try { [c, o] = await Promise.all([invoke("settings"), invoke("opens_state")]); } catch (e) { bad(e); return; }
   const plan = h("div", {}, set("From", null, clock(c, "slow_from"), "to", clock(c, "slow_to")), set("On these days", null, h("div.days", {}, [1, 2, 3, 4, 5, 6, 0].map(d => {
     const name = new Date(2024, 8, 1 + d).toLocaleDateString([], { weekday: "long" }), b = h("button", { "aria-label": name, title: name, "aria-pressed": String(!!(c.slow_days >> d & 1)) }, name.slice(0, 2));
     b.addEventListener("click", () => {
@@ -799,6 +853,8 @@ async function settings() {
       set("Sharing at the same time", null, field(c, "active_seeds", { max: 200 })),
       set("Stop sharing after", "Of the torrent's own size. 100% gives back as much as you took, 0 never stops.", field(c, "stop_percent", { max: 1000000 }), "%"),
       set("Or after", "0 never stops.", field(c, "stop_minutes", { max: 100000, times: 60 }), "hours"),
+      o.can && h("h3", {}, "Opening"),
+      o.can && opening(o),
       h("h3", {}, "From another app"),
       set("Move in from qBittorrent", "With folders, progress and labels. You choose which.", h("button.plain", { onclick: () => { close(); moveIn(); } }, "Look")),
       h("h3", {}, "Records"),
@@ -900,6 +956,7 @@ function open() {
   ticking = setInterval(() => { if (!document.hidden || ++n % 4 === 0) news(); }, 500);
   list.focus();
   looked([]);
+  opened();
 }
 
 $("b-add").addEventListener("click", pickTorrents);
@@ -936,6 +993,7 @@ listen("hover", ev => {
   $("over").hidden = n < 0 || first;
   text($("o-text"), n > 0 ? `Let go to add ${count(n, "torrent", "torrents")}` : "That isn't a torrent file");
 });
+listen("opened", opened);
 listen("looked", ev => { $("over").hidden = true; looked(ev.payload); });
 
 (async () => {

@@ -18,11 +18,12 @@ use std::time::Duration;
 
 use honryuu::adapters::{self, Fingerprint};
 use honryuu::config::{Config, NUMBERS};
+use honryuu::opens::{self, is_torrent, Opened};
 use honryuu::problem_list::Problem;
 use honryuu::problems::{self, note, Detail};
 use honryuu::records::{Book, Records};
 use honryuu::store;
-use honryuu::supervisor::{book_not_saved, grant_box, tell, Supervisor};
+use honryuu::supervisor::{book_not_saved, grant_box, tell, Supervisor, NOT_YET};
 use honryuu::view::{Act, Command, FileRow, Info, Leaving, Light, Shared, Source};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -43,6 +44,8 @@ struct App {
     moving: move_in::Moving,
     /// The last run ended without closing, and nobody has been told yet.
     crashed: AtomicBool,
+    /// Started with a folder of its own: a test. It never offers itself to Windows.
+    separate: bool,
 }
 
 struct Engine {
@@ -176,7 +179,7 @@ impl App {
                 })
             }
             Err(e) => {
-                if readable && e != NOT_RUNNING && e != NO_ANSWER {
+                if readable && e != NOT_RUNNING && e != NO_ANSWER && e != NOT_YET {
                     once(Problem::TorrentDamaged, Detail::None);
                 }
                 json!({ "file": honryuu::proto::clean(file, 200), "problem": plain(&e) })
@@ -368,6 +371,74 @@ fn add_magnet(app: State<App>, link: String, paused: bool) -> Res<String> {
         return Err("That isn't a magnet link. It starts with \"magnet:?\".".into());
     }
     app.ask(|reply| Command::Add { source: Source::Magnet(link), paused, in_order: false, prio: vec![], reply }).map_err(|e| plain(&e))
+}
+
+// ---------- what Windows opens with us ----------
+
+/// Files and links Windows gave us and the page hasn't fetched yet.
+static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
+
+fn opened_with(args: &[String]) -> opens::Start {
+    let s = opens::read(args);
+    let mut o = lock(&OPENED);
+    for x in &s.opened {
+        if o.len() < 200 && !o.contains(x) {
+            o.push(x.clone());
+        }
+    }
+    s
+}
+
+/// The page asks for them when it's ready to show them. Nothing is added by itself.
+#[tauri::command(async)]
+fn opened(app: State<App>) -> Value {
+    let all = std::mem::take(&mut *lock(&OPENED));
+    let (mut noted, mut links, mut torrents) = (Noted::new(), vec![], vec![]);
+    let since = std::time::Instant::now();
+    for x in all {
+        match x {
+            Opened::Link(l) => links.push(l),
+            // Right after the start the download part isn't there yet.
+            Opened::File(f) => loop {
+                let t = app.look(&f, &mut noted);
+                if t["problem"] != NOT_YET || since.elapsed() > Duration::from_secs(20) {
+                    torrents.push(t);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            },
+        }
+    }
+    json!({ "torrents": torrents, "links": links })
+}
+
+/// Whether Windows may offer Honryuu for torrent files and magnet links, and whether it's chosen.
+#[tauri::command(async)]
+fn opens_state(app: State<App>) -> Value {
+    if app.separate {
+        return json!({ "can": false });
+    }
+    let s = opens::Entries::default().state();
+    json!({ "can": true, "on": s.on, "torrents": s.torrents, "magnets": s.magnets })
+}
+
+#[tauri::command(async)]
+fn opens_set(app: State<App>, on: bool) -> Res<()> {
+    if app.separate {
+        return Err("Only the normal Honryuu can do that.".into());
+    }
+    let e = opens::Entries::default();
+    let r = if on { std::env::current_exe().and_then(|exe| e.add(&exe)) } else { e.remove() };
+    r.map_err(|e| {
+        note(Problem::OpenWith, &e);
+        "Windows didn't accept the change. Try again.".into()
+    })
+}
+
+/// Windows' own page for it. Only the user can choose, and only there.
+#[tauri::command(async)]
+fn opens_choose() -> Res<()> {
+    opens::show_settings().then_some(()).ok_or_else(|| "Windows' settings didn't open. Open them yourself: Apps, Default apps, Honryuu.".into())
 }
 
 // ---------- torrents ----------
@@ -656,27 +727,42 @@ fn leave() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let own_home = args.iter().position(|a| a == "--home").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    // `args()` would give up on a file name that isn't proper Unicode.
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let own_home = opened_with(&args).home;
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
     let _ = std::fs::create_dir_all(&home);
 
+    #[allow(unused_mut)]
+    let mut context = tauri::generate_context!();
+    #[cfg(feature = "testing")]
+    {
+        context.config_mut().identifier += ".test";
+    }
     let mut builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    // A test copy has an identifier of its own, so it never talks to the normal one.
+    if !alone || cfg!(feature = "testing") {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if app.try_state::<App>().is_some_and(|a| a.closing.load(Ordering::SeqCst)) {
+                return;
+            }
+            opened_with(args.get(1..).unwrap_or_default());
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = (w.show(), w.unminimize(), w.set_focus());
+                let _ = w.emit("opened", ());
+            }
+        }));
+    }
     if !alone {
         builder = builder
-            .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = (w.show(), w.unminimize(), w.set_focus());
-                }
-            }))
             .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::all() & !tauri_plugin_window_state::StateFlags::VISIBLE).build());
     }
     builder
         .invoke_handler(tauri::generate_handler![
             #[cfg(feature = "testing")]
             look_at,
-            boot, show, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
+            boot, show, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end
         ])
         .setup(move |app| {
@@ -708,7 +794,19 @@ fn main() {
                 closing: AtomicBool::new(false),
                 moving: Default::default(),
                 crashed: AtomicBool::new(crashed),
+                separate: alone,
             });
+            // Switched on once, and the program has moved since.
+            if !alone {
+                if let Ok(exe) = std::env::current_exe() {
+                    let e = opens::Entries::default();
+                    if e.is_old(&exe) {
+                        if let Err(e) = e.add(&exe) {
+                            note(Problem::OpenWith, &e);
+                        }
+                    }
+                }
+            }
             // The page is inside the program. Its browser part gets no way to
             // the internet at all: every address leads nowhere.
             #[allow(unused_mut)]
@@ -782,15 +880,11 @@ fn main() {
             },
             _ => {}
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Honryuu couldn't open its window")
         .run(|_, e| {
             if let tauri::RunEvent::Exit = e {
                 leave();
             }
         });
-}
-
-fn is_torrent(p: &Path) -> bool {
-    p.extension().is_some_and(|x| x.eq_ignore_ascii_case("torrent"))
 }

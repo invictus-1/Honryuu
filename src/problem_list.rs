@@ -13,7 +13,7 @@ pub const APP: &str = "Honryuu";
 /// The app's own source files, the only names an entry may give as its place. A test compares them
 /// with the folders in `SOURCES`.
 pub const FILES: &[&str] = &[
-    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
+    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "opens.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
     "records.rs", "sandbox.rs", "sockets.rs", "store.rs", "supervisor.rs", "view.rs", "wall.rs", "worker.rs",
 ];
 #[cfg(test)]
@@ -53,5 +53,6 @@ crate::problems! {
     BookRead = 52, "Opening the statistics and the history", "They couldn't be opened any more, so new ones were started.", "This happens when Windows was installed again. The old files are still there.";
     SettingsSave = 53, "Saving the settings", "They couldn't be saved.", "Check that the disk isn't full.";
     BookKey = 55, "Opening the statistics and the history", "The key that protects them couldn't be saved, so new ones won't be kept.", "Check that the disk isn't full, then close Honryuu and open it again.";
+    OpenWith = 56, "Opening torrent files and magnet links", "Windows didn't accept the change.", "Try it again in the settings. If that doesn't help, restart the PC first.";
     OldLogs = 54, "Cleaning up", "Log files of an older version couldn't be deleted.", "Close Honryuu and open it again. They hold more than they should.";
 }

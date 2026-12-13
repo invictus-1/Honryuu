@@ -28,7 +28,7 @@
     { when: "2026-12-12 16:40", version: "0.1.0", place: "While downloading or sharing", what: "The download part stopped by itself.", fix: "Honryuu starts it again. If it keeps happening, copy the report and send it to whoever helps you with Honryuu.", code: 13, detail: "Windows error -1073740791", spot: "supervisor.rs 1520", times: 1 },
     { when: "2026-12-11 09:05", version: "0.1.0", place: "Saving a download", what: "A file couldn't be read or written.", fix: "Check that the disk isn't full and that no other program is using the file.", code: 41, detail: "", spot: "supervisor.rs 1210", times: 3 },
   ], report: "Honryuu 0.1.0, Windows 10.0.26300\n\n2026-12-12 16:40  Honryuu 0.1.0\nWhile downloading or sharing: The download part stopped by itself.\ncode 13, Windows error -1073740791, supervisor.rs 1520\n\n2026-12-11 09:05  Honryuu 0.1.0\nSaving a download: A file couldn't be read or written.\ncode 41, supervisor.rs 1210, 3 times\n" };
-  let steps = { at: 0, all: 1 };
+  let steps = { at: 0, all: 1 }, opens = ask.has("chosen");
   const answers = {
     problem_log: () => log, clear_problems: () => { if (ask.has("stuck")) return false; log.list = []; return true; }, record_problems: ({ on }) => { if (ask.has("stuck")) return false; log.on = on; log.list = []; return true; },
     page_problem: a => { (window.noted ||= []).push(a); },
@@ -59,6 +59,9 @@
       return { state, totals: [38.4e12, 171.25e12], list: Array.from({ length: k }, (_, i) => ({ n: i, name: names[i % names.length] + (i > 13 ? ` ${i}` : ""), folder: ["D:\\Torrents", "D:\\Torrents\\Films", "E:\\Linux"][i % 3], labels: [["Films"], ["Linux", "Keep"], []][i % 3], paused: i % 8 === 2, ppm: i % 5 === 1 ? i * 23456 + 4000 : 1e6, size: (i % 9 + 1) * 7e8, private: i === 5 || i === 21, there: i === 8, missing: i === 11, magnet: i === 16 && !(i % 2), no: i === 30 ? "Its folder isn't there. Is the drive connected?" : i === 33 ? "Its files in qBittorrent can't be read." : undefined })) };
     },
     move_bring: async ({ picked }) => { steps = { at: 0, all: picked.length }; await new Promise(ok => setTimeout(ok, 3000)); return picked.map(n => [n, ask.has("evil") && n % 10 === 3 ? "Windows didn't allow Honryuu to use its folder." : null]); },
+    // ?outside: opened by Windows with three files and a link. ?chosen: already chosen in Windows.
+    opened: () => { const on = ask.has("outside"); ask.delete("outside"); return { torrents: on ? answers.pick_torrents() : [], links: on ? ["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Something"] : [] }; },
+    opens_state: () => ({ can: !ask.has("home"), on: opens, torrents: opens && ask.has("chosen"), magnets: opens && ask.get("chosen") === "both" }), opens_set: ({ on }) => { opens = on; }, opens_choose() {},
     settings: () => ({ ...conf }), set: ({ name, value }) => { conf[name] = value; },
   };
   window.__TAURI__ = {

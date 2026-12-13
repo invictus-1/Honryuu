@@ -12,6 +12,7 @@ pub mod hex;
 pub mod log;
 pub mod moving;
 pub mod natpmp;
+pub mod opens;
 pub mod power;
 pub mod problem_list;
 pub mod problems;
