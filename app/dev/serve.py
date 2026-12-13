@@ -18,7 +18,7 @@ class Page(http.server.BaseHTTPRequestHandler):
             return self.send_error(404)
         body = file.read_bytes()
         if path == '/ui/index.html':
-            body = body.replace(b'<script src="scene.js">', b'<script src="../dev/mock.js"></script><script src="scene.js">')
+            body = body.replace(b'<script src="waters.js">', b'<script src="../dev/mock.js"></script><script src="waters.js">')
         self.send_response(200)
         self.send_header('Content-Type', TYPES.get(file.suffix, 'application/octet-stream'))
         self.send_header('Content-Length', str(len(body)))

@@ -3,6 +3,7 @@
 "use strict";
 (() => {
   const ask = new URLSearchParams(location.search), n = Number(ask.get("n") ?? 14);
+  if (ask.has("water")) localStorage.setItem("water", ask.get("water")); // ?water=koyo
   const names = ["Big Buck Bunny 2008 1080p", "debian-13.2.0-amd64-netinst.iso", "Sintel (Blender Foundation)", "Tears of Steel 4K", "ubuntu-26.04-desktop-amd64.iso", "水の音 Field Recordings Vol. 3", "Public Domain Jazz 1923", "<img src=x onerror=document.title='broken'><b>bold?</b>", "LibriVox: Moby Dick", "archlinux-2026.12.01-x86_64.iso", "Internet Archive Posters", "A_very_long_name.that.goes.on.and.on.without.any.spaces.so.that.it.has.to.be.cut.somewhere.in.the.middle.of.nowhere.2026.mkv", "Elephants Dream", "Cosmos Laundromat"];
   const states = ["downloading", "sharing", "downloading", "asking", "downloading", "paused", "queued", "error", "done", "checking", "sharing", "queued", "downloading", "paused"];
   const row = i => {
@@ -45,7 +46,7 @@
     label: ({ ids, label, on }) => { for (const r of all) if (ids.includes(r[0])) { r[18] = r[18].filter(l => l !== label); if (on) r[18] = [...r[18], label].sort(); } rev = 0; },
     stats: () => ({ vpns: ["ProtonVPN", "Work VPN"], traffic, before: ask.has("before") ? [38.4e12, 171.25e12, 1] : [0, 0, 0] }), history: () => past, add_again: ({ id }) => { past.find(p => p[0] === id)[7] = 0; },
     forget_history: ({ ids }) => { past = past.filter(p => ids.length ? !ids.includes(p[0]) : p[7] === 0); }, forget_stats: () => { traffic.length = 0; },
-    forget() {}, show() {}, show_files() {}, priorities() {},
+    forget() {}, show() {}, backdrop() {}, show_files() {}, priorities() {},
     act: ({ ids, what }) => { for (const r of all) if (ids.includes(r[0])) { if (what === "pause") { r[2] = "paused"; r[8] = r[9] = 0; } if (what === "resume") { r[2] = "downloading"; r[8] = 2e6; r[5] = 9; } } },
     remove: ({ ids }) => { gone.push(...ids); all = all.filter(r => !ids.includes(r[0])); },
     details: ({ what }) => what === "files" ? files(40) : what === "trackers" ? [["works", 88, "tracker.example.org", ""], ["fails", 0, "old.example.net", "timed out"], ["waiting", 0, "third.example.com", ""]] : Array.from({ length: 12 }, (_, i) => [i * 9e4, i * 8e4, i % 3 * 2e4, i % 2 === 0, i % 3 > 0, ["qBittorrent 5.1", "Transmission 4", ""][i % 3]]),

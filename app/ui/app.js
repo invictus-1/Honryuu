@@ -868,6 +868,41 @@ async function settings() {
     h("footer", {}, h("span.left"), h("button.go", { onclick: close }, "Done")),
   ], { wide: true });
 }
+// ---------- which water ----------
+
+function wear(w) {
+  localStorage.setItem("water", w.id);
+  document.documentElement.dataset.theme = w.id;
+  Scene.wear(w);
+  backdrop();
+}
+/** What shows at the window's edge while it's being resized. */
+function backdrop() {
+  const c = getComputedStyle(document.documentElement).getPropertyValue("--deep").trim();
+  invoke("backdrop", { colour: [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16)) }).catch(() => {});
+}
+function waters() {
+  let open = true;
+  const cards = WATERS.map(w => {
+    const c = h("canvas"), b = h("button.water-card", { role: "radio", onclick: () => { wear(w); mark(); } }, c, h("span", {}, h("b", {}, w.name), h("i", { lang: "ja" }, w.ja), h("small", {}, w.says)));
+    return [w, c, b];
+  });
+  const mark = () => { for (const [w, , b] of cards) { const on = w === waterNow(); b.setAttribute("aria-checked", on); b.tabIndex = on ? 0 : -1; } };
+  mark();
+  const grid = h("div.waters", { role: "radiogroup", "aria-label": "Water" }, cards.map(c => c[2]));
+  grid.addEventListener("keydown", ev => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[ev.key];
+    if (!step) return;
+    ev.preventDefault();
+    const [w, , b] = cards[(cards.findIndex(c => c[0] === waterNow()) + step + cards.length) % cards.length];
+    wear(w);
+    mark();
+    b.focus();
+  });
+  const w = box(close => [h("h2", {}, "Choose your water"), h("div.inside", {}, grid), h("footer", {}, h("span.left"), h("button.go", { onclick: close }, "Done"))], { onclose: () => { open = false; } });
+  w.box.classList.add("widest");
+  Scene.pictures(cards.map(c => [c[0], c[1]]), () => open);
+}
 async function turtle() {
   try {
     const c = await invoke("settings");
@@ -963,6 +998,7 @@ $("b-add").addEventListener("click", pickTorrents);
 $("e-move").addEventListener("click", moveIn);
 $("b-set").addEventListener("click", settings);
 $("b-slow").addEventListener("click", turtle);
+$("b-water").addEventListener("click", waters);
 $("light").addEventListener("click", lightCard);
 $("q").addEventListener("input", () => { query = $("q").value; list.scrollTop = 0; arrange(); });
 $("q").addEventListener("keydown", ev => { if (ev.key === "Escape") { $("q").value = query = ""; arrange(); list.focus(); } else if (ev.key === "ArrowDown" && place === "list") { ev.preventDefault(); list.focus(); move(0, {}); } });
@@ -998,6 +1034,7 @@ listen("looked", ev => { $("over").hidden = true; looked(ev.payload); });
 
 (async () => {
   Scene.start($("scene"));
+  backdrop();
   try {
     const b = await invoke("boot");
     if (b.problem) toast("bad", b.problem);

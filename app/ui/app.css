@@ -14,7 +14,7 @@
   --tint: 255 255 255; --halo: #031118; --halo-2: #03111899; --rim: #3f7080; --dim: #4a6670; --thumb: #24505f; --thumb-2: #377184;
   --bad-ink: #ffab9d; --warn-ink: #ffdda8; --moss-2: #2f8a6b;
   /* The water in the list: flowing, finished, resting, in trouble */
-  --f1: #17627a; --f2: #1f7f97; --g1: #14523f; --g2: #1c6c53; --r1: #24404b; --r2: #2c4d59; --e1: #5a231c; --e2: #742d23;
+  --f1: #17627a; --f2: #1c738a; --g1: #14523f; --g2: #1c6c53; --r1: #24404b; --r2: #2c4d59; --e1: #5a231c; --e2: #742d23;
   /* Down and up in the statistics: checked for colour-blind readers against the background. */
   --down: #22a0bc; --up: #c9772a;
   --sans: "Zen Kaku", "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", sans-serif;
@@ -58,7 +58,7 @@ body.first #scene::after { display: none; }
 
 #app { position: relative; z-index: 2; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #hero { height: 168px; flex: none; display: flex; justify-content: space-between; align-items: flex-end; padding: 0 22px 22px; }
-#speed { text-shadow: 0 1px 14px var(--halo-2), 0 0 3px var(--halo); }
+#speed { position: relative; text-shadow: 0 1px 14px var(--halo-2), 0 0 3px var(--halo); }
 .big { display: flex; align-items: baseline; gap: 8px; font: 600 50px/1 var(--serif); }
 .big svg { width: 26px; height: 26px; align-self: center; color: var(--foam); stroke-width: 1.7; }
 #s-down { min-width: 1.2ch; font-variant-numeric: tabular-nums; }

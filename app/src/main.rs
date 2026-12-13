@@ -250,6 +250,13 @@ fn show(window: tauri::WebviewWindow) {
     let _ = window.set_focus();
 }
 
+/// The colour of the theme, seen for a moment while the window is resized.
+#[tauri::command]
+fn backdrop(window: tauri::WebviewWindow, colour: [u8; 3]) {
+    let [r, g, b] = colour;
+    let _ = window.set_background_color(Some(Color(r, g, b, 255)));
+}
+
 /// What changed since the page last asked.
 #[tauri::command]
 fn news(app: State<App>, since: u64) -> Value {
@@ -639,7 +646,7 @@ fn record_problems(on: bool) -> bool {
 /// An error in the page: which of our files, line and column, never its text.
 #[tauri::command(async)]
 fn page_problem(part: u8, line: u32, column: u32) {
-    const OURS: [&str; 5] = [include_str!("../ui/app.js"), include_str!("../ui/menu.js"), include_str!("../ui/book.js"), include_str!("../ui/scene.js"), include_str!("../ui/moving.js")];
+    const OURS: [&str; 6] = [include_str!("../ui/app.js"), include_str!("../ui/menu.js"), include_str!("../ui/book.js"), include_str!("../ui/scene.js"), include_str!("../ui/moving.js"), include_str!("../ui/waters.js")];
     static SEEN: AtomicU32 = AtomicU32::new(0);
     let seen = SEEN.load(Ordering::Relaxed);
     if seen >= 10 {
@@ -653,7 +660,7 @@ fn page_problem(part: u8, line: u32, column: u32) {
     let p = match part {
         1 => Problem::PageMenu,
         2 => Problem::PageBook,
-        3 => Problem::PageRiver,
+        3 | 5 => Problem::PageRiver,
         4 => Problem::PageMoving,
         _ => Problem::Page,
     };
@@ -762,7 +769,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(feature = "testing")]
             look_at,
-            boot, show, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
+            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end
         ])
         .setup(move |app| {

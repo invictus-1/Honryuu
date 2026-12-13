@@ -1,0 +1,102 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* The window's colours for each water in waters.js. Keiryū, the night river, is in app.css. */
+
+/* Kōyō 紅葉: an evening in autumn */
+[data-theme="koyo"] {
+  --deep: #170c0f; --bed: #251417; --stone: #311c1f; --stone-2: #4a2a2a; --line: #5c3534;
+  --ink: #fcefe4; --soft: #d6b6a6; --faint: #ad8b7e;
+  --water: #ec8d4d; --water-2: #b4572c; --foam: #ffe1bf; --shu: #ff4f5e; --moss: #b7cc76; --moss-2: #7d8f3e; --amber: #f5c45f;
+  --on: #2b1006; --well: #11080a; --float: #40242a; --glass: #1c0d10d9; --glass-2: #2b161ae6; --veil: #0c0406b8;
+  --halo: #1a080a; --halo-2: #1a080a99; --rim: #96604e; --dim: #735049; --thumb: #673d38; --thumb-2: #8f564b;
+  --f1: #82391f; --f2: #a54d27; --g1: #4d5426; --g2: #656d30; --r1: #4a3330; --r2: #5b403b; --e1: #6c1c2b; --e2: #8a2638;
+  --down: #de7b3c; --up: #8f86d8;
+}
+
+/* Hanaikada 花筏: cherry petals on a spring morning */
+[data-theme="hana"] {
+  --deep: #fbf0f2; --bed: #fffafa; --stone: #fffdfd; --stone-2: #f8dde5; --line: #ecccd6;
+  --ink: #3d2432; --soft: #745263; --faint: #886575;
+  --water: #d35c8a; --water-2: #e48bac; --foam: #a23463; --foam-2: #8a2551; --shu: #cf3340; --moss: #2f8a5c; --moss-2: #57ab7f; --amber: #c27a15;
+  --on: #fff; --well: #f7e6ea; --float: #fffdfd; --glass: #fffafbe0; --glass-2: #fffffff2; --veil: #5a2c4366;
+  --tint: 120 40 75; --halo: #fff3f1; --halo-2: #fff3f1cc; --rim: #cf93a9; --dim: #cdb0bb; --thumb: #e3b7c6; --thumb-2: #d491a9;
+  --bad-ink: #b0202f; --warn-ink: #80500a;
+  --f1: #f3b1c7; --f2: #f7bfd1; --g1: #a9dcbf; --g2: #bfe7cf; --r1: #e6d8dd; --r2: #eee3e7; --e1: #f4b0b2; --e2: #f7bdbd;
+  --down: #c2447a; --up: #a3741a;
+  color-scheme: light;
+}
+
+/* Yukiakari 雪明り: northern lights over snow */
+[data-theme="yuki"] {
+  --deep: #080f20; --bed: #101a31; --stone: #172440; --stone-2: #24365d; --line: #2e4473;
+  --ink: #eff5ff; --soft: #b1c1df; --faint: #8296bd;
+  --water: #7cb4f7; --water-2: #4677c6; --foam: #dfedff; --shu: #f4596b; --moss: #6fe3b1; --moss-2: #2f9d78; --amber: #f2c46d;
+  --on: #071a38; --well: #050b19; --float: #1d2d50; --glass: #0a1428d9; --glass-2: #111f3ce6; --veil: #03081ab8;
+  --halo: #050c1c; --halo-2: #050c1c99; --rim: #4d6a9e; --dim: #4d5d80; --thumb: #304876; --thumb-2: #45639d;
+  --f1: #2b5598; --f2: #3a6cb5; --g1: #17594f; --g2: #207465; --r1: #2c3b5a; --r2: #37486b; --e1: #66203a; --e2: #85294a;
+  --down: #5c9be8; --up: #d9903f;
+}
+
+/* Ōnami 大波: a woodblock print */
+[data-theme="nami"] {
+  --deep: #efe3c6; --bed: #f8f0dc; --stone: #fbf6e8; --stone-2: #e3d4b0; --line: #cfbd94;
+  --ink: #15264a; --soft: #47546f; --faint: #646a75;
+  --water: #2b5d9c; --water-2: #5f8cb8; --foam: #17376d; --foam-2: #0e2754; --shu: #c23120; --moss: #3d7a4d; --moss-2: #6a9c6f; --amber: #b87a14;
+  --on: #fbf6e8; --well: #e8dab8; --float: #fdf9ee; --glass: #f9f2dfe6; --glass-2: #fffaedf5; --veil: #15264a80;
+  --tint: 21 38 74; --halo: #f3e9cf; --halo-2: #f3e9cfcc; --rim: #8b8f8c; --dim: #b4aa8e; --thumb: #c5b48b; --thumb-2: #a4946c;
+  --bad-ink: #a32414; --warn-ink: #74490a;
+  --f1: #95b9d3; --f2: #a6c5da; --g1: #a9c7a0; --g2: #bdd5b1; --r1: #d9cda9; --r2: #e3d8b8; --e1: #e7aa96; --e2: #ecb4a0;
+  --down: #2b5d9c; --up: #bf4b2c;
+  color-scheme: light;
+}
+
+/* Hotarubi 蛍火: fireflies in the forest */
+[data-theme="hotaru"] {
+  --deep: #07130c; --bed: #0d1f15; --stone: #142c1f; --stone-2: #1f432f; --line: #2a583e;
+  --ink: #ecf7e6; --soft: #b0caaf; --faint: #82a188;
+  --water: #a5d957; --water-2: #5c9136; --foam: #ebfbb6; --shu: #f2644a; --moss: #5fd0a0; --moss-2: #2c8c66; --amber: #f5bd5c;
+  --on: #122604; --well: #040d08; --float: #193626; --glass: #07170ed9; --glass-2: #0d2317e6; --veil: #020a05b8;
+  --halo: #041008; --halo-2: #04100899; --rim: #547e52; --dim: #4b6651; --thumb: #2d5840; --thumb-2: #427a59;
+  --f1: #3b6a24; --f2: #487b2d; --g1: #14564a; --g2: #1c6f5f; --r1: #2c4034; --r2: #374e40; --e1: #5f2a1c; --e2: #7b3824;
+  --down: #86ba43; --up: #4f97c9;
+}
+
+/* Yoru no unga 夜の運河: neon in the rain */
+[data-theme="unga"] {
+  --deep: #0c0917; --bed: #161126; --stone: #1f1837; --stone-2: #332456; --line: #453274;
+  --ink: #f5f0ff; --soft: #c1b4e0; --faint: #978abc;
+  --water: #ff6ab4; --water-2: #b13a8b; --foam: #b9f6ff; --shu: #ff5a52; --moss: #5fe3b0; --moss-2: #2a9c7c; --amber: #ffbf5e;
+  --on: #1d0722; --well: #07050f; --float: #2a1f4a; --glass: #0f0a1ed9; --glass-2: #1a1230e6; --veil: #05030db8;
+  --halo: #0a0616; --halo-2: #0a061699; --rim: #7a579f; --dim: #5c4d80; --thumb: #49347a; --thumb-2: #684ba8;
+  --f1: #782a73; --f2: #973a8c; --g1: #16585c; --g2: #1f7275; --r1: #3a3059; --r2: #483c6b; --e1: #6d2028; --e2: #8d2a30;
+  --down: #e0549c; --up: #dba63c;
+}
+
+/* Yōgan 溶岩: lava */
+[data-theme="yogan"] {
+  --deep: #100707; --bed: #1c0f0d; --stone: #291613; --stone-2: #43221b; --line: #5a2f24;
+  --ink: #fceee3; --soft: #d4ad9c; --faint: #a98474;
+  --water: #ff7d30; --water-2: #bf4219; --foam: #ffd494; --shu: #ff4b76; --moss: #d6c15e; --moss-2: #94812d; --amber: #ffcf55;
+  --on: #2a0d02; --well: #0a0404; --float: #381d18; --glass: #150908d9; --glass-2: #24110ee6; --veil: #080302b8;
+  --halo: #120504; --halo-2: #12050499; --rim: #9a5840; --dim: #6b463b; --thumb: #62332a; --thumb-2: #8b4a3b;
+  --f1: #982c0e; --f2: #b33f10; --g1: #54481c; --g2: #6c5d24; --r1: #432c27; --r2: #543831; --e1: #731c3b; --e2: #92264b;
+  --down: #ee6c26; --up: #8c8cd6;
+}
+
+/* These pictures are busier than the night river, so what's written on them gets some ground. */
+html:not([data-theme="keiryu"]) #speed::before { content: ""; position: absolute; z-index: -1; inset: -26px -70px -26px -60px; background: radial-gradient(closest-side, var(--halo-2) 30%, transparent); }
+html:not([data-theme="keiryu"]) #s-sum { color: var(--ink); }
+html:not([data-theme="keiryu"]) #scene::after { height: 112px; background: linear-gradient(transparent, color-mix(in srgb, var(--deep) 72%, transparent) 52%, var(--deep) 92%); }
+
+/* Choosing one */
+.waters { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 12px; }
+.water-card { display: flex; flex-direction: column; text-align: left; border-radius: 14px; overflow: hidden; background: rgb(var(--tint) / .055); box-shadow: inset 0 0 0 1px rgb(var(--tint) / .09); transition: transform .25s var(--out), box-shadow .2s; }
+.water-card:hover { transform: translateY(-3px); box-shadow: inset 0 0 0 1px rgb(var(--tint) / .2), 0 10px 24px #0004; }
+.water-card[aria-checked="true"] { box-shadow: inset 0 0 0 2.5px var(--water), 0 6px 20px #0003; }
+.water-card canvas { display: block; width: 100%; aspect-ratio: 2 / 1; opacity: 0; transition: opacity .5s; -webkit-mask: linear-gradient(#000, #000); border-radius: 14px 14px 0 0; }
+.water-card canvas.there { opacity: 1; }
+.water-card[aria-checked="true"] canvas { border-radius: 11px 11px 0 0; transform: translateY(2.5px) scaleX(.976); }
+.water-card > span { display: block; padding: 10px 14px 13px; }
+.water-card b { font: 600 16px var(--serif); }
+.water-card i { font: 600 13px var(--serif); color: var(--soft); margin-left: 7px; }
+.water-card small { display: block; color: var(--soft); font-size: 13px; line-height: 1.35; margin-top: 2px; }
+.box.widest { width: min(920px, 100%); }

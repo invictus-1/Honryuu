@@ -5,7 +5,8 @@
 
 const Scene = (() => {
   const VERT = "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
-  const FRAG = `
+  /** The picture of one water, see waters.js. */
+  const frag = w => `
 precision highp float;
 uniform vec2 R; uniform float T, P, S, F;
 const float H = .37;
@@ -14,71 +15,20 @@ float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
   return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
 float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*noise(p);p=p*2.03+17.;a*=.5;}return s;}
 float ridge(float x,float k,float o){return fbm(vec2(x*k+o,o));}
-vec3 world(vec2 u,float a){
-  float y=u.y;
-  vec3 c=mix(vec3(.055,.205,.262),vec3(.012,.048,.075),smoothstep(H,1.05,y));
-  // stars
+float stars(vec2 u){
   vec2 g=u*46.;vec2 id=floor(g);float h=hash(id);
   vec2 off=vec2(hash(id+3.1),hash(id+7.7))-.5;
-  float st=smoothstep(.10,.0,length(fract(g)-.5-off*.7))*step(.9,h)*(.45+.55*sin(T*(1.+h*2.)+h*40.));
-  c+=st*vec3(.55,.75,.8)*smoothstep(.5,.85,y);
-  // moon
-  vec2 m=u-vec2(a*.79,.74);float d=length(m);
-  c+=vec3(.36,.52,.50)*exp(-d*5.5)*.55;
-  c=mix(c,vec3(.93,.95,.86)-.10*fbm(m*16.+4.),smoothstep(.118,.111,d));
-  // drifting cloud in front of it
-  float cl=fbm(vec2(u.x*1.4-T*.018,y*6.));
-  c=mix(c,vec3(.07,.19,.235),smoothstep(.52,.82,cl)*.5*smoothstep(.45,.7,y));
-  // far, middle and near mountains, mist between them
-  float r1=.50+.34*ridge(u.x,.85,3.);
-  c=mix(c,mix(vec3(.075,.215,.265),vec3(.045,.135,.175),smoothstep(H,r1,y)),smoothstep(.006,-.006,y-r1));
-  float x0=a*.52;
-  float r2=.40+.34*ridge(u.x,1.35,11.)+.13*exp(-pow((u.x-x0)*1.7,2.));
-  vec3 rock=mix(vec3(.052,.16,.195),vec3(.020,.072,.098),smoothstep(H,r2,y));
-  c=mix(c,rock,smoothstep(.005,-.005,y-r2));
-  // the waterfall
-  float w=.062+.020*(r2-y)+.006*noise(vec2(y*9.,2.));
-  float in1=smoothstep(w,w-.014,abs(u.x-x0+.012*sin(y*7.)))*smoothstep(.0,-.03,y-r2+.05)*smoothstep(H-.01,H,y);
-  float fall=fbm(vec2((u.x-x0)*70.,y*5.+P*2.2));
-  vec3 fc=mix(vec3(.16,.40,.46),vec3(.86,.97,.98),smoothstep(.30,.72,fall));
-  c=mix(c,mix(fc,vec3(.30,.45,.50),S*.75),in1*(.93-.35*S));
-  // spray where it lands
-  float sp=exp(-pow((u.x-x0)*4.2,2.)-pow((y-H)*13.,2.))*(.35+.65*fbm(vec2(u.x*7.,y*9.-T*.35)));
-  c+=vec3(.42,.60,.62)*sp*(.35+.55*F)*(1.-S);
-  // trees along the bank
-  float r3=H+.022+.075*ridge(u.x,3.3,23.)+.032*noise(vec2(u.x*42.,1.));
-  r3-=.10*exp(-pow((u.x-x0)*3.2,2.));
-  c=mix(c,vec3(.012,.046,.062),smoothstep(.004,-.004,y-r3));
-  float mist=fbm(vec2(u.x*1.1-T*.03,y*4.+2.));
-  c+=vec3(.12,.23,.25)*smoothstep(.16,.0,abs(y-H-.05))*mist*.55;
-  return c;
+  return smoothstep(.10,.0,length(fract(g)-.5-off*.7))*step(.9,h)*(.45+.55*sin(T*(1.+h*2.)+h*40.));
 }
+${w.world}
+${w.water}
 void main(){
-  float a=R.x/R.y;vec2 u=gl_FragCoord.xy/R.y;vec3 c;
-  if(u.y>H){c=world(u,a);}
-  else{
-    float dep=(H-u.y)/H;float z=.10/(H-u.y+.018);
-    vec2 q=vec2((u.x-a*.52)*z*1.15,z*2.4);
-    float live=1.-S;
-    float n=fbm(vec2(q.x*2.2-P*1.15,q.y*3.1));
-    float n2=fbm(vec2(q.x*5.-P*1.9,q.y*7.+4.));
-    float bend=((n-.47)*.23+(n2-.47)*.07)*(.18+dep)*mix(.10,1.,live)*(.55+.65*F);
-    vec2 m=vec2(u.x+bend*.55,2.*H-u.y+abs(bend)*.5+bend*.35);
-    c=world(vec2(m.x,max(m.y,H+.002)),a);
-    c=mix(c,vec3(.020,.105,.135),.30+.25*dep);
-    // crests catch the light, most of all under the moon
-    float crest=smoothstep(.60,.83,n*.6+n2*.5);
-    float moon=exp(-pow((u.x-a*.79)*1.25,2.));
-    c+=vec3(.42,.76,.80)*crest*live*(.13+.36*F+.30*moon);
-    c+=vec3(.90,.92,.78)*smoothstep(.58,.74,n2)*moon*.30*(.35+.65*live)*(1.-dep*.45);
-    // foam below the waterfall
-    float fo=exp(-pow((u.x-a*.52)*2.6,2.))*smoothstep(.55,.0,dep);
-    c+=vec3(.62,.80,.82)*fo*smoothstep(.40,.70,n2)*live*(.35+.45*F);
-  }
+  float a=R.x/R.y;vec2 u=gl_FragCoord.xy/R.y;
+  ${w.own ? "vec3 c=picture(u,a);" : "vec3 c;if(u.y>H)c=world(u,a);else c=water(u,a);"}
   // without a VPN the colour goes out of it
   float l=dot(c,vec3(.3,.55,.15));
-  c=mix(c,vec3(l)*vec3(.80,1.,1.12),S*.55);
-  c*=1.-.28*pow(abs(u.x/a-.5)*2.,3.);
+  c=mix(c,vec3(l)*vec3(${w.grey}),S*.55);
+  c*=1.-${w.light ? ".07" : ".28"}*pow(abs(u.x/a-.5)*2.,3.);
   gl_FragColor=vec4(c,1.);
 }`;
 
@@ -86,8 +36,10 @@ void main(){
   let t = 40, phase = 3, flow = .12, flowTo = .12, still = 1, stillTo = 1;
   let last = 0, raf = 0, calm = false;
   const lanterns = [], leaves = [], drops = [];
+  let water = waterNow();
 
-  function program() {
+  /** Makes one water ready to draw on `gl`. */
+  function compile(gl, w) {
     const make = (kind, src) => {
       const s = gl.createShader(kind);
       gl.shaderSource(s, src);
@@ -95,17 +47,22 @@ void main(){
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || "shader");
       return s;
     };
-    prog = gl.createProgram();
-    gl.attachShader(prog, make(gl.VERTEX_SHADER, VERT));
-    gl.attachShader(prog, make(gl.FRAGMENT_SHADER, FRAG));
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error("link");
-    gl.useProgram(prog);
+    const p = gl.createProgram();
+    for (const s of [make(gl.VERTEX_SHADER, VERT), make(gl.FRAGMENT_SHADER, frag(w))]) { gl.attachShader(p, s); gl.deleteShader(s); }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error("link");
+    gl.useProgram(p);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const p = gl.getAttribLocation(prog, "p");
-    gl.enableVertexAttribArray(p);
-    gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
+    const at = gl.getAttribLocation(p, "p");
+    gl.enableVertexAttribArray(at);
+    gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
+    return p;
+  }
+  function program() {
+    const next = compile(gl, water);
+    if (prog) gl.deleteProgram(prog);
+    prog = next;
     for (const k of ["R", "T", "P", "S", "F"]) loc[k] = gl.getUniformLocation(prog, k);
   }
 
@@ -122,35 +79,150 @@ void main(){
     draw(0); // a resized canvas is empty until somebody paints
   }
 
-  function leaf(anywhere) {
-    const w = box.clientWidth, h = box.clientHeight;
-    return { x: anywhere ? Math.random() * w : -20, y: Math.random() * h * .5, s: 3 + Math.random() * 3.5, v: 9 + Math.random() * 14, r: Math.random() * 6, w: Math.random() * 6, hue: 8 + Math.random() * 18 };
-  }
+  // ---------- what's in the air ----------
 
-  function overlay(dt) {
-    const w = box.clientWidth, h = box.clientHeight, water = h * .63;
-    ctx.clearRect(0, 0, w, h);
-    const move = 1 - still;
-    for (const l of leaves) {
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const round = (x, y, r) => { ctx.beginPath(); ctx.arc(x, y, r, 0, 7); };
+  const glow = (x, y, r, colour, strength) => {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(${colour},${strength})`);
+    g.addColorStop(1, `rgba(${colour},0)`);
+    ctx.fillStyle = g;
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  };
+  /** Falls, turns, lands on the water and goes with it. `paint` draws one at 0, 0. */
+  const drifting = paint => ({
+    make: (w, h, anywhere) => ({ x: anywhere ? rnd(0, w) : -20, y: rnd(0, h * .5), s: rnd(3, 6.5), v: rnd(9, 23), r: rnd(0, 6), w: rnd(0, 6), hue: Math.random() }),
+    step(l, dt, w, h, move) {
       l.w += dt * 1.6;
       l.r += dt * .9 * move;
-      if (l.y < water + l.s * 5) {
+      if (l.y < h * .63 + l.s * 5) {
         l.x += (l.v + Math.sin(l.w) * 12) * dt * (.15 + .85 * move);
         l.y += (6 + Math.cos(l.w * 1.3) * 5) * dt * (.15 + .85 * move);
       } else l.x += (16 + flow * 130) * dt * move;
-      if (l.x > w + 20) Object.assign(l, leaf(false));
+      return l.x < w + 20;
+    },
+    draw(l) {
       ctx.save();
       ctx.translate(l.x, l.y);
       ctx.rotate(l.r + Math.sin(l.w) * .5);
       ctx.scale(1, .55 + .45 * Math.abs(Math.sin(l.w * .8)));
-      ctx.fillStyle = `hsla(${l.hue},72%,52%,.78)`;
+      paint(l);
+      ctx.restore();
+    },
+  });
+  /** make: a new one, step: false when it's gone, draw. */
+  const AIR = {
+    maple: drifting(l => {
+      ctx.fillStyle = `hsla(${8 + l.hue * 18},72%,52%,.78)`;
       ctx.beginPath();
       for (let i = 0; i < 10; i++) {
         const a = i * Math.PI / 5, d = i % 2 ? l.s * .42 : l.s;
         ctx.lineTo(Math.cos(a) * d, Math.sin(a) * d);
       }
       ctx.fill();
-      ctx.restore();
+    }),
+    petal: drifting(l => {
+      const s = l.s * 1.15;
+      ctx.fillStyle = `hsla(${338 + l.hue * 14},${70 + l.hue * 20}%,${84 + l.hue * 8}%,.95)`;
+      ctx.beginPath();
+      ctx.moveTo(-s, 0);
+      ctx.bezierCurveTo(-s * .4, -s * .9, s * .7, -s * .7, s * .8, -s * .12);
+      ctx.lineTo(s * .52, 0);
+      ctx.lineTo(s * .8, s * .12);
+      ctx.bezierCurveTo(s * .7, s * .7, -s * .4, s * .9, -s, 0);
+      ctx.fill();
+    }),
+    snow: {
+      make: (w, h, anywhere) => ({ x: rnd(-40, w), y: anywhere ? rnd(0, h * .68) : -6, s: rnd(.7, 2.3), w: rnd(0, 6) }),
+      step(l, dt, w, h, move) {
+        l.w += dt;
+        l.x += (7 + Math.sin(l.w) * 9 + l.s * 4) * dt * (.3 + .7 * move);
+        l.y += (9 + l.s * 11) * dt * (.3 + .7 * move);
+        return l.y < h * (.66 + l.s * .09);
+      },
+      draw(l) { ctx.fillStyle = `rgba(238,246,255,${.35 + l.s * .24})`; round(l.x, l.y, l.s); ctx.fill(); },
+    },
+    // Drops that fly off the waves, flat like the rest of the print.
+    spray: {
+      make: (w, h) => ({ x: rnd(0, w), y: h * rnd(.58, .8), vx: rnd(8, 60), vy: rnd(-95, -30), s: rnd(1.1, 2.9), t: 0, wait: rnd(0, 5) }),
+      step(l, dt, w, h, move) {
+        if ((l.wait -= dt * (.2 + flow) * move) > 0) return true;
+        l.t += dt;
+        l.vy += 85 * dt;
+        l.x += l.vx * dt;
+        l.y += l.vy * dt;
+        return l.t < 1.7;
+      },
+      draw(l) {
+        if (l.wait > 0) return;
+        ctx.fillStyle = `rgba(252,246,230,${Math.max(0, Math.min(1, (1.7 - l.t) * 2))})`;
+        ctx.strokeStyle = "rgba(18,32,60,.75)";
+        ctx.lineWidth = .8;
+        round(l.x, l.y, l.s);
+        ctx.fill();
+        ctx.stroke();
+      },
+    },
+    firefly: {
+      make: (w, h) => ({ x: rnd(0, w), y: h * rnd(.22, .78), s: rnd(.8, 1.7), w: rnd(0, 60), k: rnd(.5, 1.3) }),
+      step(l, dt, w, h, move) {
+        l.w += dt;
+        l.x += (Math.sin(l.w * .7 * l.k) * 15 + Math.sin(l.w * 1.9) * 6 + flow * 9) * dt * (.35 + .65 * move);
+        l.y += Math.cos(l.w * .9 * l.k) * 10 * dt * (.35 + .65 * move);
+        return l.x > -30 && l.x < w + 30;
+      },
+      draw(l) {
+        const on = Math.max(0, Math.sin(l.w * 1.1 * l.k)) ** 2;
+        if (on < .02) return;
+        glow(l.x, l.y, 15 * l.s, "206,255,110", .42 * on);
+        ctx.fillStyle = `rgba(244,255,196,${on})`;
+        round(l.x, l.y, l.s);
+        ctx.fill();
+      },
+    },
+    rain: {
+      make: (w, h, anywhere) => ({ x: rnd(0, w + 60), y: anywhere ? rnd(-h, h) : rnd(-60, -10), v: rnd(430, 720), end: h * rnd(.64, 1), s: rnd(8, 17), t: 0 }),
+      step(l, dt, w, h, move) {
+        const v = l.v * dt * (.12 + .88 * move);
+        if (l.y < l.end) { l.y += v; l.x -= v * .09; return true; }
+        l.t += dt * 2.6;
+        return l.t < 1;
+      },
+      draw(l) {
+        ctx.beginPath();
+        if (l.y < l.end) { ctx.strokeStyle = "rgba(196,206,255,.30)"; ctx.lineWidth = 1; ctx.moveTo(l.x, l.y); ctx.lineTo(l.x + l.s * .09, l.y - l.s); }
+        else { ctx.strokeStyle = `rgba(226,206,255,${.42 * Math.max(0, 1 - l.t)})`; ctx.lineWidth = .9; ctx.ellipse(l.x, l.end, 1 + l.t * 9, .4 + l.t * 2.6, 0, 0, 7); }
+        ctx.stroke();
+      },
+    },
+    ember: {
+      make: (w, h, anywhere) => ({ x: rnd(0, w), y: anywhere ? rnd(h * .1, h) : h * rnd(.7, 1.02), s: rnd(.6, 1.9), v: rnd(14, 48), w: rnd(0, 6), t: anywhere ? rnd(0, 2.5) : 0, life: rnd(2.5, 6.5) }),
+      step(l, dt, w, h, move) {
+        l.w += dt * 2.2;
+        l.t += dt * (.25 + .75 * move);
+        l.x += (Math.sin(l.w) * 13 + 7) * dt * move;
+        l.y -= l.v * dt * (.6 + flow) * move;
+        return l.t < l.life;
+      },
+      draw(l) {
+        const on = Math.max(0, Math.min(1, l.t * 2, (l.life - l.t) * .8)) * (.7 + .3 * Math.sin(l.w * 4)) * (1 - still * .75);
+        glow(l.x, l.y, 8 * l.s, "255,120,30", .34 * on);
+        ctx.fillStyle = `rgba(255,${170 + l.s * 30 | 0},90,${on})`;
+        round(l.x, l.y, l.s * .8);
+        ctx.fill();
+      },
+    },
+  };
+  const fill = () => { leaves.length = 0; for (let i = 0; i < water.many; i++) leaves.push(AIR[water.air].make(box.clientWidth, box.clientHeight, true)); };
+
+  function overlay(dt) {
+    const w = box.clientWidth, h = box.clientHeight, air = AIR[water.air];
+    ctx.clearRect(0, 0, w, h);
+    const move = 1 - still;
+    for (let i = 0; i < leaves.length; i++) {
+      if (!air.step(leaves[i], dt, w, h, move)) leaves[i] = air.make(w, h, false);
+      air.draw(leaves[i]);
     }
     for (let i = drops.length - 1; i >= 0; i--) {
       const d = drops[i];
@@ -159,7 +231,7 @@ void main(){
       for (let k = 0; k < 3; k++) {
         const q = d.t - k * .22;
         if (q <= 0) continue;
-        ctx.strokeStyle = `rgba(190,240,245,${Math.max(0, .55 - q * .36)})`;
+        ctx.strokeStyle = `rgba(${water.drop},${Math.max(0, .55 - q * .36)})`;
         ctx.lineWidth = 1.4;
         ctx.beginPath();
         ctx.ellipse(d.x, d.y, q * 62, q * 15, 0, 0, 7);
@@ -252,7 +324,8 @@ void main(){
       const connect = () => {
         gl = back.getContext("webgl", { alpha: false, antialias: false, powerPreference: "low-power" });
         if (!gl) return;
-        try { program(); } catch (e) { pageError(e); gl = null; back.hidden = true; }
+        prog = null;
+        try { program(); back.hidden = false; } catch (e) { pageError(e); gl = null; back.hidden = true; }
       };
       connect();
       back.addEventListener("webglcontextlost", e => { e.preventDefault(); gl = null; });
@@ -260,11 +333,43 @@ void main(){
       const m = matchMedia("(prefers-reduced-motion: reduce)");
       calm = m.matches;
       m.addEventListener("change", () => { calm = m.matches; run(); });
-      for (let i = 0; i < 9; i++) leaves.push(leaf(true));
+      fill();
       new ResizeObserver(size).observe(box);
       size();
       document.addEventListener("visibilitychange", run);
       run();
+    },
+    /** Another water. If the graphics card can't draw it, the old one stays. */
+    wear(w) {
+      if (w === water) return;
+      const before = water;
+      water = w;
+      try { if (gl) program(); } catch (e) { pageError(e); water = before; }
+      fill();
+      draw(0);
+    },
+    /** A still picture of each water, one after the other so that nothing stutters.
+     *  `on`: whether somebody is still looking. */
+    async pictures(all, on) {
+      const c = document.createElement("canvas"), g = c.getContext("webgl", { alpha: false, antialias: false, preserveDrawingBuffer: true, powerPreference: "low-power" });
+      if (!g) return;
+      for (const [w, to] of all) {
+        await new Promise(ok => setTimeout(ok, 30));
+        if (!on()) break;
+        c.width = to.width = 480;
+        c.height = to.height = 240;
+        try {
+          const p = compile(g, w);
+          g.viewport(0, 0, c.width, c.height);
+          for (const [k, v] of [["T", 40], ["P", 3], ["S", 0], ["F", .45]]) g.uniform1f(g.getUniformLocation(p, k), v);
+          g.uniform2f(g.getUniformLocation(p, "R"), c.width, c.height);
+          g.drawArrays(g.TRIANGLES, 0, 3);
+          to.getContext("2d").drawImage(c, 0, 0);
+          to.classList.add("there");
+          g.deleteProgram(p);
+        } catch (e) { pageError(e); }
+      }
+      g.getExtension("WEBGL_lose_context")?.loseContext();
     },
     /** 0..1: how fast it flows. */
     flow(f) { flowTo = .12 + .88 * f; if (calm) run(); },

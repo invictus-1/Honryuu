@@ -3,7 +3,7 @@
 // Errors in the page give it only where they happened (which of our files,
 // line and column), never their text, which can hold a torrent's name.
 
-const PARTS = { "app.js": 0, "menu.js": 1, "book.js": 2, "scene.js": 3, "moving.js": 4 };
+const PARTS = { "app.js": 0, "menu.js": 1, "book.js": 2, "scene.js": 3, "moving.js": 4, "waters.js": 5 };
 
 /** File, line and column where an error started, from its stack. The text in
  *  front is cut off first, and only places in our own files count. */
