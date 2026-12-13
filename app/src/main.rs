@@ -22,7 +22,9 @@ use honryuu::config::{Config, NUMBERS};
 use honryuu::opens::{self, is_torrent, Opened};
 use honryuu::problem_list::Problem;
 use honryuu::problems::{self, note, Detail};
+use honryuu::proto::clean;
 use honryuu::records::{Book, Records};
+use honryuu::relocate;
 use honryuu::startup;
 use honryuu::store;
 use honryuu::supervisor::{book_not_saved, grant_box, tell, Supervisor, NOT_YET};
@@ -282,7 +284,7 @@ fn news(app: State<App>, since: u64) -> Value {
         .filter(|(_, r)| r.rev > from)
         .map(|(id, r)| {
             json!([
-                id, r.name, r.state, r.error, r.ppm, r.people, r.seeds, r.known, r.down, r.up, r.done, r.size, r.uploaded, r.place, r.added, r.in_order, r.forced, r.has_files, r.labels, r.hosts, r.tracker_ok, r.private, r.finished, r.created, r.shared_for
+                id, r.name, r.state, r.error, r.ppm, r.people, r.seeds, r.known, r.down, r.up, r.done, r.size, r.uploaded, r.place, r.added, r.in_order, r.forced, r.has_files, r.labels, r.hosts, r.tracker_ok, r.private, r.finished, r.created, r.shared_for, r.folder.to_string_lossy()
             ])
         })
         .collect();
@@ -505,6 +507,46 @@ fn priorities(app: State<App>, id: String, prio: Vec<u8>) -> Res<()> {
 #[tauri::command]
 fn remove(app: State<App>, ids: Vec<String>, files: bool) -> Res<()> {
     app.send(Command::Remove { ids, files })
+}
+
+/// Asks for a folder and moves them there. False if none was chosen.
+#[tauri::command(async)]
+fn move_to(handle: AppHandle, window: tauri::WebviewWindow, app: State<App>, ids: Vec<String>) -> Res<bool> {
+    let now = ids.first().and_then(|id| lock(&app.view).rows.get(id).map(|r| r.folder.clone())).ok_or("It isn't in the list any more.")?;
+    let mut ask = handle.dialog().file().set_parent(&window).set_title("Where should it go?");
+    if !store::on_the_network(&now.to_string_lossy()) && now.is_dir() {
+        ask = ask.set_directory(&now);
+    }
+    let Some(p) = ask.blocking_pick_folder() else { return Ok(false) };
+    start_move(&app, ids, &p.into_path().map_err(|e| e.to_string())?).map(|_| true)
+}
+
+fn start_move(app: &App, ids: Vec<String>, folder: &Path) -> Res<()> {
+    let folder = store::tidy(folder);
+    relocate::folder_allowed(&folder)?;
+    app.send(Command::Move { ids, folder })
+}
+
+/// Only in test builds: the same without Windows' window.
+#[cfg(feature = "testing")]
+#[tauri::command(async)]
+fn move_there(app: State<App>, ids: Vec<String>, folder: PathBuf) -> Res<()> {
+    start_move(&app, ids, &folder)
+}
+
+#[tauri::command]
+fn stop_moving(app: State<App>) -> Res<()> {
+    app.send(Command::StopMoving)
+}
+
+/// `disk`: also its file or folder. Empty = its own name.
+#[tauri::command]
+fn rename(app: State<App>, id: String, name: String, disk: bool) -> Res<()> {
+    let name = clean(name.trim().into(), 200);
+    if disk {
+        relocate::name_for_disk(&name)?;
+    }
+    app.send(Command::Rename { id, name, disk })
 }
 
 /// Shows a torrent in the Explorer. Nothing is ever opened from here.
@@ -830,7 +872,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(feature = "testing")]
             look_at,
-            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
+            #[cfg(feature = "testing")]
+            move_there,
+            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end
         ])
         .setup(move |app| {

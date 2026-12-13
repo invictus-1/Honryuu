@@ -10,7 +10,7 @@
     const size = [276e6, 790e6, 5.2e9, 12.4e9, 6.1e9, 1.3e9][i % 6], state = states[i % states.length], full = state === "sharing" || state === "done";
     const part = full ? 1 : state === "asking" ? 0 : ((i * 37) % 89 + 5) / 100, runs = state === "downloading";
     return [String(i).padStart(40, "0"), names[i % names.length] + (i >= names.length ? ` ${i}` : ""), state, state === "error" ? "The disk is full" : "", full ? 1e6 : Math.round(part * 1e6), state === "paused" || state === "queued" ? 0 : i % 23 + 1, i % 7, i % 23 + 60,
-      runs ? (i % 5 + .3) * 1.7e6 : 0, runs ? 9e4 : state === "sharing" ? 4e5 : 0, size * part, size, full ? size * .6 : 3e6, full ? -1 : i, 1765500000 - i * 9000, i % 5 === 0, false, state !== "asking", [["Films"], ["Linux"], ["Films", "For Sunday"], [], ["Linux"], ["音楽"]][i % 6], i % 7 === 3 ? [] : ["tracker.example.org", `t${i % 12}.example.net`].slice(i % 2), i % 4 > 0, i % 9 === 0, full ? 1765500000 - i * 8000 : 0, i % 2 ? 1533700000 + i * 5e6 : 0, full ? (i % 3 ? i * 9e6 + 4000 : i * 4e5 - Date.now() / 1000) : 0];
+      runs ? (i % 5 + .3) * 1.7e6 : 0, runs ? 9e4 : state === "sharing" ? 4e5 : 0, size * part, size, full ? size * .6 : 3e6, full ? -1 : i, 1765500000 - i * 9000, i % 5 === 0, false, state !== "asking", [["Films"], ["Linux"], ["Films", "For Sunday"], [], ["Linux"], ["音楽"]][i % 6], i % 7 === 3 ? [] : ["tracker.example.org", `t${i % 12}.example.net`].slice(i % 2), i % 4 > 0, i % 9 === 0, full ? 1765500000 - i * 8000 : 0, i % 2 ? 1533700000 + i * 5e6 : 0, full ? (i % 3 ? i * 9e6 + 4000 : i * 4e5 - Date.now() / 1000) : 0, "C:\\Users\\me\\Downloads\\Honryuu"];
   };
   let all = Array.from({ length: n }, (_, i) => row(i)), rev = 0, first = ask.has("first"), gone = [], notices = [];
   const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, history: true, on_close: 0 };
@@ -38,7 +38,7 @@
       for (const r of all) if (r[2] === "downloading") { r[10] = Math.min(r[11], r[10] + r[8] / 2); r[4] = Math.floor(r[10] / r[11] * 1e6); r[8] *= .95 + Math.random() * .1; if (r[4] >= 1e6) { r[2] = "sharing"; r[8] = 0; r[13] = -1; notices.push(["good", r[1]]); } }
       const g = gone, k = notices;
       gone = []; notices = [];
-      return { rev: ++rev, fresh: !since, rows: since ? all.filter(r => ["downloading", "paused", "queued"].includes(r[2])) : all, gone: since ? g : [], notices: k, light: { state: ask.get("light") || "up", vpn: "ProtonVPN", port: 51820, nodes: 412, incoming: 37, outside: 0, slow: conf.slow_on, problem: ask.get("light") === "broken" ? "honryuu-engine.exe is missing next to the program." : "" } };
+      return { rev: ++rev, fresh: !since, rows: all, gone: since ? g : [], notices: k, light: { state: ask.get("light") || "up", vpn: "ProtonVPN", port: 51820, nodes: 412, incoming: 37, outside: 0, slow: conf.slow_on, problem: ask.get("light") === "broken" ? "honryuu-engine.exe is missing next to the program." : "" } };
     },
     vpns: () => [{ id: "a", name: "ProtonVPN", up: true }, { id: "b", name: "Work VPN", up: false }], first_folder: () => conf.folder, pick_folder: () => null, choose: () => { first = false; },
     pick_torrents: () => ask.has("many") ? [0, 1, 2].map(i => ({ token: i, id: "n" + i, name: names[i], size: 5e8, files: files(i + 1), there: false })) : [{ token: 1, id: "new", name: "Some Series, Season 1", size: 2e9, files: files(24), there: false }],
@@ -48,6 +48,17 @@
     forget_history: ({ ids }) => { past = past.filter(p => ids.length ? !ids.includes(p[0]) : p[7] === 0); }, forget_stats: () => { traffic.length = 0; },
     forget() {}, show() {}, backdrop() {}, show_files() {}, priorities() {},
     act: ({ ids, what }) => { for (const r of all) if (ids.includes(r[0])) { if (what === "pause") { r[2] = "paused"; r[8] = r[9] = 0; } if (what === "resume") { r[2] = "downloading"; r[8] = 2e6; r[5] = 9; } } },
+    // Moving takes a few seconds here.
+    move_to: ({ ids }) => {
+      for (const r of all) if (ids.includes(r[0])) {
+        const was = [r[2], r[4]];
+        [r[2], r[4], r[8], r[9]] = ["moving", 0, 0, 0];
+        const t = setInterval(() => { r[4] += 4e4; if (r[4] < 1e6 && r[2] === "moving") return; clearInterval(t); [r[2], r[4]] = was; r[25] = "D:\\Films"; notices.push(["info", `“${r[1]}” is in its new folder now.`]); rev = 0; }, 250);
+      }
+      return true;
+    },
+    stop_moving: () => { for (const r of all) if (r[2] === "moving") r[2] = ""; },
+    rename: ({ id, name, disk }) => { if (disk && /[\\/:*?"<>|]/.test(name)) throw "Windows doesn't take that name for a file. Leave out \\ / : * ? \" < > | and a dot or space at the end."; const r = all.find(r => r[0] === id); r[1] = name || "Its own name"; },
     remove: ({ ids }) => { gone.push(...ids); all = all.filter(r => !ids.includes(r[0])); },
     details: ({ what }) => what === "files" ? files(40) : what === "trackers" ? [["works", 88, "tracker.example.org", ""], ["fails", 0, "old.example.net", "timed out"], ["waiting", 0, "third.example.com", ""]] : Array.from({ length: 12 }, (_, i) => [i * 9e4, i * 8e4, i % 3 * 2e4, i % 2 === 0, i % 3 > 0, ["qBittorrent 5.1", "Transmission 4", ""][i % 3]]),
     // ?old=open, nothing, database: what qBittorrent looks like. ?evil: some that can't come.

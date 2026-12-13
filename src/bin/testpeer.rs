@@ -17,6 +17,9 @@
 //!   honryuu-testpeer close-check <new folder> <honryuu-engine.exe> <how many>
 //!       closes the real download part in its box, also frozen, also in a
 //!       hurry. With a VPN that doesn't exist, so nothing is ever sent.
+//!   honryuu-testpeer relocate-check <new folder> <honryuu-engine.exe> <folder on another drive> <adapter>
+//!       moves and renames made-up torrents with the real download part in its
+//!       box. <adapter>: "none", or the id of one. With one, each is also checked completely, read by the box itself.
 //!   honryuu-testpeer cycles <log file> <awake seconds> <sleep seconds>...
 //!       put the PC to sleep and wake it again, once per <sleep seconds> given.
 //!       Needs wake timers allowed in the power plan. Waits until nobody has
@@ -34,7 +37,8 @@ use std::time::{Duration, Instant};
 
 use honryuu::config::Config;
 use honryuu::supervisor::{grant_box, queue, Supervisor};
-use honryuu::view::{Command, Leaving, Shared};
+use honryuu::store::Prefs;
+use honryuu::view::{Act, Command, Leaving, Row, Shared};
 use honryuu::wall::{make_torrent, Session};
 
 fn make_data(path: &str, mb: u64) -> Result<(), String> {
@@ -303,6 +307,237 @@ fn close_check(dir: &Path, exe: &Path, n: usize) -> Result<(), String> {
     if bad > 0 { Err(format!("{bad} things went wrong")) } else { Ok(()) }
 }
 
+/// One running Honryuu without a window.
+struct Running {
+    tx: std::sync::mpsc::Sender<Command>,
+    view: Shared,
+    leaving: Leaving,
+    t: std::thread::JoinHandle<Result<i32, String>>,
+}
+
+impl Running {
+    fn start(home: &Path, cfg: &Config, exe: &Path) -> Running {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (view, leaving) = (Shared::default(), Leaving::default());
+        let book = std::sync::Arc::new(std::sync::Mutex::new(honryuu::records::Records::open(home)));
+        let (home, cfg, exe, v, l) = (home.to_path_buf(), cfg.clone(), exe.to_path_buf(), view.clone(), leaving.clone());
+        let t = std::thread::spawn(move || {
+            let mut s = Supervisor::new(home, cfg, exe, false, None)?;
+            s.connect(rx, v, book, l);
+            Ok(s.run())
+        });
+        Running { tx, view, leaving, t }
+    }
+    fn row(&self, id: &str) -> Row {
+        self.view.lock().unwrap().rows.get(id).cloned().unwrap_or_default()
+    }
+    fn said(&self) -> String {
+        self.view.lock().unwrap().notices.back().map(|n| n.text.clone()).unwrap_or_default()
+    }
+    fn until(&self, what: &str, most: u64, f: impl Fn(&Running) -> bool) -> Result<(), String> {
+        let start = Instant::now();
+        while !f(self) {
+            if start.elapsed() > Duration::from_secs(most) {
+                return Err(format!("{what}: didn't happen in {most} s. Last said: {}", self.said()));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+    fn end(self, hurry: bool) {
+        self.leaving.say(hurry);
+        let _ = self.tx.send(Command::Quit);
+        let _ = self.t.join();
+    }
+}
+
+fn sums(dir: &Path) -> std::collections::BTreeMap<String, u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut all = std::collections::BTreeMap::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (p, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+        if p.is_dir() {
+            all.extend(sums(&p).into_iter().map(|(n, s)| (format!("{name}\\{n}"), s)));
+        } else {
+            let mut h = DefaultHasher::new();
+            h.write(&fs::read(&p).unwrap_or_default());
+            all.insert(name, h.finish());
+        }
+    }
+    all
+}
+
+fn relocate_check(dir: &Path, exe: &Path, other: &Path, adapter: &str) -> Result<(), String> {
+    let text = |e: std::io::Error| e.to_string();
+    let (home, down) = (dir.join("home"), dir.join("downloads"));
+    fs::create_dir_all(down.join("Set\\sub")).map_err(text)?;
+    fs::create_dir_all(home.join("torrents")).map_err(text)?;
+    let path = |p: &str| down.join(p).to_string_lossy().into_owned();
+    for (f, mb) in [("Set\\one.bin", 6), ("Set\\sub\\two.bin", 3), ("single.bin", 5), ("half.bin", 8), ("big.bin", 1500)] {
+        make_data(&path(f), mb)?;
+    }
+    // Looked at once without any network, as if they had arrived long ago.
+    let quiet = "listen_interfaces=\nenable_upnp=false\nenable_natpmp=false\nenable_lsd=false\nenable_dht=false\nenable_outgoing_utp=false\nenable_incoming_utp=false\nenable_outgoing_tcp=false\nenable_incoming_tcp=false\nalert_mask=-1\n";
+    let s = Session::new(quiet)?;
+    let mut ids = HashMap::new();
+    for f in ["Set", "single.bin", "half.bin", "big.bin"] {
+        let t = make_torrent(&path(f), 0)?;
+        if f == "half.bin" {
+            use std::io::{Seek, SeekFrom};
+            let mut h = fs::OpenOptions::new().write(true).open(path(f)).map_err(text)?;
+            h.seek(SeekFrom::Start(3 << 20)).and_then(|_| h.write_all(&vec![0; 2 << 20])).map_err(text)?;
+        }
+        let at = home.join("torrents").join(f.replace('.', "-")).with_extension("torrent");
+        fs::write(&at, &t).map_err(text)?;
+        Prefs { added: 1_700_000_000, finished: if f == "half.bin" { 0 } else { 1_700_000_100 }, folder: down.clone(), ..Prefs::default() }.save(&at);
+        ids.insert(s.add(&t, None, &down.to_string_lossy(), 2, &[], "")?, at);
+    }
+    let start = Instant::now();
+    while ids.values().any(|t| !t.with_extension("resume").exists()) {
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err("they weren't checked in time".into());
+        }
+        s.report();
+        for e in s.poll(200) {
+            let f: Vec<&str> = e.text.split(' ').collect();
+            // Looked at, whether complete or not.
+            if e.kind == "torrent" && f.len() > 2 && matches!(f[1], "3" | "4" | "5") {
+                s.command(f[0], "torrent", 0);
+            }
+            if let ("resume", Some(b)) = (e.kind.as_str(), e.blob) {
+                fs::write(ids[&e.text].with_extension("resume"), b).map_err(text)?;
+            }
+        }
+    }
+    drop(s);
+    let id = |n: &str| ids.iter().find(|(_, t)| t.file_stem().is_some_and(|s| s == n)).map(|(i, _)| i.clone()).unwrap();
+    let (set, single, half, big) = (id("Set"), id("single-bin"), id("half-bin"), id("big-bin"));
+
+    let mut cfg = Config { download_dir: down.clone(), natpmp: false, manual_port: 41_999, dht: false, ..Config::default() };
+    let offline = adapter == "none";
+    if offline {
+        (cfg.vpn.guid, cfg.vpn.friendly_name, cfg.vpn.description) = ("{00000000-0000-0000-0000-00000000dead}".into(), "No such VPN".into(), "Made up for a test".into());
+    } else {
+        cfg.vpn = honryuu::adapters::list().iter().find(|a| a.guid.eq_ignore_ascii_case(adapter)).map(honryuu::adapters::Fingerprint::of).ok_or("that adapter isn't there")?;
+    }
+    cfg.save(&home).map_err(text)?;
+    grant_box(&home, &cfg, exe)?;
+    let before = sums(&down);
+    let mut r = Running::start(&home, &cfg, exe);
+    let rests = |r: &Running, i: &str| !matches!(r.row(i).state, "" | "checking" | "moving" | "error");
+    r.until("starting", 60, |r| ids.keys().all(|i| rests(r, i) && r.row(i).has_files))?;
+    let progress = r.row(&half).ppm;
+    println!("started: {} there, half of one at {progress}", ids.len());
+    let go = |r: &Running, i: &str, to: &Path| r.tx.send(Command::Move { ids: vec![i.to_string()], folder: to.to_path_buf() });
+    // There, with all its pieces, and the box reads all of it again.
+    let fine = |r: &Running, what: &str, i: &str, to: &Path, files: &[(&str, &str)]| -> Result<(), String> {
+        let ppm = if i == half { progress } else { 1_000_000 };
+        r.until(what, 120, |r| rests(r, i) && r.row(i).folder == to && r.row(i).ppm == ppm)?;
+        for (now, was) in files {
+            let f = sums(&to.join(now).parent().unwrap().to_path_buf());
+            let name = Path::new(now).file_name().unwrap().to_string_lossy().into_owned();
+            if f.get(&name) != before.get(*was) {
+                return Err(format!("{what}: {now} isn't what it was"));
+            }
+        }
+        // The box may write into each of its files there.
+        for (now, _) in files {
+            let out = std::process::Command::new("icacls").arg(to.join(now)).output().map_err(text)?;
+            let out = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            if !out.lines().any(|l| (l.contains("honryuu") || l.contains("s-1-15-2-")) && (l.contains("(m") || l.contains("w,") || l.contains("(f"))) {
+                return Err(format!("{what}: the box has no right to {now}: {out}"));
+            }
+        }
+        if offline {
+            println!("ok: {what}");
+            return Ok(());
+        }
+        let _ = r.tx.send(Command::Act { ids: vec![i.into()], act: Act::Recheck });
+        // A small one is checked before anybody sees it. That it really
+        // happens shows at the end, with a broken one.
+        std::thread::sleep(Duration::from_secs(4));
+        r.until(&format!("{what}: checked"), 120, |r| rests(r, i))?;
+        if r.row(i).ppm != ppm {
+            return Err(format!("{what}: after checking it's at {} and not {ppm}", r.row(i).ppm));
+        }
+        println!("ok: {what}");
+        Ok(())
+    };
+    let (new, mixed) = (dir.join("new"), dir.join("mixed"));
+    for d in [&new, &mixed] {
+        fs::create_dir_all(d).map_err(text)?;
+    }
+    fs::write(mixed.join("something of mine.txt"), "mine").map_err(text)?;
+    let set_files = [("Set\\one.bin", "Set\\one.bin"), ("Set\\sub\\two.bin", "Set\\sub\\two.bin")];
+
+    let _ = go(&r, &set, &new);
+    fine(&r, "a folder, to an empty one", &set, &new, &set_files)?;
+    let _ = go(&r, &set, &mixed);
+    fine(&r, "a folder, beside other things", &set, &mixed, &set_files)?;
+    let _ = go(&r, &single, &mixed);
+    fine(&r, "a file, beside other things", &single, &mixed, &[("single.bin", "single.bin")])?;
+    let _ = go(&r, &half, &mixed);
+    r.until("half of one is refused there", 20, |r| r.said().contains("isn't complete yet"))?;
+    println!("ok: half of one is refused beside other things");
+    let _ = go(&r, &half, &new);
+    fine(&r, "half of one, to a folder of ours", &half, &new, &[("half.bin", "half.bin")])?;
+    for (name, disk) in [("My set 水", "My set 水"), ("", "Set")] {
+        let _ = r.tx.send(Command::Rename { id: set.clone(), name: name.into(), disk: true });
+        r.until("new name on the disk", 60, |_| mixed.join(disk).join("sub\\two.bin").exists())?;
+        fine(&r, &format!("a folder called {disk}"), &set, &mixed, &[(&format!("{disk}\\sub\\two.bin"), "Set\\sub\\two.bin")])?;
+    }
+    let _ = r.tx.send(Command::Rename { id: single.clone(), name: "better".into(), disk: true });
+    r.until("new name of a file", 60, |_| mixed.join("better.bin").exists())?;
+    fine(&r, "a file with another name", &single, &mixed, &[("better.bin", "single.bin")])?;
+
+    fs::create_dir_all(other).map_err(text)?;
+    let _ = r.tx.send(Command::Move { ids: vec![set.clone(), single.clone(), half.clone()], folder: other.into() });
+    fine(&r, "a folder, to another drive", &set, other, &set_files)?;
+    fine(&r, "a renamed file, to another drive", &single, other, &[("better.bin", "single.bin")])?;
+    fine(&r, "half of one, to another drive", &half, other, &[("half.bin", "half.bin")])?;
+
+    // Stopped in the middle, closed in the middle, cut off in the middle.
+    let copying = |r: &Running| r.row(&big).state == "moving" && r.row(&big).ppm > 50_000;
+    let nothing_left = || !sums(other).keys().any(|k| k.contains("big.bin"));
+    let _ = go(&r, &big, other);
+    r.until("copying", 60, copying)?;
+    let _ = r.tx.send(Command::StopMoving);
+    fine(&r, "stopped in the middle", &big, &down, &[("big.bin", "big.bin")])?;
+    let mut bad = !nothing_left();
+    for hurry in [false, true] {
+        let _ = go(&r, &big, other);
+        r.until("copying", 60, copying)?;
+        let start = Instant::now();
+        r.end(hurry);
+        println!("closed in the middle{} in {} ms", if hurry { ", in a hurry," } else { "" }, start.elapsed().as_millis());
+        // A real end takes the thread with it; here it may still be at it.
+        std::thread::sleep(Duration::from_secs(15));
+        r = Running::start(&home, &cfg, exe);
+        r.until("starting again", 60, |r| ids.keys().all(|i| rests(r, i) && r.row(i).has_files))?;
+        fine(&r, "closed in the middle", &big, &down, &[("big.bin", "big.bin")])?;
+        bad |= !nothing_left();
+    }
+    let _ = go(&r, &big, other);
+    fine(&r, "a big one, to another drive", &big, other, &[("big.bin", "big.bin")])?;
+    r.end(false);
+    r = Running::start(&home, &cfg, exe);
+    r.until("starting again", 60, |r| ids.keys().all(|i| rests(r, i) && r.row(i).has_files))?;
+    for i in ids.keys() {
+        fine(&r, "still there after a new start", i, other, &[])?;
+    }
+    if !offline {
+        fs::write(other.join("better.bin"), vec![7; 5 << 20]).map_err(text)?;
+        let _ = r.tx.send(Command::Act { ids: vec![single.clone()], act: Act::Recheck });
+        r.until("a broken one is noticed", 60, |r| rests(r, &single) && r.row(&single).ppm == 0)?;
+        println!("ok: a broken one is noticed, so the checks are real");
+    }
+    r.end(false);
+    let left = sums(&down).len() + sums(&new).len() + sums(&mixed).len() - 1;
+    let notes = fs::read_dir(home.join("torrents")).map_err(text)?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "moving" || x == "tmp")).count();
+    println!("left behind: {left} files, {notes} notes, half copies: {bad}. Empty folders gone: {}", !down.join("Set").exists() && !mixed.join("Set").exists());
+    if left + notes > 0 || bad { Err("something was left behind".into()) } else { Ok(()) }
+}
+
 fn log_line(state: &Path, msg: &str) {
     let l = format!("{} {msg}", honryuu::log::stamp());
     println!("{l}");
@@ -569,6 +804,7 @@ fn main() {
         }
         Some("limit-check") if args.len() == 3 => limit_check(Path::new(&args[1]), args[2].parse().unwrap_or(55)),
         Some("close-check") if args.len() == 4 => close_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(40)),
+        Some("relocate-check") if args.len() == 5 => relocate_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4]),
         Some("move-check") if args.len() == 2 => move_check(Path::new(&args[1])),
         Some("run") if args.len() >= 3 => run(Path::new(&args[1]), Path::new(&args[2]), args.get(3).and_then(|x| x.parse().ok()).unwrap_or(0)),
         _ => Err("usage: honryuu-testpeer make-data <file> <MB> | make-torrent <path> <out.torrent> | run <state> <endpoint file> [KB/s]".into()),

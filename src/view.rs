@@ -3,6 +3,7 @@
 //! the worker's texts and checks every path again before touching a file.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,11 @@ pub enum Command {
     Act { ids: Vec<String>, act: Act },
     Priorities { id: String, prio: Vec<u8> },
     Label { ids: Vec<String>, label: String, on: bool },
+    /// To another folder, one after the other. Waits for each to be idle.
+    Move { ids: Vec<String>, folder: PathBuf },
+    /// Empty = its own name. `disk`: its file or folder gets the name too.
+    Rename { id: String, name: String, disk: bool },
+    StopMoving,
     Files { id: String, reply: Reply<Vec<FileRow>> },
     Trackers { id: String, reply: Reply<Vec<TrackerRow>> },
     People { id: String, reply: Reply<Vec<PersonRow>> },
@@ -118,7 +124,8 @@ pub struct Row {
     pub rev: u64,
     pub name: String,
     /// "error", "paused", "queued", "checking", "asking" (a magnet link that
-    /// doesn't know its files yet), "downloading", "sharing", "done".
+    /// doesn't know its files yet), "downloading", "sharing", "done", "moving"
+    /// (then `ppm` says how much of that is done).
     pub state: &'static str,
     pub error: String,
     pub ppm: i64,
@@ -137,7 +144,7 @@ pub struct Row {
     pub forced: bool,
     pub has_files: bool,
     /// Where it's saved.
-    pub folder: std::path::PathBuf,
+    pub folder: PathBuf,
     pub labels: Vec<String>,
     /// The names of its trackers.
     pub hosts: Vec<String>,

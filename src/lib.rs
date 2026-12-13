@@ -19,6 +19,7 @@ pub mod problems;
 pub mod proto;
 pub mod rand;
 pub mod records;
+pub mod relocate;
 pub mod sandbox;
 pub mod sockets;
 pub mod startup;

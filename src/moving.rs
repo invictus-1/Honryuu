@@ -533,7 +533,7 @@ pub fn tops<'a>(all: impl Iterator<Item = &'a Old>) -> Tops {
 /// No part of it is a link to another place. Asked from the drive down, and
 /// the first link ends it, so nothing behind one is ever touched: it could be
 /// on the network. `known` are folders that were looked at before.
-fn no_links(path: &Path, known: &mut HashSet<PathBuf>) -> bool {
+pub(crate) fn no_links(path: &Path, known: &mut HashSet<PathBuf>) -> bool {
     let mut at = PathBuf::new();
     for c in path.components() {
         at.push(c);
@@ -646,15 +646,15 @@ fn own_files(old: &Old) -> Result<Vec<PathBuf>, String> {
 }
 
 #[derive(Debug)]
-struct OwnFile {
-    path: String,
-    size: u64,
-    filler: bool,
+pub(crate) struct OwnFile {
+    pub path: String,
+    pub size: u64,
+    pub filler: bool,
 }
 
 /// The files of a torrent, in their order. None if anything about them isn't
 /// quite usual: then libtorrent may call them something else.
-fn files_of(torrent: &[u8]) -> Option<Vec<OwnFile>> {
+pub(crate) fn files_of(torrent: &[u8]) -> Option<Vec<OwnFile>> {
     let t = Reader::all(torrent)?;
     let info = t.get("info")?;
     let text = |b: &[u8]| std::str::from_utf8(b).ok().map(String::from);

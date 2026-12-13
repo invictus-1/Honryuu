@@ -65,7 +65,7 @@ const percent = ppm => ppm >= 1e6 ? "100" : (Math.min(999, Math.floor(ppm / 1000
 
 // ---------- state ----------
 
-const FIELDS = ["id", "name", "state", "error", "ppm", "people", "seeds", "known", "down", "up", "done", "size", "uploaded", "place", "added", "inOrder", "forced", "hasFiles", "labels", "hosts", "trackerOk", "private", "finished", "created", "sharedFor"];
+const FIELDS = ["id", "name", "state", "error", "ppm", "people", "seeds", "known", "down", "up", "done", "size", "uploaded", "place", "added", "inOrder", "forced", "hasFiles", "labels", "hosts", "trackerOk", "private", "finished", "created", "sharedFor", "folder"];
 const rows = new Map();
 let shown = [];
 let picked = new Set(), anchor = null, cursor = null;
@@ -90,6 +90,7 @@ function says(r) {
     case "paused": return r.hasFiles ? `Paused, ${part}` : "Paused";
     case "queued": return r.place >= 0 ? `Waiting its turn, number ${r.place + 1} in the queue` : "Waiting its turn";
     case "checking": return "Checking its files";
+    case "moving": return "Moving its files, then it goes on from there";
     case "asking": return r.people ? `Asking ${people(r.people)} what's in it` : "Looking for people who know what's in it";
     case "done": return `Finished, ${bytes(r.size)}`;
     case "sharing": return `Finished. Shared ${bytes(r.uploaded)} so far` + (r.people ? ` with ${people(r.people)} here now` : "");
@@ -153,11 +154,12 @@ function fillRow(p, r, y) {
   text(p.up, r.up > 0 ? "↑ " + speed(r.up) : "");
   const n = percent(r.ppm);
   if (p.num.data !== n) p.num.data = n;
-  if (p.stopped !== stopped) {
-    p.stopped = stopped;
+  const does = r.state === "moving" ? "Stop moving" : stopped ? "Start" : "Pause";
+  if (p.does !== does) {
+    p.does = does;
     p.icon.firstChild.setAttribute("d", stopped ? PLAY : PAUSE);
-    p.play.setAttribute("aria-label", stopped ? "Start" : "Pause");
-    p.play.title = stopped ? "Start" : "Pause";
+    p.play.setAttribute("aria-label", does);
+    p.play.title = does;
   }
   if (p.fresh !== false) { p.fresh = false; requestAnimationFrame(() => p.fill.classList.remove("jump")); }
 }
@@ -236,6 +238,7 @@ list.addEventListener("keydown", ev => {
   else if (ev.key === "a" && ev.ctrlKey) { picked = new Set(shown.map(r => r.id)); redraw(); side(); }
   else if (ev.key === " ") toggle([...picked]);
   else if (ev.key === "Enter" && picked.size === 1) showFiles([...picked][0]);
+  else if (ev.key === "F2" && picked.size === 1) askName([...picked][0]);
   else if (ev.key === "Delete" && picked.size) askRemove([...picked]);
   else if (ev.key === "Escape") { picked.clear(); redraw(); side(); }
   else if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
@@ -247,10 +250,12 @@ list.addEventListener("keydown", ev => {
 
 const act = (ids, what) => ids.length && invoke("act", { ids, what }).then(news).catch(bad);
 function toggle(ids) {
-  const r = ids.map(id => rows.get(id)).filter(Boolean);
+  let r = ids.map(id => rows.get(id)).filter(Boolean);
+  if (r.length === 1 && r[0].state === "moving") { invoke("stop_moving").catch(bad); return; }
+  r = r.filter(x => x.state !== "moving");
   const off = r.filter(x => ["paused", "done", "error"].includes(x.state));
   if (off.length) act(off.map(x => x.id), "resume");
-  else act(ids, "pause");
+  else act(r.map(x => x.id), "pause");
 }
 const showFiles = id => invoke("show_files", { id }).catch(bad);
 
@@ -297,6 +302,10 @@ function rowMenu(x, y) {
   if (!all.length) return;
   const some = f => all.some(f), off = r => ["paused", "done", "error"].includes(r.state), one = all.length === 1;
   const queue = some(r => r.place >= 0);
+  if (all.every(r => r.state === "moving")) {
+    menu(x, y, [{ name: "Stop moving", run: () => invoke("stop_moving").catch(bad) }, one && { name: "Show in folder", run: () => showFiles(ids[0]), key: "Enter" }]);
+    return;
+  }
   menu(x, y, [
     some(off) && { name: "Start", run: () => act(ids, "resume"), key: "Space" },
     some(r => !off(r)) && { name: "Pause", run: () => act(ids, "pause"), key: some(off) ? null : "Space" },
@@ -310,6 +319,8 @@ function rowMenu(x, y) {
     queue && "-",
     some(r => r.hasFiles) && { name: "Check its files again", run: () => act(ids, "recheck") },
     { name: "Labels…", run: () => labelMenu(x, y, ids) },
+    one && { name: "Rename…", run: () => askName(ids[0]), key: "F2" },
+    some(r => r.hasFiles) && { name: "Move to another folder…", run: () => moveTo(ids) },
     { name: "Look for more people", run: () => act(ids, "ask") },
     "-",
     { name: one ? "Remove…" : `Remove ${all.length}…`, run: () => askRemove(ids), key: "Del", danger: true },
@@ -362,6 +373,24 @@ function toast(kind, t, ms = kind === "bad" ? 9000 : 5000) {
 }
 const bad = e => { pageError(e); toast("bad", e instanceof Error ? "Something in the window didn't work. Try again." : String(e)); };
 
+const moveTo = ids => invoke("move_to", { ids }).then(news).catch(bad);
+function askName(id) {
+  const r = rows.get(id);
+  if (!r || r.state === "moving") return;
+  const name = h("input.field.wide", { autofocus: true, maxLength: 200, spellcheck: false, value: r.name, "aria-label": "New name" });
+  const disk = h("input", { type: "checkbox", checked: r.hasFiles }), wrong = h("p.wrong", { role: "alert" });
+  box(close => {
+    const put = () => invoke("rename", { id, name: name.value, disk: disk.checked }).then(() => { close(); news(); }).catch(e => text(wrong, String(e)));
+    name.addEventListener("keydown", ev => { if (ev.key === "Enter") put(); });
+    return [
+      h("h2", {}, "New name"), h("p", {}, "It goes on sharing under it. Leave it empty to get its own name back."),
+      h("div.inside", {}, name, r.hasFiles && h("label.check", { style: "margin-top:10px" }, disk, h("span", {}, "Also on the disk", h("small", {}, "Its file or folder gets this name too. What kind of file it is stays.")))),
+      wrong,
+      h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Cancel"), h("button.go", { onclick: put }, "Rename")),
+    ];
+  });
+  name.select();
+}
 function askRemove(ids) {
   const all = ids.map(id => rows.get(id)).filter(Boolean);
   if (!all.length) return;
@@ -596,7 +625,7 @@ function openPage() {
 }
 function buildAbout() {
   const id = sideId, dl = h("dl"), v = {};
-  for (const [k, n] of [["state", "State"], ["done", "Downloaded"], ["left", "Time left"], ["shared", "Shared"], ["time", "Shared for"], ["people", "Connected"], ["known", "Seen so far"], ["place", "In the queue"], ["kind", "Kind"], ["added", "Added"], ["finished", "Finished"], ["made", "Torrent made"]]) {
+  for (const [k, n] of [["state", "State"], ["done", "Downloaded"], ["left", "Time left"], ["shared", "Shared"], ["time", "Shared for"], ["people", "Connected"], ["known", "Seen so far"], ["place", "In the queue"], ["kind", "Kind"], ["folder", "Folder"], ["added", "Added"], ["finished", "Finished"], ["made", "Torrent made"]]) {
     v[k] = h("dd");
     dl.append(h("dt", {}, n), v[k]);
   }
@@ -607,7 +636,7 @@ function buildAbout() {
     dl, h("div.set", { style: "margin-top:14px" }, h("span", {}, "Download in order", h("small", {}, "From start to end. Handy for watching early, a bit slower.")), inOrder));
   sideParts.about = { v, go, inOrder };
 }
-const STATES = { error: "Problem", paused: "Paused", queued: "Waiting its turn", checking: "Checking files", asking: "Asking what's in it", downloading: "Downloading", sharing: "Sharing", done: "Finished" };
+const STATES = { error: "Problem", paused: "Paused", queued: "Waiting its turn", checking: "Checking files", moving: "Moving its files", asking: "Asking what's in it", downloading: "Downloading", sharing: "Sharing", done: "Finished" };
 function sideNow() {
   const r = rows.get(sideId);
   if (!r || !sideParts) return;
@@ -615,7 +644,7 @@ function sideNow() {
   const a = sideParts.about;
   if (!a) return;
   const off = ["paused", "done", "error"].includes(r.state);
-  text(a.go, off ? "Start" : "Pause");
+  text(a.go, r.state === "moving" ? "Stop moving" : off ? "Start" : "Pause");
   a.inOrder.setAttribute("aria-checked", r.inOrder);
   text(a.v.state, r.state === "error" && r.error ? r.error : STATES[r.state] || "");
   text(a.v.done, r.hasFiles ? `${bytes(r.done)} of ${bytes(r.size)}` : "Not known yet");
@@ -625,6 +654,7 @@ function sideNow() {
   text(a.v.known, people(r.known));
   text(a.v.place, r.place >= 0 ? `Number ${r.place + 1}` + (r.forced ? ", started past it" : "") : "–");
   text(a.v.kind, !r.hasFiles ? "Not known yet" : r.private ? "Private" : "Open to everyone");
+  text(a.v.folder, r.folder);
   a.v.shared.title = `${r.uploaded.toLocaleString()} bytes`;
   const day = (e, t) => {
     text(e, t ? new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "–");

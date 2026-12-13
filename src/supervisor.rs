@@ -9,7 +9,7 @@
 //!    Windows itself, not only from libtorrent), and does anyone answer?
 //! 5. If not: again, then restart the worker. If that fails too, say so plainly.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr};
@@ -29,6 +29,7 @@ use crate::problem_list::Problem;
 use crate::problems::{note, Detail};
 use crate::records::{Book, Traffic};
 use crate::proto::{clean, read_line, FromWorker, ToWorker, MAX_LINE};
+use crate::relocate::{self, Outcome, Plan, Progress, To};
 use crate::sandbox::{self, Boxed, ContainerSid};
 use crate::sockets::{self, Kind, Where};
 use crate::store::{self, Prefs};
@@ -146,6 +147,14 @@ struct TorrentInfo {
     told: Option<Instant>,
     private: bool,
     hosts: Vec<String>,
+    /// As the torrent itself says it, not as the user called it.
+    own: String,
+    /// Its files are on their way to another place.
+    moving: Option<Arc<Progress>>,
+    /// A move was cut off and its drive isn't there. It mustn't run like this.
+    stuck: bool,
+    /// Where it was in the queue before it moved.
+    back_to: Option<i64>,
 }
 
 impl TorrentInfo {
@@ -155,6 +164,12 @@ impl TorrentInfo {
 
     fn state(&self) -> &'static str {
         let n = &self.n;
+        if self.moving.is_some() {
+            return "moving";
+        }
+        if self.stuck {
+            return "error";
+        }
         if !self.seen {
             return "checking";
         }
@@ -194,12 +209,12 @@ impl TorrentInfo {
             name,
             state: self.state(),
             error: self.error.clone(),
-            ppm: n[at::PPM].clamp(0, 1_000_000),
+            ppm: self.moving.as_ref().map_or(n[at::PPM].clamp(0, 1_000_000), |p| p.ppm()),
             people: n[at::PEOPLE],
             seeds: n[at::SEEDS],
             known: n[at::KNOWN],
-            down: n[at::DOWN],
-            up: n[at::UP],
+            down: if self.moving.is_some() { 0 } else { n[at::DOWN] },
+            up: if self.moving.is_some() { 0 } else { n[at::UP] },
             done: n[at::DONE],
             size: n[at::SIZE],
             uploaded: n[at::UPLOADED],
@@ -226,7 +241,32 @@ enum Asker {
     People(Reply<Vec<view::PersonRow>>),
     /// We ask ourselves, before moving the files to the Recycle Bin.
     Remove,
+    /// The same, before moving them to another folder.
+    Move,
 }
+
+/// One torrent on its way to another place (relocate.rs).
+struct Moving {
+    id: String,
+    to: To,
+    step: Step,
+    since: Instant,
+    progress: Arc<Progress>,
+}
+
+enum Step {
+    /// The box is asked for the files.
+    Asking,
+    Planning(Receiver<Result<Plan, String>>),
+    /// It saves how far it is, one last time.
+    Saving(Plan),
+    /// It lets go of the files.
+    LettingGo(Plan),
+    Going(Arc<Plan>, Receiver<Outcome>),
+}
+
+const WAS_STOPPED: &str = "That was stopped.";
+const CUT_OFF: &str = "It was being moved when Honryuu was cut off, and its drive isn't there. Connect it, then close Honryuu and open it again.";
 
 struct Ask {
     id: String,
@@ -265,6 +305,17 @@ pub const NOT_YET: &str = "The download part isn't running yet. Try again in a m
 /// Lets the box use more folders or files, for torrents that moved in. The
 /// caller has checked them. Written down first, so it can be taken back one day.
 pub fn grant_more(home: &Path, places: &[PathBuf]) -> Result<(), String> {
+    note_places(home, places)?;
+    let sid = ContainerSid::get()?;
+    places.iter().try_for_each(|p| sandbox::grant(p, &sid, sandbox::Access::Modify))
+}
+
+/// What the box got that way. The download folder isn't in it.
+pub fn box_places(home: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(home.join("box-folders.txt")).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()
+}
+
+pub fn note_places(home: &Path, places: &[PathBuf]) -> Result<(), String> {
     let list = home.join("box-folders.txt");
     let mut text = fs::read_to_string(&list).unwrap_or_default();
     let known: HashSet<String> = text.lines().map(str::to_lowercase).collect();
@@ -275,8 +326,7 @@ pub fn grant_more(home: &Path, places: &[PathBuf]) -> Result<(), String> {
             return Err("can't write the list of folders".into());
         }
     }
-    let sid = ContainerSid::get()?;
-    places.iter().try_for_each(|p| sandbox::grant(p, &sid, sandbox::Access::Modify))
+    Ok(())
 }
 
 /// Lets the box use its own program folder and the download folder.
@@ -351,6 +401,10 @@ pub struct Supervisor {
     asks: Vec<Ask>,
     /// Waits for libtorrent to let go of the files.
     to_bin: HashMap<String, (Instant, Vec<PathBuf>)>,
+    /// Waiting to be moved, the one that's on its way, and how many arrived.
+    to_move: VecDeque<(String, To)>,
+    moving: Option<Moving>,
+    moved: Vec<String>,
     slow: bool,
     book: Option<Book>,
     writer: store::Writer,
@@ -451,6 +505,9 @@ impl Supervisor {
             inspecting: HashMap::new(),
             asks: Vec::new(),
             to_bin: HashMap::new(),
+            to_move: VecDeque::new(),
+            moving: None,
+            moved: Vec::new(),
             slow: false,
             book: None,
             writer: store::Writer::new(),
@@ -757,7 +814,7 @@ impl Supervisor {
         let mut files: Vec<PathBuf> = rd
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("torrent") || x.eq_ignore_ascii_case("magnet")))
-            .filter(|p| !self.added_files.contains(p))
+            .filter(|p| !self.added_files.contains(p) && !self.on_its_way(p))
             .collect();
         // The order in the queue is the order in which they're added.
         let order = fs::read_to_string(self.home.join("order.txt")).unwrap_or_default();
@@ -790,7 +847,9 @@ impl Supervisor {
         let save_path = prefs.folder.to_string_lossy().into_owned();
         self.token = self.token.wrapping_add(1);
         let token = self.token;
-        let flags = prefs.flags();
+        // Cut off in a move, see relocate.rs: it waits.
+        let stuck = f.with_extension(relocate::NOTE).exists();
+        let flags = prefs.flags() | stuck as u32;
         let m = if f.extension().is_some_and(|x| x.eq_ignore_ascii_case("magnet")) {
             let uri = String::from_utf8(bytes).map_err(|_| "unreadable")?.trim().to_string();
             ToWorker::AddMagnet { token, uri, save_path, flags }
@@ -837,7 +896,7 @@ impl Supervisor {
     /// Our own files about a torrent (never what it downloaded).
     fn drop_files(&mut self, file: &Path) {
         self.added_files.remove(file);
-        for ext in ["torrent", "magnet", "resume", "conf", "names"] {
+        for ext in ["torrent", "magnet", "resume", "conf", "names", relocate::NOTE] {
             self.writer.put(file.with_extension(ext), None);
         }
     }
@@ -953,12 +1012,41 @@ impl Supervisor {
                     self.changed.insert(id);
                 }
             }
+            Command::Move { ids, folder } => {
+                for id in ids {
+                    self.to_move.retain(|(i, to)| *i != id || !matches!(to, To::Folder(_)));
+                    self.to_move.push_back((id, To::Folder(folder.clone())));
+                }
+            }
+            Command::Rename { id, name, disk } => {
+                let Some(t) = self.torrents.get_mut(&id) else { return };
+                t.prefs.name.clone_from(&name);
+                t.prefs.save_soon(&t.file, &self.writer);
+                t.name = if name.is_empty() { t.own.clone() } else { name.clone() };
+                if let (Some(b), true) = (&self.book, self.cfg.history) {
+                    b.lock().unwrap_or_else(|e| e.into_inner()).here(&id, t.prefs.added, &t.name, t.prefs.had);
+                }
+                self.changed.insert(id.clone());
+                if disk {
+                    self.to_move.push_back((id, To::Name(name)));
+                }
+            }
+            Command::StopMoving => {
+                self.to_move.clear();
+                if let Some(m) = &self.moving {
+                    m.progress.stop.store(true, Ordering::Relaxed);
+                }
+            }
             Command::Files { id, reply } => self.ask(id, "files", Asker::Files(reply)),
             Command::Trackers { id, reply } => self.ask(id, "trackers", Asker::Trackers(reply)),
             Command::People { id, reply } => self.ask(id, "people", Asker::People(reply)),
             Command::Remove { ids, files } => {
                 for id in ids {
                     let Some(t) = self.torrents.get(&id) else { continue };
+                    if t.moving.is_some() {
+                        self.notice("bad", format!("“{}” is being moved right now. Stop that first, or wait.", t.name));
+                        continue;
+                    }
                     if files && t.n[at::META] == 1 && self.worker.is_some() {
                         self.ask(id, "files", Asker::Remove);
                     } else {
@@ -1005,6 +1093,10 @@ impl Supervisor {
 
     fn act(&mut self, id: &str, act: Act) {
         let Some(t) = self.torrents.get_mut(id) else { return };
+        if t.stuck {
+            self.notice("bad", CUT_OFF.into());
+            return;
+        }
         let simple = match act {
             Act::Pause => {
                 t.prefs.paused = true;
@@ -1053,6 +1145,7 @@ impl Supervisor {
                 Asker::Files(r) => drop(r.send(Ok(view::parse_files(blob, 0, true)))),
                 Asker::Trackers(r) => drop(r.send(Ok(view::parse_trackers(blob)))),
                 Asker::People(r) => drop(r.send(Ok(view::parse_people(blob)))),
+                Asker::Move => self.plan_move(id, blob),
                 Asker::Remove => {
                     let folder = self.torrents.get(id).map(|t| t.prefs.folder.clone()).unwrap_or_default();
                     let paths = store::to_remove(&folder, &view::parse_files(blob, 0, true));
@@ -1080,6 +1173,196 @@ impl Supervisor {
         self.send(ToWorker::Remove { id: id.to_string() });
         self.changed.remove(id);
         self.view.lock().unwrap_or_else(|e| e.into_inner()).take(id);
+    }
+
+    // ---------- to another place ----------
+
+    fn on_its_way(&self, file: &Path) -> bool {
+        self.moving.as_ref().is_some_and(|m| matches!(m.step, Step::LettingGo(_) | Step::Going(..)) && self.torrents.get(&m.id).is_some_and(|t| t.file == file))
+    }
+
+    /// Looks after the one that's on its way, or starts with the next.
+    fn move_on(&mut self) {
+        let Some(m) = self.moving.take() else {
+            match self.to_move.pop_front() {
+                Some((id, to)) => self.start_move(id, to),
+                None if !self.moved.is_empty() => {
+                    let all = std::mem::take(&mut self.moved);
+                    self.notice("info", if let [one] = &all[..] { format!("“{one}” is in its new folder now.") } else { format!("{} torrents are in their new folder now.", all.len()) });
+                }
+                None => {}
+            }
+            return;
+        };
+        let stop = m.progress.stop.load(Ordering::Relaxed);
+        let since = m.since.elapsed();
+        match m.step {
+            Step::Asking if stop => {}
+            Step::Asking if since > Duration::from_secs(15) => self.no_move(&m.id, &m.to, "The download part didn't answer."),
+            Step::Planning(ref r) => match r.try_recv() {
+                _ if stop => {}
+                Ok(Ok(p)) if p.nothing() => {}
+                Ok(Ok(p)) => self.save_first(m.id, m.to, m.progress, p),
+                Ok(Err(e)) => self.no_move(&m.id, &m.to, &e),
+                Err(mpsc::TryRecvError::Disconnected) => self.no_move(&m.id, &m.to, "Something went wrong with its files."),
+                Err(mpsc::TryRecvError::Empty) => self.moving = Some(m),
+            },
+            Step::Saving(_) if stop => {
+                if let Some(t) = self.torrents.get_mut(&m.id) {
+                    t.moving = None;
+                    let arg = t.prefs.flags();
+                    self.changed.insert(m.id.clone());
+                    self.send(ToWorker::Command { id: m.id, what: "flags".into(), arg });
+                }
+            }
+            Step::Saving(_) if since > Duration::from_secs(5) || self.worker.is_none() => {
+                let id = m.id.clone();
+                self.moving = Some(m);
+                self.let_go(&id);
+            }
+            Step::LettingGo(_) if since > Duration::from_secs(10) || self.worker.is_none() => {
+                self.moving = Some(m);
+                self.go();
+            }
+            Step::Going(ref plan, ref r) => match r.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.changed.insert(m.id.clone());
+                    self.moving = Some(m);
+                }
+                r => {
+                    let plan = plan.clone();
+                    self.arrived(&m.id, &m.to, &plan, r.unwrap_or(Outcome::Stuck), true);
+                }
+            },
+            _ => self.moving = Some(m),
+        }
+    }
+
+    fn start_move(&mut self, id: String, to: To) {
+        let Some(t) = self.torrents.get(&id) else { return };
+        let why = match t.state() {
+            _ if self.worker.is_none() => NOT_YET,
+            _ if t.stuck => CUT_OFF,
+            _ if t.n[at::META] == 0 => "Its files aren't known yet.",
+            "checking" => "It's still checking its files. Try again when that's done.",
+            _ => "",
+        };
+        if !why.is_empty() {
+            self.no_move(&id, &to, why);
+            return;
+        }
+        self.moving = Some(Moving { id: id.clone(), to, step: Step::Asking, since: Instant::now(), progress: Arc::default() });
+        self.ask(id, "files", Asker::Move);
+    }
+
+    fn no_move(&self, id: &str, to: &To, why: &str) {
+        let name = self.torrents.get(id).map_or("", |t| t.name.as_str());
+        self.notice(if why == WAS_STOPPED { "info" } else { "bad" }, match to {
+            To::Folder(_) => format!("“{name}” stays where it is. {why}"),
+            To::Name(_) => format!("“{name}” kept its old name on the disk. {why}"),
+        });
+    }
+
+    /// The box has told the files. Looking at them can take a moment.
+    fn plan_move(&mut self, id: &str, blob: &[u8]) {
+        let (Some(t), Some(m)) = (self.torrents.get(id), self.moving.as_mut().filter(|m| m.id == id && matches!(m.step, Step::Asking))) else { return };
+        let job = relocate::Job {
+            home: self.home.clone(),
+            download_dir: self.cfg.download_dir.clone(),
+            torrent: t.file.clone(),
+            id: id.into(),
+            old: t.prefs.folder.clone(),
+            to: m.to.clone(),
+            finished: t.prefs.finished > 0,
+        };
+        let (tx, rx) = mpsc::channel();
+        let blob = blob.to_vec();
+        std::thread::spawn(move || tx.send(relocate::plan(&job, &blob)));
+        m.step = Step::Planning(rx);
+    }
+
+    fn save_first(&mut self, id: String, to: To, progress: Arc<Progress>, plan: Plan) {
+        let Some(t) = self.torrents.get_mut(&id) else { return };
+        t.moving = Some(progress.clone());
+        log!("torrent: {} goes to another place", short(&id));
+        self.changed.insert(id.clone());
+        self.send(ToWorker::Command { id: id.clone(), what: "flags".into(), arg: 1 });
+        self.send(ToWorker::Command { id: id.clone(), what: "torrent".into(), arg: 0 });
+        self.moving = Some(Moving { id, to, step: Step::Saving(plan), since: Instant::now(), progress });
+    }
+
+    /// Its progress is saved: now the box has to close the files.
+    fn let_go(&mut self, id: &str) {
+        let Some(m) = self.moving.as_mut().filter(|m| m.id == id && matches!(m.step, Step::Saving(_))) else { return };
+        let Step::Saving(plan) = std::mem::replace(&mut m.step, Step::Asking) else { return };
+        (m.step, m.since) = (Step::LettingGo(plan), Instant::now());
+        self.send(ToWorker::Remove { id: id.into() });
+    }
+
+    fn go(&mut self) {
+        let Some(m) = self.moving.as_mut() else { return };
+        let Some(t) = self.torrents.get(&m.id) else { return };
+        let Step::LettingGo(plan) = std::mem::replace(&mut m.step, Step::Asking) else { return };
+        let (plan, (tx, rx)) = (Arc::new(plan), mpsc::channel());
+        let (p, home, file, progress) = (plan.clone(), self.home.clone(), t.file.clone(), m.progress.clone());
+        std::thread::spawn(move || tx.send(p.carry_out(&home, &file, &progress)));
+        m.step = Step::Going(plan, rx);
+    }
+
+    /// Its files are at their place, the new one or still the old one. `again`:
+    /// it goes on sharing from there.
+    fn arrived(&mut self, id: &str, to: &To, plan: &Plan, how: Outcome, again: bool) {
+        let Some(t) = self.torrents.get_mut(id) else { return };
+        let file = t.file.clone();
+        let place = t.n[at::PLACE];
+        t.moving = None;
+        (t.seen, t.back_to) = (false, (place >= 0).then_some(place));
+        log!("torrent: {} {}", short(id), match &how { Outcome::Done { .. } => "is at its new place", Outcome::Back(_) => "is back at its old place", Outcome::Stuck => "is between two places" });
+        if let Outcome::Done { left } = how {
+            t.prefs.folder.clone_from(&plan.folder);
+            let name = t.name.clone();
+            t.prefs.save_soon(&file, &self.writer);
+            self.save_files(Duration::from_secs(5), Duration::from_millis(500));
+            // The same once more, beside what else is in there now.
+            if !relocate::settle(&file, plan) {
+                tell(Problem::ProgressSave, Detail::None);
+            }
+            if left {
+                self.notice("bad", format!("“{name}” is at its new place, but an old copy of a file couldn't be deleted. Another program may be using it."));
+            }
+            if matches!(to, To::Folder(_)) {
+                self.moved.push(name);
+            }
+        } else {
+            self.save_files(Duration::from_secs(5), Duration::from_millis(500));
+            if let Outcome::Back(why) = &how {
+                self.no_move(id, to, if why == relocate::STOPPED { WAS_STOPPED } else { why });
+            }
+        }
+        self.changed.insert(id.into());
+        if again {
+            if let Err(e) = self.add_file(file, None) {
+                log!("torrent: {} couldn't be added again ({e})", short(id));
+                tell(Problem::TorrentRestore, Detail::None);
+            }
+        }
+    }
+
+    /// We're closing. It goes back, or the next start goes on with it.
+    fn end_move(&mut self) {
+        self.to_move.clear();
+        let Some(Moving { id, to, step: Step::Going(plan, r), .. }) = self.moving.take() else { return };
+        if let Ok(how) = r.recv_timeout(if self.leaving.hurry() { Duration::from_millis(100) } else { Duration::from_secs(5) }) {
+            self.arrived(&id, &to, &plan, how, false);
+        }
+    }
+
+    /// libtorrent puts a new one at the end.
+    fn back_in_queue(&mut self, id: &str, place: i64) {
+        let last = self.torrents.iter().filter(|(i, t)| *i != id && t.n[at::PLACE] >= 0).count() as i64;
+        for _ in place..last.min(place.saturating_add(2000)) {
+            self.send(ToWorker::Command { id: id.into(), what: "up".into(), arg: 0 });
+        }
     }
 
     fn bin(&mut self, id: &str) {
@@ -1194,7 +1477,8 @@ impl Supervisor {
     }
 
     fn save_resume_blob(&mut self, id: &str, blob: &[u8]) {
-        let Some(info) = self.torrents.get(id) else { return };
+        // Without its drive it looks as if nothing were there.
+        let Some(info) = self.torrents.get(id).filter(|t| !t.stuck) else { return };
         self.writer.put(info.file.with_extension("resume"), Some(blob.to_vec()));
     }
 
@@ -1207,9 +1491,16 @@ impl Supervisor {
                     log!("torrent: added {}", short(&id));
                     let prefs = self.prefs_of(&file);
                     let t = self.torrents.entry(id.clone()).or_default();
+                    t.stuck = file.with_extension(relocate::NOTE).exists();
+                    if t.stuck {
+                        t.error = CUT_OFF.into();
+                    }
                     t.file = file;
                     t.prefs = prefs;
                     self.changed.insert(id.clone());
+                    if let Some(place) = self.torrents.get_mut(&id).and_then(|t| t.back_to.take()) {
+                        self.back_in_queue(&id, place);
+                    }
                     if let Some(r) = reply {
                         let _ = r.send(Ok(id));
                     }
@@ -1223,6 +1514,11 @@ impl Supervisor {
                         let _ = r.send(Err(e));
                     } else {
                         tell(Problem::TorrentRestore, Detail::None);
+                        // One that had moved is in the list already.
+                        if let Some((id, t)) = self.torrents.iter_mut().find(|(_, t)| t.file == file && !t.seen) {
+                            (t.seen, t.n[at::ERROR], t.error) = (true, 1, "It couldn't be started again. Close Honryuu and open it again.".into());
+                            self.changed.insert(id.clone());
+                        }
                     }
                 }
             }
@@ -1302,6 +1598,7 @@ impl Supervisor {
                     if b.len() <= MAX_LINE {
                         self.last_resume_at = Instant::now();
                         self.save_resume_blob(id, &b);
+                        self.let_go(id);
                     }
                 }
             }
@@ -1338,7 +1635,8 @@ impl Supervisor {
             "name" => {
                 if let Some((id, name)) = text.split_once(' ') {
                     if let Some(t) = self.torrents.get_mut(id) {
-                        t.name = if t.prefs.name.is_empty() { name.chars().take(300).collect() } else { t.prefs.name.clone() };
+                        t.own = name.chars().take(300).collect();
+                        t.name = if t.prefs.name.is_empty() { t.own.clone() } else { t.prefs.name.clone() };
                         self.changed.insert(id.to_string());
                         if let (Some(b), true) = (&self.book, self.cfg.history) {
                             b.lock().unwrap_or_else(|e| e.into_inner()).here(id, t.prefs.added, &t.name, t.prefs.had);
@@ -1378,7 +1676,12 @@ impl Supervisor {
             }
             // No blob = an empty list.
             "files" | "trackers" | "people" => self.answer(f[0], kind, &blob.unwrap_or_default()),
-            "removed" => self.bin(f[0]),
+            "removed" => {
+                self.bin(f[0]);
+                if self.moving.as_ref().is_some_and(|m| m.id == f[0] && matches!(m.step, Step::LettingGo(_))) {
+                    self.go();
+                }
+            }
             "torrent_error" | "file_error" => {
                 if let Some((id, why)) = text.split_once(' ') {
                     if let Some(t) = self.torrents.get_mut(id) {
@@ -1662,6 +1965,7 @@ impl Supervisor {
         for f in fs::read_dir(self.torrents_dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "tmp")) {
             let _ = fs::remove_file(f);
         }
+        relocate::recover(&self.torrents_dir());
         if let Err(e) = self.start_worker() {
             self.no_start(&e);
         }
@@ -1675,6 +1979,7 @@ impl Supervisor {
                 return 0;
             }
             self.drain();
+            self.move_on();
             if self.last_tick.elapsed() >= TICK {
                 self.last_tick = Instant::now();
                 self.tick();
@@ -1690,6 +1995,9 @@ impl Supervisor {
     /// Windows shuts down: in about two, also with a frozen worker.
     fn finish(&mut self) {
         self.leaving.say(false); // also stopped by a file, or by a window that's gone
+        if let Some(m) = &self.moving {
+            m.progress.stop.store(true, Ordering::Relaxed);
+        }
         self.send(ToWorker::SaveResume { only_if_needed: true });
         // In a hurry, first what needs no answer from the worker.
         let early = self.leaving.hurry();
@@ -1712,6 +2020,7 @@ impl Supervisor {
             self.save_book();
         }
         self.stop_worker("asked to stop");
+        self.end_move();
         if !self.save_files(Duration::from_secs(15), Duration::from_millis(600)) {
             log!("not everything could be saved in time; some progress is checked again next time");
             tell(Problem::ProgressSave, Detail::None);
@@ -2497,6 +2806,74 @@ mod attack {
         assert_eq!(lid(&s), 50);
         (s.cfg.active_downloads, s.cfg.active_seeds) = (0, 0);
         assert_eq!(lid(&s), 36);
+    }
+
+    /// A whole move with a made-up box: it's asked in the right order, lets go
+    /// first, and what the user changed meanwhile counts.
+    #[test]
+    fn moves_a_torrent() {
+        let mut s = victim();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target\\move-tests\\s-{:x}", rand::u16()));
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        s.cfg.download_dir.clone_from(&old);
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("a.txt"), "abc").unwrap();
+        let (f, id) = (s.torrents_dir().join("x.torrent"), "a".repeat(40));
+        fs::write(&f, "d").unwrap();
+        let row = format!("{id} 5 1000000 0 0 0 0 3 3 0 ok 4 0 1 0 1 0 0 0 0");
+        let until = |s: &mut Supervisor, f: &dyn Fn(&Supervisor) -> bool| {
+            let t = Instant::now();
+            while !f(s) {
+                assert!(t.elapsed() < Duration::from_secs(20));
+                s.move_on();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let last = |s: &Supervisor| s.view.lock().unwrap().notices.back().map(|n| (n.kind, n.text.clone()));
+        s.add_file(f.clone(), None).unwrap();
+        let t = s.token;
+        s.handle(FromWorker::Added(t, id.clone()));
+        say(&mut s, &ev("torrent", &row));
+        say(&mut s, &ev("name", &format!("{id} a.txt")));
+        // There's no box in this test, which is said plainly.
+        s.command(Command::Move { ids: vec![id.clone()], folder: new.clone() });
+        s.move_on();
+        assert!(s.moving.is_none() && last(&s).unwrap().1.contains(NOT_YET));
+        let go = |s: &mut Supervisor, to: To| {
+            s.moving = Some(Moving { id: id.clone(), to, step: Step::Asking, since: Instant::now(), progress: Arc::default() });
+            s.asks.push(Ask { id: id.clone(), what: "files", since: Instant::now(), to: Asker::Move });
+        };
+        go(&mut s, To::Folder(new.clone()));
+        s.handle(FromWorker::Event { kind: "files".into(), text: id.clone(), blob: Some(b"3 3 4 a.txt\n".to_vec()) });
+        let t = s.token;
+        until(&mut s, &|s| !matches!(s.moving.as_ref().unwrap().step, Step::Planning(_)));
+        assert_eq!((s.torrents[&id].state(), old.join("a.txt").exists()), ("moving", true));
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::Pause });
+        s.command(Command::Remove { ids: vec![id.clone()], files: true });
+        until(&mut s, &|s| s.moving.is_none());
+        assert!(s.token == t + 1 && new.join("a.txt").exists() && !old.join("a.txt").exists());
+        let p = Prefs::load(&f).unwrap();
+        assert!(p.folder == new && p.paused && !f.with_extension(relocate::NOTE).exists());
+        s.handle(FromWorker::Added(t + 1, id.clone()));
+        assert!(s.torrents[&id].prefs.folder == new && !s.torrents[&id].stuck);
+        s.move_on();
+        assert_eq!(last(&s).unwrap(), ("info", "“a.txt” is in its new folder now.".into()));
+        // A name for the list, and its own one again.
+        s.command(Command::Rename { id: id.clone(), name: "水".into(), disk: false });
+        assert!(s.torrents[&id].row().name == "水" && s.to_move.is_empty());
+        s.command(Command::Rename { id: id.clone(), name: String::new(), disk: true });
+        assert!(s.torrents[&id].row().name == "a.txt" && s.to_move.len() == 1);
+        // Cut off, and its drive is gone: it's in the list, but waits.
+        fs::write(f.with_extension(relocate::NOTE), format!("working\nsame drive\nQ:\\a\nQ:\\b\nQ:\\a\\x\tQ:\\b\\x\n")).unwrap();
+        relocate::recover(&s.torrents_dir());
+        s.add_file(f.clone(), None).unwrap();
+        let t = s.token;
+        s.handle(FromWorker::Added(t, id.clone()));
+        assert_eq!(s.torrents[&id].state(), "error");
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::Resume });
+        assert!(Prefs::load(&f).unwrap().paused && last(&s).unwrap().1 == CUT_OFF);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// What was added, stopped and ordered is still so after a restart.
