@@ -1,0 +1,776 @@
+//! Honryuu 奔流: the window.
+//!
+//! The page can only ask for the few things below. It never names a file on
+//! the PC by itself: files come from a dialog or from being dropped on the
+//! window, and both are handled here. Torrents are read in the box, not here.
+#![cfg_attr(not(feature = "testing"), windows_subsystem = "windows")]
+
+use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use honryuu::adapters::{self, Fingerprint};
+use honryuu::config::{Config, NUMBERS};
+use honryuu::problem_list::Problem;
+use honryuu::problems::{self, note, Detail};
+use honryuu::records::{Book, Records};
+use honryuu::store;
+use honryuu::supervisor::{book_not_saved, grant_box, tell, Supervisor};
+use honryuu::view::{Act, Command, FileRow, Info, Light, Shared, Source};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tauri::{window::Color, AppHandle, DragDropEvent, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
+
+const BIGGEST: u64 = 32 * 1024 * 1024;
+
+struct App {
+    home: PathBuf,
+    view: Shared,
+    book: Book,
+    engine: Mutex<Option<Engine>>,
+    /// Torrents somebody is looking at but hasn't added yet.
+    looked: Mutex<HashMap<u32, Vec<u8>>>,
+    next: AtomicU32,
+    closing: AtomicBool,
+    /// The last run ended without closing, and nobody has been told yet.
+    crashed: AtomicBool,
+}
+
+struct Engine {
+    tx: Sender<Command>,
+    thread: JoinHandle<()>,
+}
+
+type Res<T> = Result<T, String>;
+
+const NOT_RUNNING: &str = "The download part isn't running.";
+const STILL_SAVING: &str = "The download part is still saving. Try again in a moment.";
+const NO_ANSWER: &str = "No answer from the download part. Try again in a moment.";
+
+/// For looking at many files at once: a kind of problem is noted once, so the
+/// log doesn't tell how many there were.
+type Noted = Vec<Problem>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl App {
+    fn start(&self) {
+        let mut engine = lock(&self.engine);
+        if engine.as_ref().is_some_and(|e| !e.thread.is_finished()) {
+            return;
+        }
+        let (home, view, book) = (self.home.clone(), self.view.clone(), self.book.clone());
+        lock(&view).light = Light { state: "starting", ..Light::default() };
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            if let Err(e) = supervise(home, rx, view.clone(), book) {
+                honryuu::log!("can't start: {e}");
+                let mut v = lock(&view);
+                v.light = Light { state: "broken", problem: e, ..Light::default() };
+            }
+        });
+        *engine = Some(Engine { tx, thread });
+    }
+
+    /// Saves everything and stops, in a few seconds at most. False if it still
+    /// runs: there must never be two.
+    fn stop(&self, most: Duration) -> bool {
+        let Some(e) = lock(&self.engine).take() else { return true };
+        let _ = e.tx.send(Command::Quit);
+        let start = std::time::Instant::now();
+        while start.elapsed() < most {
+            if e.thread.is_finished() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        honryuu::log!("the download part took too long to stop");
+        // At Windows' shutdown it only gets a moment, and that's fine.
+        if most > Duration::from_secs(5) {
+            note(Problem::EngineSlowEnd, Detail::None);
+        }
+        *lock(&self.engine) = Some(e);
+        false
+    }
+
+    fn send(&self, c: Command) -> Res<()> {
+        let e = lock(&self.engine);
+        e.as_ref().and_then(|e| e.tx.send(c).ok()).ok_or_else(|| NOT_RUNNING.into())
+    }
+
+    fn ask<T>(&self, make: impl FnOnce(Sender<Res<T>>) -> Command) -> Res<T> {
+        let (tx, rx) = mpsc::channel();
+        self.send(make(tx))?;
+        rx.recv_timeout(Duration::from_secs(15)).map_err(|e| {
+            // The other case: it was stopped meanwhile, for example for new settings.
+            if e == mpsc::RecvTimeoutError::Timeout {
+                tell(Problem::EngineSilent, Detail::None);
+            }
+            NO_ANSWER.to_string()
+        })?
+    }
+
+    fn config(&self) -> Option<Config> {
+        Config::load(&self.home).ok()
+    }
+
+    /// Looks into a .torrent file: what's in it, or why it can't be used.
+    fn look(&self, path: &Path, noted: &mut Noted) -> Value {
+        let mut once = |p: Problem, d: Detail| {
+            if !noted.contains(&p) {
+                noted.push(p);
+                note(p, d);
+            }
+        };
+        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let read = std::fs::metadata(path).and_then(|m| if m.is_file() && m.len() <= BIGGEST { std::fs::read(path).map(Some) } else { Ok(None) });
+        if let Err(e) = &read {
+            once(Problem::TorrentOpen, e.into());
+        }
+        let readable = read.is_ok();
+        let r = read
+            .map_err(|_| "It can't be read.".to_string())
+            .and_then(|b| b.ok_or_else(|| "That isn't a torrent.".into()))
+            .and_then(|bytes| {
+                // A torrent always starts like this. Saves the box some nonsense.
+                if bytes.first() != Some(&b'd') {
+                    return Err("That isn't a torrent.".into());
+                }
+                let info: Info = self.ask(|reply| Command::Inspect { torrent: bytes.clone(), reply })?;
+                Ok((bytes, info))
+            });
+        match r {
+            Ok((bytes, info)) => {
+                let token = self.next.fetch_add(1, Ordering::Relaxed);
+                let mut looked = lock(&self.looked);
+                if looked.len() > 200 {
+                    looked.clear();
+                }
+                looked.insert(token, bytes);
+                json!({
+                    "token": token, "id": info.id, "name": info.name, "size": info.size, "private": info.private,
+                    "there": lock(&self.view).rows.contains_key(&info.id), "files": files_json(&info.files),
+                })
+            }
+            Err(e) => {
+                if readable && e != NOT_RUNNING && e != NO_ANSWER {
+                    once(Problem::TorrentDamaged, Detail::None);
+                }
+                json!({ "file": honryuu::proto::clean(file, 200), "problem": plain(&e) })
+            }
+        }
+    }
+}
+
+/// Notes the problem and hands the words on to the window.
+#[track_caller]
+fn noted<T>(p: Problem, r: Res<T>) -> Res<T> {
+    if r.is_err() {
+        note(p, Detail::None);
+    }
+    r
+}
+
+fn save(c: &Config, home: &Path) -> Res<()> {
+    c.save(home).map_err(|e| {
+        note(Problem::SettingsSave, &e);
+        format!("Couldn't save the settings: {e}")
+    })
+}
+
+fn supervise(home: PathBuf, rx: Receiver<Command>, view: Shared, book: Book) -> Res<()> {
+    let cfg = noted(Problem::EngineStart, Config::load(&home))?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("honryuu-engine.exe");
+    if !exe.is_file() {
+        note(Problem::EngineMissing, Detail::None);
+        return Err("honryuu-engine.exe is missing next to the program. Your antivirus may have moved it. Installing Honryuu again brings it back.".into());
+    }
+    noted(Problem::Folder, store::folder_ok(&cfg.download_dir))?;
+    noted(Problem::EngineBox, grant_box(&home, &cfg, &exe))?;
+    let mut s = noted(Problem::EngineBox, Supervisor::new(home, cfg, exe, cfg!(feature = "testing"), None))?;
+    s.connect(rx, view, book);
+    s.run();
+    Ok(())
+}
+
+/// libtorrent's messages in plain words, where we know better ones.
+fn plain(e: &str) -> String {
+    let l = e.to_lowercase();
+    for (has, say) in [
+        ("already", "It's already in your list."),
+        ("bad torrent", "This torrent file is broken."),
+        ("bad magnet", "That magnet link doesn't work."),
+        ("missing info-hash", "That magnet link doesn't work."),
+    ] {
+        if l.contains(has) {
+            return say.into();
+        }
+    }
+    e.to_string()
+}
+
+fn files_json(f: &[FileRow]) -> Vec<Value> {
+    f.iter().take(20_000).map(|f| json!([f.index, f.size, f.done, f.prio, f.path, f.danger])).collect()
+}
+
+#[tauri::command]
+fn boot(app: State<App>) -> Value {
+    json!({ "ready": app.config().is_some(), "version": env!("CARGO_PKG_VERSION"), "problem": lock(&app.book).problem.take(), "crashed": app.crashed.swap(false, Ordering::Relaxed) })
+}
+
+#[tauri::command]
+fn show(window: tauri::WebviewWindow) {
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+/// What changed since the page last asked.
+#[tauri::command]
+fn news(app: State<App>, since: u64) -> Value {
+    let v = lock(&app.view);
+    // Too far behind (or the first time): everything from the start.
+    let fresh = since == 0 || since < v.forgotten || since > v.rev;
+    let from = if fresh { 0 } else { since };
+    let rows: Vec<Value> = v
+        .rows
+        .iter()
+        .filter(|(_, r)| r.rev > from)
+        .map(|(id, r)| {
+            json!([
+                id, r.name, r.state, r.error, r.ppm, r.people, r.seeds, r.known, r.down, r.up, r.done, r.size, r.uploaded, r.place, r.added, r.in_order, r.forced, r.has_files, r.labels, r.hosts, r.tracker_ok, r.private, r.finished
+            ])
+        })
+        .collect();
+    let gone: Vec<&String> = if fresh { vec![] } else { v.removed.iter().filter(|(r, _)| *r > from).map(|(_, id)| id).collect() };
+    let notices: Vec<Value> = if fresh { vec![] } else { v.notices.iter().filter(|n| n.rev > from).map(|n| json!([n.kind, n.text])).collect() };
+    let l = &v.light;
+    json!({
+        "rev": v.rev, "fresh": fresh, "rows": rows, "gone": gone, "notices": notices,
+        "light": { "state": l.state, "vpn": l.vpn, "port": l.port, "nodes": l.dht_nodes, "incoming": l.incoming, "outside": l.outside, "slow": l.slow, "problem": l.problem },
+    })
+}
+
+// ---------- first start, VPN and folder ----------
+
+#[tauri::command(async)]
+fn vpns() -> Vec<Value> {
+    let mut all: Vec<_> = adapters::list().into_iter().filter(|a| a.is_vpn() && a.if_type != 24).collect();
+    all.sort_by_key(|a| (!a.up, a.friendly_name.to_lowercase()));
+    all.iter().map(|a| json!({ "id": a.guid, "name": a.friendly_name, "kind": a.description, "up": a.up && !a.ipv4.is_empty() })).collect()
+}
+
+#[tauri::command]
+fn first_folder() -> String {
+    Path::new(&std::env::var("USERPROFILE").unwrap_or_default()).join("Downloads").join("Honryuu").to_string_lossy().into_owned()
+}
+
+#[tauri::command(async)]
+fn pick_folder(handle: AppHandle, window: tauri::WebviewWindow) -> Res<Option<String>> {
+    let Some(p) = handle.dialog().file().set_parent(&window).set_title("Where should downloads go?").blocking_pick_folder() else { return Ok(None) };
+    let p = p.into_path().map_err(|e| e.to_string())?;
+    store::folder_ok(&p)?;
+    Ok(Some(p.to_string_lossy().into_owned()))
+}
+
+/// Chooses the VPN and the folder. Everything starts again with them.
+#[tauri::command(async)]
+fn choose(app: State<App>, vpn: String, folder: String) -> Res<()> {
+    let a = adapters::list().into_iter().find(|a| a.guid == vpn && a.is_vpn()).ok_or("That VPN isn't there any more.")?;
+    let folder = store::tidy(Path::new(&folder));
+    store::folder_ok(&folder)?;
+    std::fs::create_dir_all(&folder).map_err(|e| {
+        note(Problem::Folder, &e);
+        "That folder can't be made. Choose another one."
+    })?;
+    let mut c = app.config().unwrap_or_default();
+    if c.vpn.guid == a.guid && c.download_dir == folder && lock(&app.engine).is_some() {
+        return Ok(());
+    }
+    c.vpn = Fingerprint::of(&a);
+    c.download_dir = folder;
+    if !app.stop(Duration::from_secs(25)) {
+        return Err(STILL_SAVING.into());
+    }
+    save(&c, &app.home)?;
+    app.start();
+    Ok(())
+}
+
+// ---------- adding ----------
+
+#[tauri::command(async)]
+fn pick_torrents(handle: AppHandle, window: tauri::WebviewWindow, app: State<App>) -> Vec<Value> {
+    let mut noted = Noted::new();
+    let picked = handle.dialog().file().set_parent(&window).set_title("Choose torrents").add_filter("Torrents", &["torrent"]).blocking_pick_files().unwrap_or_default();
+    picked.into_iter().take(200).filter_map(|p| p.into_path().ok()).map(|p| app.look(&p, &mut noted)).collect()
+}
+
+/// Only in test builds: what a dropped file does, without dropping one.
+#[cfg(feature = "testing")]
+#[tauri::command(async)]
+fn look_at(app: State<App>, paths: Vec<PathBuf>) -> Vec<Value> {
+    let mut noted = Noted::new();
+    paths.iter().map(|p| app.look(p, &mut noted)).collect()
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    token: u32,
+    paused: bool,
+    in_order: bool,
+    /// One per file of the torrent, 0 = leave out. Empty = everything.
+    prio: Vec<u8>,
+}
+
+#[tauri::command(async)]
+fn add(app: State<App>, what: Choice) -> Res<String> {
+    let bytes = lock(&app.looked).get(&what.token).cloned().ok_or("Choose the torrent again.")?;
+    let r = app.ask(|reply| Command::Add { source: Source::Torrent(bytes), paused: what.paused, in_order: what.in_order, prio: what.prio, reply });
+    lock(&app.looked).remove(&what.token);
+    r.map_err(|e| plain(&e))
+}
+
+#[tauri::command]
+fn forget(app: State<App>, tokens: Vec<u32>) {
+    let mut l = lock(&app.looked);
+    for t in tokens {
+        l.remove(&t);
+    }
+}
+
+#[tauri::command(async)]
+fn add_magnet(app: State<App>, link: String, paused: bool) -> Res<String> {
+    let link = link.trim().to_string();
+    if !link.to_lowercase().starts_with("magnet:?") || link.len() > 64 * 1024 || link.contains(char::is_whitespace) {
+        return Err("That isn't a magnet link. It starts with \"magnet:?\".".into());
+    }
+    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused, in_order: false, prio: vec![], reply }).map_err(|e| plain(&e))
+}
+
+// ---------- torrents ----------
+
+#[tauri::command]
+fn act(app: State<App>, ids: Vec<String>, what: String) -> Res<()> {
+    let act = match what.as_str() {
+        "pause" => Act::Pause,
+        "resume" => Act::Resume,
+        "force" => Act::Force,
+        "in_order" => Act::InOrder(true),
+        "any_order" => Act::InOrder(false),
+        "recheck" => Act::Recheck,
+        "ask" => Act::Ask,
+        "top" => Act::Top,
+        "up" => Act::Up,
+        "down" => Act::Down,
+        "bottom" => Act::Bottom,
+        _ => return Err("unknown".into()),
+    };
+    app.send(Command::Act { ids, act })
+}
+
+#[tauri::command(async)]
+fn details(app: State<App>, id: String, what: String) -> Res<Value> {
+    Ok(match what.as_str() {
+        "files" => json!(files_json(&app.ask(|reply| Command::Files { id, reply })?)),
+        "trackers" => {
+            let t = app.ask(|reply| Command::Trackers { id, reply })?;
+            json!(t.iter().map(|t| json!([t.state, t.people, t.host, t.message])).collect::<Vec<_>>())
+        }
+        "people" => {
+            let p = app.ask(|reply| Command::People { id, reply })?;
+            json!(p.iter().map(|p| json!([p.ppm, p.down, p.up, p.came_to_us, p.encrypted, p.app])).collect::<Vec<_>>())
+        }
+        _ => return Err("unknown".into()),
+    })
+}
+
+#[tauri::command]
+fn priorities(app: State<App>, id: String, prio: Vec<u8>) -> Res<()> {
+    app.send(Command::Priorities { id, prio })
+}
+
+#[tauri::command]
+fn remove(app: State<App>, ids: Vec<String>, files: bool) -> Res<()> {
+    app.send(Command::Remove { ids, files })
+}
+
+/// Shows a torrent in the Explorer. Nothing is ever opened from here.
+#[tauri::command(async)]
+fn show_files(app: State<App>, id: String) -> Res<()> {
+    let folder = lock(&app.view).rows.get(&id).map(|r| r.folder.clone()).ok_or("It isn't in the list any more.")?;
+    let files = app.ask(|reply| Command::Files { id, reply }).unwrap_or_default();
+    let first = files.iter().find_map(|f| f.path.split('\\').next().and_then(|top| store::inside(&folder, top)));
+    let arg = match &first {
+        Some(p) => format!("/select,\"{}\"", p.display()),
+        None if folder.is_dir() => format!("\"{}\"", folder.display()),
+        None => return Err("The folder isn't there any more.".into()),
+    };
+    let explorer = Path::new(&std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("explorer.exe");
+    std::process::Command::new(explorer).raw_arg(arg).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn label(app: State<App>, ids: Vec<String>, label: String, on: bool) -> Res<()> {
+    app.send(Command::Label { ids, label, on })
+}
+
+// ---------- statistics and history ----------
+
+/// [hour since 1970, VPN, TCP in, TCP out, uTP in, out, DHT in, out, trackers in, out, files in, out]
+#[tauri::command(async)]
+fn stats(app: State<App>) -> Value {
+    let b = lock(&app.book);
+    let t: Vec<Value> = b.traffic.iter().map(|((h, v), t)| json!([h, v, t])).collect();
+    json!({ "vpns": b.vpns, "traffic": t })
+}
+
+#[tauri::command(async)]
+fn history(app: State<App>) -> Vec<Value> {
+    let b = lock(&app.book);
+    b.history.iter().map(|(id, e)| json!([id, e.name, e.size, e.down, e.up, e.added, e.finished, e.removed, e.private, !e.link.is_empty()])).collect()
+}
+
+#[tauri::command(async)]
+fn add_again(app: State<App>, id: String) -> Res<String> {
+    let link = lock(&app.book).history.get(&id).map(|e| e.link.clone()).filter(|l| !l.is_empty()).ok_or("There's no link saved for this one.")?;
+    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused: false, in_order: false, prio: vec![], reply }).map_err(|e| plain(&e))
+}
+
+fn saved(ok: bool) -> Res<()> {
+    if !ok {
+        book_not_saved();
+        return Err("Couldn't be saved. Is the disk full?".into());
+    }
+    Ok(())
+}
+
+/// Forgets some, or with none given everything that isn't in the list.
+#[tauri::command(async)]
+fn forget_history(app: State<App>, ids: Vec<String>) -> Res<()> {
+    let mut b = lock(&app.book);
+    if ids.is_empty() {
+        b.forget_history();
+    } else {
+        b.forget(&ids);
+    }
+    saved(b.save_clean())
+}
+
+#[tauri::command(async)]
+fn forget_stats(app: State<App>) -> Res<()> {
+    let mut b = lock(&app.book);
+    b.forget_traffic();
+    saved(b.save_clean())
+}
+
+// ---------- settings ----------
+
+#[tauri::command]
+fn settings(app: State<App>) -> Res<Value> {
+    let mut c = app.config().ok_or("No settings yet.")?;
+    let mut v = json!({
+        "vpn": c.vpn.guid, "vpn_name": c.vpn.friendly_name, "folder": c.download_dir.to_string_lossy(),
+        "dht": c.dht, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
+        "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history,
+    });
+    for k in NUMBERS {
+        v[k] = json!(c.number(k).map(|x| *x));
+    }
+    Ok(v)
+}
+
+/// Changes one setting. The VPN and the folder go through `choose`.
+#[tauri::command(async)]
+fn set(app: State<App>, name: String, value: Value) -> Res<()> {
+    let mut c = app.config().ok_or("No settings yet.")?;
+    let mut again = false;
+    let flag = || value.as_bool().ok_or("yes or no".to_string());
+    match name.as_str() {
+        "dht" => c.dht = flag()?,
+        "require_encryption" => c.require_encryption = flag()?,
+        "slow_on" => c.slow_on = flag()?,
+        "slow_plan" => c.slow_plan = flag()?,
+        "history" => c.history = flag()?,
+        "natpmp" => {
+            c.natpmp = flag()?;
+            again = true;
+        }
+        "manual_port" => {
+            c.manual_port = value.as_u64().filter(|p| *p == 0 || (1024..=65535).contains(p)).ok_or("A port between 1024 and 65535.")? as u16;
+            again = true;
+        }
+        k => {
+            let n = value.as_u64().filter(|n| *n <= 10_000_000).ok_or("a number")? as u32;
+            *c.number(k).ok_or("unknown")? = n;
+        }
+    }
+    if again {
+        if !app.stop(Duration::from_secs(25)) {
+            return Err(STILL_SAVING.into());
+        }
+        save(&c, &app.home)?;
+        app.start();
+        return Ok(());
+    }
+    // The supervisor saves it. Without one, we do.
+    save(&c, &app.home)?;
+    let _ = app.send(Command::Settings(Box::new(c)));
+    Ok(())
+}
+
+// ---------- what went wrong ----------
+
+/// The list of problems. It holds our own words and nothing else: `problems.rs`.
+#[tauri::command(async)]
+fn problem_log() -> Value {
+    let list: Vec<Value> = problems::list()
+        .into_iter()
+        .map(|p| json!({ "when": p.when, "version": p.version, "place": p.place, "what": p.what, "fix": p.fix, "code": p.code, "detail": p.detail, "spot": p.spot, "times": p.times }))
+        .collect();
+    json!({ "on": problems::is_on(), "list": list, "report": problems::report() })
+}
+
+/// False if it didn't work. The page says so.
+#[tauri::command(async)]
+fn clear_problems() -> bool {
+    problems::clear()
+}
+
+#[tauri::command(async)]
+fn record_problems(on: bool) -> bool {
+    problems::set_on(on)
+}
+
+/// An error in the page: which of our files, line and column, never its text.
+#[tauri::command(async)]
+fn page_problem(part: u8, line: u32, column: u32) {
+    const OURS: [&str; 4] = [include_str!("../ui/app.js"), include_str!("../ui/menu.js"), include_str!("../ui/book.js"), include_str!("../ui/scene.js")];
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    let seen = SEEN.load(Ordering::Relaxed);
+    if seen >= 10 {
+        return;
+    }
+    SEEN.store(seen + 1, Ordering::Relaxed);
+    // Only a place that really is in that file. The rest is 0:0.
+    let file = OURS.get(part as usize).unwrap_or(&OURS[0]);
+    let there = (line > 0).then(|| file.lines().nth(line as usize - 1)).flatten().is_some_and(|l| column as usize <= l.encode_utf16().count() + 1);
+    let (line, column) = if there { (line, column) } else { (0, 0) };
+    let p = match part {
+        1 => Problem::PageMenu,
+        2 => Problem::PageBook,
+        3 => Problem::PageRiver,
+        _ => Problem::Page,
+    };
+    note(p, Detail::Page(line, column));
+}
+
+// ---------- start ----------
+
+/// True if no other Honryuu uses this folder. Two would undo each other's files.
+/// Windows lets go of the name when the program ends, however it ends.
+fn alone_with(home: &Path) -> bool {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::raw::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(security: *const c_void, owned: i32, name: *const u16) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(window: *mut c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
+    }
+    const NOT_ALLOWED: i32 = 5;
+    const ALREADY_EXISTS: i32 = 183;
+    let mut h = DefaultHasher::new();
+    std::fs::canonicalize(home).unwrap_or_else(|_| home.into()).to_string_lossy().to_lowercase().hash(&mut h);
+    let name = honryuu::wide(&format!("Local\\Honryuu-{:016x}", h.finish()));
+    let m = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let e = std::io::Error::last_os_error().raw_os_error();
+    if m.is_null() && e == Some(NOT_ALLOWED) {
+        // It's there, but somebody with more rights opened it.
+        let (text, title) = (honryuu::wide("Honryuu is already open, started as administrator. Close that one first."), honryuu::wide("Honryuu"));
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x40) };
+        return false;
+    }
+    m.is_null() || e != Some(ALREADY_EXISTS)
+}
+
+static WINDOW: OnceLock<AppHandle> = OnceLock::new();
+
+/// Windows signs out or shuts down, and may end us right after saying so: the
+/// sign "still open" goes first, then whatever can be saved in a moment.
+fn watch_for_shutdown(window: &tauri::WebviewWindow) {
+    use std::os::raw::c_void;
+    type Proc = unsafe extern "system" fn(*mut c_void, u32, usize, isize, usize, usize) -> isize;
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowSubclass(hwnd: *mut c_void, proc: Proc, id: usize, data: usize) -> i32;
+        fn DefSubclassProc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize;
+    }
+    unsafe extern "system" fn after(hwnd: *mut c_void, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
+        const WM_ENDSESSION: u32 = 0x16;
+        if msg == WM_ENDSESSION && w != 0 {
+            leave();
+        }
+        DefSubclassProc(hwnd, msg, w, l)
+    }
+    let _ = WINDOW.set(window.app_handle().clone());
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe { SetWindowSubclass(hwnd.0 as _, after, 1, 0) };
+    }
+}
+
+/// The way out when there's no time.
+fn leave() {
+    problems::finish();
+    if let Some(app) = WINDOW.get().and_then(|w| w.try_state::<App>()) {
+        app.stop(Duration::from_millis(2500));
+    }
+    problems::finish();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let own_home = args.iter().position(|a| a == "--home").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let alone = own_home.is_some();
+    let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
+    let _ = std::fs::create_dir_all(&home);
+
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    if !alone {
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = (w.show(), w.unminimize(), w.set_focus());
+                }
+            }))
+            .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::all() & !tauri_plugin_window_state::StateFlags::VISIBLE).build());
+    }
+    builder
+        .invoke_handler(tauri::generate_handler![
+            #[cfg(feature = "testing")]
+            look_at,
+            boot, show, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem
+        ])
+        .setup(move |app| {
+            // Only here, a second copy of the program is gone already.
+            if !alone_with(&home) {
+                std::process::exit(0);
+            }
+            let crashed = problems::start(&home.join("Problems"));
+            let log = home.join("engine.log");
+            if !honryuu::log::TESTING {
+                if !honryuu::log::remove_old(&home) {
+                    note(Problem::OldLogs, Detail::None);
+                }
+            } else if std::fs::metadata(&log).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+                let _ = std::fs::rename(&log, home.join("engine-old.log"));
+            }
+            let _ = honryuu::log::open(&log);
+            let book = Records::open(&home);
+            if book.problem.is_some() {
+                note(if book.keeps() { Problem::BookRead } else { Problem::BookKey }, Detail::None);
+            }
+            app.manage(App {
+                home: home.clone(),
+                view: Arc::default(),
+                book: Arc::new(Mutex::new(book)),
+                engine: Mutex::new(None),
+                looked: Mutex::default(),
+                next: AtomicU32::new(1),
+                closing: AtomicBool::new(false),
+                crashed: AtomicBool::new(crashed),
+            });
+            // The page is inside the program. Its browser part gets no way to
+            // the internet at all: every address leads nowhere.
+            #[allow(unused_mut)]
+            let mut browser = String::from(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings \
+                 --proxy-server=http://127.0.0.1:9 --proxy-bypass-list=<-loopback>",
+            );
+            #[cfg(feature = "testing")]
+            browser.push_str(" --remote-debugging-port=9377");
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+                .title("Honryuu")
+                .inner_size(1240.0, 800.0)
+                .min_inner_size(820.0, 520.0)
+                .center()
+                .decorations(false)
+                .shadow(true)
+                .visible(false)
+                .background_color(Color(7, 22, 29, 255))
+                .additional_browser_args(&browser)
+                .data_directory(home.join("webview"))
+                .on_navigation(|u| u.scheme() == "tauri" || u.host_str() == Some("tauri.localhost"))
+                .build()?;
+            watch_for_shutdown(&window);
+            let state = app.state::<App>();
+            if state.config().is_some() {
+                state.start();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                let app = window.state::<App>();
+                api.prevent_close();
+                if app.closing.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                // Gone from sight at once; saving takes a moment longer.
+                let _ = window.hide();
+                let handle = window.app_handle().clone();
+                std::thread::spawn(move || {
+                    handle.state::<App>().stop(Duration::from_secs(25));
+                    handle.exit(0);
+                });
+            }
+            // Minimized, nothing has to be drawn.
+            WindowEvent::Resized(_) => {
+                if let Some(w) = window.app_handle().get_webview_window(window.label()) {
+                    let page: &tauri::Webview = w.as_ref();
+                    let _ = if window.is_minimized().unwrap_or(false) { page.hide() } else { page.show() };
+                }
+            }
+            WindowEvent::DragDrop(e) => match e {
+                DragDropEvent::Enter { paths, .. } => {
+                    let n = paths.iter().filter(|p| is_torrent(p)).count();
+                    let _ = window.emit("hover", n);
+                }
+                DragDropEvent::Leave => {
+                    let _ = window.emit("hover", -1);
+                }
+                DragDropEvent::Drop { paths, .. } => {
+                    let paths: Vec<PathBuf> = paths.iter().filter(|p| is_torrent(p)).take(200).cloned().collect();
+                    let window = window.clone();
+                    std::thread::spawn(move || {
+                        let app = window.state::<App>();
+                        let mut noted = Noted::new();
+                        let all: Vec<Value> = paths.iter().map(|p| app.look(p, &mut noted)).collect();
+                        let _ = window.emit("looked", all);
+                    });
+                }
+                _ => {}
+            },
+            _ => {}
+        })
+        .build(tauri::generate_context!())
+        .expect("Honryuu couldn't open its window")
+        .run(|_, e| {
+            if let tauri::RunEvent::Exit = e {
+                leave();
+            }
+        });
+}
+
+fn is_torrent(p: &Path) -> bool {
+    p.extension().is_some_and(|x| x.eq_ignore_ascii_case("torrent"))
+}

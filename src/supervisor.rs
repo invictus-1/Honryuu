@@ -1,0 +1,2255 @@
+//! The supervisor: watches the VPN, gets the port, checks that it really
+//! works, and keeps the boxed worker on the VPN only.
+//!
+//! After sleep, or when the VPN drops:
+//! 1. Windows tells us, and we also look for ourselves every half second.
+//! 2. VPN gone: all connections are closed and everything waits.
+//! 3. VPN back: get the port, open the connections again, tell trackers and DHT.
+//! 4. Check: are we listening on the VPN with the right port (asked from
+//!    Windows itself, not only from libtorrent), and does anyone answer?
+//! 5. If not: again, then restart the worker. If that fails too, say so plainly.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::{BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::rand;
+use crate::adapters::{self, Adapter};
+use crate::config::Config;
+use crate::log;
+use crate::natpmp::{self, Proto};
+use crate::problem_list::Problem;
+use crate::problems::{note, Detail};
+use crate::records::{Book, Traffic};
+use crate::proto::{clean, read_line, FromWorker, ToWorker, MAX_LINE};
+use crate::sandbox::{self, Boxed, ContainerSid};
+use crate::sockets::{self, Kind, Where};
+use crate::store::{self, Prefs};
+use crate::view::{self, Act, Command, FileRow, Info, Light, Reply, Row, Shared, Source};
+use crate::{dns, power};
+
+const TICK: Duration = Duration::from_millis(500);
+/// Fewer DHT nodes than this means we didn't really join.
+const ENOUGH_NODES: i64 = 10;
+/// Most bytes of worker messages waiting at once.
+const MAX_WAITING: usize = 128 * 1024 * 1024;
+/// Most log lines a minute that the worker can cause.
+const WORKER_LINES: u32 = 120;
+/// Statistics and history are written this often.
+const BOOK_EVERY: Duration = Duration::from_secs(120);
+const RENEW_EVERY: Duration = Duration::from_secs(45);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+const NO_PORT_GRACE: Duration = Duration::from_secs(30);
+const DHT_BOOTSTRAP: &[(&str, u16)] = &[
+    ("router.bittorrent.com", 6881),
+    ("dht.transmissionbt.com", 6881),
+    ("router.utorrent.com", 6881),
+    ("dht.libtorrent.org", 25401),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// No usable VPN: nothing is sent, everything waits.
+    NoVpn,
+    /// VPN there: asking for the port.
+    Starting,
+    /// Listening was requested: checking that it really happened.
+    Checking,
+    /// Working.
+    Up,
+    /// Recovery failed. Says so, and tries again every minute.
+    Failed,
+}
+
+struct WorkerConn {
+    boxed: Boxed,
+    rx: Receiver<(usize, Option<FromWorker>)>,
+    /// Bytes of messages waiting for us. The reader pauses above a limit.
+    waiting: Arc<AtomicUsize>,
+}
+
+impl WorkerConn {
+    fn took(&self, n: usize, m: Option<FromWorker>) -> Option<FromWorker> {
+        self.waiting.fetch_sub(n, Ordering::Relaxed);
+        m
+    }
+}
+
+/// Counts `key`, but only so many different ones.
+fn count(map: &mut BTreeMap<String, u64>, key: String, most: usize) {
+    let key = if map.len() >= most && !map.contains_key(&key) { "other".into() } else { key };
+    let n = map.entry(key).or_default();
+    *n = n.saturating_add(1);
+}
+
+/// Places in a "torrent" line after the id (status_line in wall.cpp).
+mod at {
+    pub const STATE: usize = 0;
+    pub const PPM: usize = 1;
+    pub const PEOPLE: usize = 2;
+    pub const SEEDS: usize = 3;
+    pub const DOWN: usize = 4;
+    pub const UP: usize = 5;
+    pub const DONE: usize = 6;
+    pub const SIZE: usize = 7;
+    pub const UPLOADED: usize = 8;
+    pub const ERROR: usize = 9;
+    pub const PLACE: usize = 10;
+    pub const PAUSED: usize = 11;
+    pub const META: usize = 14;
+    pub const SHARED_FOR: usize = 15;
+    pub const KNOWN: usize = 16;
+    pub const TOTAL_DOWN: usize = 17;
+    pub const TRACKER_OK: usize = 18;
+    pub const COUNT: usize = 19;
+}
+
+#[derive(Default, Clone)]
+struct TorrentInfo {
+    /// Our copy of the .torrent, or the .magnet until its files are known.
+    file: PathBuf,
+    prefs: Prefs,
+    name: String,
+    error: String,
+    n: [i64; at::COUNT],
+    /// The worker has told us about it at least once.
+    seen: bool,
+    private: bool,
+    hosts: Vec<String>,
+}
+
+impl TorrentInfo {
+    fn complete(&self) -> bool {
+        self.seen && self.n[at::META] == 1 && self.n[at::PPM] == 1_000_000
+    }
+
+    fn state(&self) -> &'static str {
+        let n = &self.n;
+        if !self.seen {
+            return "checking";
+        }
+        if self.prefs.paused && n[at::ERROR] == 0 {
+            return if self.complete() { "done" } else { "paused" };
+        }
+        if n[at::ERROR] == 1 || !self.error.is_empty() {
+            return "error";
+        }
+        if n[at::PAUSED] == 1 {
+            return if self.complete() { "done" } else { "queued" };
+        }
+        match n[at::STATE] {
+            1 | 7 => "checking",
+            _ if n[at::META] == 0 => "asking",
+            // 4 = everything that was wanted, 5 = everything there is
+            _ if self.complete() || matches!(n[at::STATE], 4 | 5) => "sharing",
+            _ => "downloading",
+        }
+    }
+
+    fn row(&self) -> Row {
+        let n = &self.n;
+        let name = if self.name.is_empty() { self.file.file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { self.name.clone() };
+        Row {
+            rev: 0,
+            name,
+            state: self.state(),
+            error: self.error.clone(),
+            ppm: n[at::PPM].clamp(0, 1_000_000),
+            people: n[at::PEOPLE],
+            seeds: n[at::SEEDS],
+            known: n[at::KNOWN],
+            down: n[at::DOWN],
+            up: n[at::UP],
+            done: n[at::DONE],
+            size: n[at::SIZE],
+            uploaded: n[at::UPLOADED],
+            place: n[at::PLACE],
+            added: self.prefs.added,
+            in_order: self.prefs.in_order,
+            forced: self.prefs.forced,
+            has_files: n[at::META] == 1,
+            folder: self.prefs.folder.clone(),
+            labels: self.prefs.labels.clone(),
+            hosts: self.hosts.clone(),
+            tracker_ok: n[at::TRACKER_OK] == 1,
+            private: self.private,
+            finished: self.prefs.finished,
+        }
+    }
+}
+
+enum Asker {
+    Files(Reply<Vec<FileRow>>),
+    Trackers(Reply<Vec<view::TrackerRow>>),
+    People(Reply<Vec<view::PersonRow>>),
+    /// We ask ourselves, before moving the files to the Recycle Bin.
+    Remove,
+}
+
+struct Ask {
+    id: String,
+    what: &'static str,
+    since: Instant,
+    to: Asker,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn local_day_minute() -> (u32, u32) {
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    (t.wDayOfWeek as u32, t.wHour as u32 * 60 + t.wMinute as u32)
+}
+
+/// Lets the box use its own program folder and the download folder.
+pub fn grant_box(home: &Path, cfg: &Config, exe: &Path) -> Result<(), String> {
+    let marker = home.join("box-granted.txt");
+    let own = exe.parent().ok_or("no program folder")?;
+    let want = format!("{}\n{}\n", own.display(), cfg.download_dir.display());
+    if cfg.download_dir.is_dir() && fs::read_to_string(&marker).ok().as_deref() == Some(want.as_str()) {
+        return Ok(());
+    }
+    let sid = ContainerSid::get()?;
+    fs::create_dir_all(&cfg.download_dir).map_err(|e| e.to_string())?;
+    sandbox::grant(own, &sid, sandbox::Access::ReadExecute)?;
+    sandbox::grant(&cfg.download_dir, &sid, sandbox::Access::Modify)?;
+    fs::write(&marker, want).map_err(|e| e.to_string())
+}
+
+pub struct Supervisor {
+    home: PathBuf,
+    cfg: Config,
+    exe: PathBuf,
+    sid: ContainerSid,
+    test_endpoint: bool,
+
+    worker: Option<WorkerConn>,
+    worker_starts: Vec<Instant>,
+
+    state: State,
+    state_since: Instant,
+    check_attempt: u32,
+    /// The port we listen on here. `port` is the one the outside world sees.
+    /// Never Proton's own number: those lie where Windows hands out ports to
+    /// any program, so somebody can take it while we sleep.
+    local_port: u16,
+    saved_port: u16,
+    listen_failed: bool,
+    vpn: Option<Adapter>,
+    known_vpn_addrs: HashSet<IpAddr>,
+
+    port: Option<u16>,
+    natpmp_epoch: Option<u32>,
+    last_renew: Instant,
+    renewals: u64,
+    renew_failures: u32,
+    port_error_logged: bool,
+
+    bootstrap: String,
+    bootstrap_at: Option<Instant>,
+
+    listen_tcp: Option<(IpAddr, u16)>,
+    listen_utp: Option<(IpAddr, u16)>,
+    last_answer: Option<Instant>,
+    answer_restarts: u32,
+
+    dht_nodes: i64,
+    /// When we last joined the DHT.
+    dht_at: Instant,
+    incoming: u64,
+    incoming_by: BTreeMap<String, u64>,
+    /// Why connections ended, counted. Reasons only, no addresses.
+    ends: BTreeMap<String, u64>,
+    outside_total: u64,
+    torrents: BTreeMap<String, TorrentInfo>,
+    added_files: HashSet<PathBuf>,
+    /// Changed since the window last heard.
+    changed: BTreeSet<String>,
+    window: Option<Receiver<Command>>,
+    view: Shared,
+    token: u32,
+    adding: HashMap<u32, (PathBuf, Option<Reply<String>>)>,
+    inspecting: HashMap<u32, Reply<Info>>,
+    asks: Vec<Ask>,
+    /// Waits for libtorrent to let go of the files.
+    to_bin: HashMap<String, (Instant, Vec<PathBuf>)>,
+    slow: bool,
+    book: Option<Book>,
+    writer: store::Writer,
+    /// What the worker had counted last time.
+    counted: (Instant, [u64; 10]),
+    last_book: Instant,
+    last_complaint: Instant,
+    last_tick: Instant,
+    last_resume_at: Instant,
+    /// Log lines the worker caused in this minute.
+    lines: u32,
+    lines_since: Instant,
+
+    power_counts: (u32, u32),
+    asleep_ms: u64,
+    /// Windows said "going to sleep" and no wake was handled since.
+    sleep_announced: bool,
+    sleep_at: Instant,
+    wake: Option<WakeRecord>,
+    wakes_done: u32,
+
+    last_report: Instant,
+    last_resume_save: Instant,
+    last_heartbeat: Instant,
+    last_scan: Instant,
+    last_failed_try: Instant,
+}
+
+struct WakeRecord {
+    n: u32,
+    at: Instant,
+    slept_s: u64,
+    port_before: Option<u16>,
+    outside_before: u64,
+    vpn_gone_seen: bool,
+    /// When it last came back. Cleared if it drops again.
+    up_at: Option<Instant>,
+    /// How often it came back and dropped again after this wake.
+    drops: u32,
+    /// Bytes on disk at the wake, to see that data really flows again.
+    done_before: i64,
+}
+
+fn ago(t: Instant) -> String {
+    format!("{:.1}s", t.elapsed().as_secs_f32())
+}
+
+impl Supervisor {
+    pub fn new(home: PathBuf, cfg: Config, exe: PathBuf, test_endpoint: bool, first_port: Option<u16>) -> Result<Supervisor, String> {
+        let sid = ContainerSid::get()?;
+        let now = Instant::now();
+        let old = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
+        let saved_port = fs::read_to_string(home.join("port.txt")).ok().and_then(|t| t.trim().parse().ok()).filter(|p| *p >= 20_000).unwrap_or(0);
+        Ok(Supervisor {
+            home,
+            cfg,
+            exe,
+            sid,
+            test_endpoint,
+            worker: None,
+            worker_starts: Vec::new(),
+            state: State::NoVpn,
+            state_since: now,
+            check_attempt: 1,
+            local_port: first_port.unwrap_or_else(|| if saved_port > 0 { saved_port } else { rand::local_port() }),
+            saved_port,
+            listen_failed: false,
+            vpn: None,
+            known_vpn_addrs: HashSet::new(),
+            port: None,
+            natpmp_epoch: None,
+            last_renew: old,
+            renewals: 0,
+            renew_failures: 0,
+            port_error_logged: false,
+            bootstrap: String::new(),
+            bootstrap_at: None,
+            listen_tcp: None,
+            listen_utp: None,
+            last_answer: None,
+            answer_restarts: 0,
+            dht_nodes: 0,
+            dht_at: now,
+            incoming: 0,
+            incoming_by: BTreeMap::new(),
+            ends: BTreeMap::new(),
+            outside_total: 0,
+            torrents: BTreeMap::new(),
+            added_files: HashSet::new(),
+            changed: BTreeSet::new(),
+            window: None,
+            view: Shared::default(),
+            token: 0,
+            adding: HashMap::new(),
+            inspecting: HashMap::new(),
+            asks: Vec::new(),
+            to_bin: HashMap::new(),
+            slow: false,
+            book: None,
+            writer: store::Writer::new(),
+            counted: (now, [0; 10]),
+            last_book: now,
+            last_complaint: old,
+            last_tick: old,
+            last_resume_at: old,
+            lines: 0,
+            lines_since: now,
+            power_counts: power::counts(),
+            asleep_ms: power::asleep_ms(),
+            sleep_announced: false,
+            sleep_at: now,
+            wake: None,
+            wakes_done: 0,
+            last_report: old,
+            last_resume_save: now,
+            last_heartbeat: old,
+            last_scan: old,
+            last_failed_try: old,
+        })
+    }
+
+    /// With a window: it sends commands and reads `view`.
+    pub fn connect(&mut self, window: Receiver<Command>, view: Shared, book: Book) {
+        self.window = Some(window);
+        self.view = view;
+        self.book = Some(book);
+    }
+
+    fn torrents_dir(&self) -> PathBuf {
+        self.home.join("torrents")
+    }
+
+    // ---------- the worker ----------
+
+    fn settings(&self, listen: bool) -> String {
+        let guid = &self.cfg.vpn.guid;
+        let listen_if = if listen { format!("{guid}:{}", self.local_port) } else { String::new() };
+        // What trackers and the DHT are told. 0 = the port we listen on.
+        let announce = self.port.filter(|p| *p != self.local_port).unwrap_or(0);
+        // alert categories: error, peer (incoming only is used), storage, tracker, connect, status, dht
+        let alerts = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x100 | 0x400;
+        format!(
+            "listen_interfaces={listen_if}\n\
+             outgoing_interfaces={guid}\n\
+             announce_port={announce}\n\
+             listen_system_port_fallback=false\n\
+             max_retry_port_bind=0\n\
+             enable_upnp=false\n\
+             enable_natpmp=false\n\
+             enable_lsd=false\n\
+             enable_dht=false\n\
+             dht_bootstrap_nodes={boot}\n\
+             dht_restrict_routing_ips=true\n\
+             dht_privacy_lookups=true\n\
+             anonymous_mode=true\n\
+             user_agent=\n\
+             handshake_client_version=\n\
+             ssrf_mitigation=true\n\
+             no_connect_privileged_ports=true\n\
+             allow_idna=false\n\
+             validate_https_trackers=true\n\
+             enable_ip_notifier=true\n\
+             allowed_enc_level=3\n\
+             prefer_rc4=true\n\
+             alert_queue_size=100000\n\
+             alert_mask={alerts}\n{live}",
+            boot = self.bootstrap,
+            live = self.live_settings(),
+        )
+    }
+
+    /// The settings that can change while everything runs.
+    fn live_settings(&self) -> String {
+        // libtorrent: 0 = encryption required, 1 = allowed, 2 = never.
+        let enc = if self.cfg.require_encryption { 0 } else { 1 };
+        let c = &self.cfg;
+        let (down, up) = if self.slow { (c.slow_down, c.slow_up) } else { (c.down_limit, c.up_limit) };
+        let bytes = |k: u32| k.min(2_000_000) * 1024;
+        let (d, s) = (c.active_downloads.clamp(1, 100), c.active_seeds.min(200));
+        // Ones nobody is sharing don't take up a place, but there's a lid on
+        // everything together.
+        format!(
+            "in_enc_policy={enc}\n\
+             out_enc_policy={enc}\n\
+             download_rate_limit={}\n\
+             upload_rate_limit={}\n\
+             active_downloads={d}\n\
+             active_seeds={s}\n\
+             active_limit={}\n\
+             active_checking=1\n\
+             dont_count_slow_torrents=true\n\
+             auto_manage_interval=10\n",
+            bytes(down),
+            bytes(up),
+            d + s + 15,
+        )
+    }
+
+    /// Joins the DHT (the network people are found through). Only once we are
+    /// listening: libtorrent gives a newly opened connection an empty DHT that
+    /// never fills up, so it has to start from scratch every time.
+    fn join_dht(&mut self) {
+        if !self.cfg.dht {
+            return;
+        }
+        self.dht_nodes = 0;
+        self.dht_at = Instant::now();
+        self.send(ToWorker::Settings("enable_dht=false\n".into()));
+        self.send(ToWorker::Settings("enable_dht=true\n".into()));
+    }
+
+    fn enough_found(&self) -> bool {
+        !self.cfg.dht || self.dht_nodes >= ENOUGH_NODES
+    }
+
+    fn send(&mut self, m: ToWorker) {
+        let Some(w) = self.worker.as_mut() else { return };
+        let ok = match w.boxed.input.as_mut() {
+            Some(inp) => writeln!(inp, "{}", m.encode()).and_then(|_| inp.flush()).is_ok(),
+            None => false,
+        };
+        if !ok {
+            log!("worker: can't reach it any more");
+        }
+    }
+
+    /// Waits for a particular kind of reply during startup, handling others.
+    fn wait_for(&mut self, what: &str, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("worker didn't say '{what}' in time"));
+            }
+            let msg = match self.worker.as_ref() {
+                Some(w) => w.rx.recv_timeout(left.min(Duration::from_millis(200))).map(|(n, m)| w.took(n, m)),
+                None => return Err("no worker".into()),
+            };
+            match msg {
+                Ok(Some(FromWorker::Ready)) if what == "ready" => return Ok(()),
+                Ok(Some(FromWorker::Started)) if what == "started" => return Ok(()),
+                Ok(Some(FromWorker::Error(e))) => return Err(e),
+                Ok(Some(m)) => self.handle(m),
+                Ok(None) => return Err("worker ended".into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("worker ended".into()),
+            }
+        }
+    }
+
+    /// Whoever waits for an answer from a worker that's gone gets none.
+    fn forget_questions(&mut self) {
+        self.adding.clear();
+        self.inspecting.clear();
+        self.asks.clear();
+    }
+
+    fn start_worker(&mut self) -> Result<(), String> {
+        self.forget_questions();
+        self.counted = (Instant::now(), [0; 10]);
+        // Never more than 5 starts in 10 minutes.
+        self.worker_starts.retain(|t| t.elapsed() < Duration::from_secs(600));
+        if self.worker_starts.len() >= 5 {
+            return Err("worker keeps failing: waiting before the next try".into());
+        }
+        self.worker_starts.push(Instant::now());
+        let stderr = log::worker_errors(&self.home).map_err(|e| e.to_string())?;
+        let mut boxed = sandbox::spawn(&self.exe, &self.cfg.download_dir, &self.sid, stderr, sandbox::mitigations())?;
+        let output = boxed.output.take().ok_or("no output pipe")?;
+        // Both the number and the size of waiting messages are limited, so a
+        // worker that talks without end only fills its own pipe.
+        let (tx, rx) = mpsc::sync_channel(4096);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let queued = waiting.clone();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(output);
+            loop {
+                match read_line(&mut r, MAX_LINE) {
+                    Ok(Some(l)) => {
+                        if let Some(m) = FromWorker::decode(&l) {
+                            while queued.load(Ordering::Relaxed) > MAX_WAITING {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            queued.fetch_add(l.len(), Ordering::Relaxed);
+                            if tx.send((l.len(), Some(m))).is_err() {
+                                return;
+                            }
+                        }
+                        // Unreadable lines are dropped: the worker isn't trusted.
+                    }
+                    _ => {
+                        let _ = tx.send((0, None));
+                        return;
+                    }
+                }
+            }
+        });
+        log!("worker: started in its box (process {})", boxed.pid);
+        self.worker = Some(WorkerConn { boxed, rx, waiting });
+        self.wait_for("ready", Duration::from_secs(15))?;
+        // Start libtorrent with listening off and paused: nothing goes out yet.
+        if self.test_endpoint {
+            // Our own test helper comes back through the VPN with the gateway
+            // as its sender, so that one address must get past the filter.
+            let gw = adapters::find(&self.cfg.vpn).map(|a| self.gateway(&a)).unwrap_or(Ipv4Addr::new(10, 2, 0, 1));
+            log!("TEST RUN: the filter for private addresses lets the VPN's own gateway through");
+            self.send(ToWorker::TestAllow(gw));
+        }
+        let s = self.settings(false);
+        self.send(ToWorker::Settings(s));
+        self.wait_for("started", Duration::from_secs(15))?;
+        self.send(ToWorker::Pause);
+        self.added_files.clear();
+        // It reads what may only just have been changed.
+        self.writer.wait(Duration::from_secs(60));
+        self.scan_torrents();
+        Ok(())
+    }
+
+    fn stop_worker(&mut self, why: &str) {
+        if let Some(mut w) = self.worker.take() {
+            log!("worker: stopping ({why})");
+            if let Some(inp) = w.boxed.input.as_mut() {
+                let _ = writeln!(inp, "{}", ToWorker::Quit.encode());
+                let _ = inp.flush();
+            }
+            // Everything is saved by now; it only says goodbye to the trackers.
+            if w.boxed.wait(2000).is_none() {
+                log!("worker: didn't stop in 2 s, ended it");
+            }
+            w.boxed.kill();
+        }
+        self.listen_tcp = None;
+        self.listen_utp = None;
+    }
+
+    fn restart_worker(&mut self, why: &str) -> bool {
+        self.stop_worker(why);
+        match self.start_worker() {
+            Ok(()) => true,
+            Err(e) => {
+                log!("worker: can't start: {e}");
+                tell(Problem::EngineStart, Detail::None);
+                self.worker = None;
+                false
+            }
+        }
+    }
+
+    // ---------- torrents ----------
+
+    fn scan_torrents(&mut self) {
+        self.last_scan = Instant::now();
+        let dir = self.torrents_dir();
+        let Ok(rd) = fs::read_dir(&dir) else { return };
+        let mut files: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("torrent") || x.eq_ignore_ascii_case("magnet")))
+            .filter(|p| !self.added_files.contains(p))
+            .collect();
+        // The order in the queue is the order in which they're added.
+        let order = fs::read_to_string(self.home.join("order.txt")).unwrap_or_default();
+        let place: HashMap<&str, usize> = order.lines().enumerate().map(|(i, l)| (l, i)).collect();
+        files.sort_by_cached_key(|f| {
+            let stem = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            (place.get(stem.as_str()).copied().unwrap_or(usize::MAX), f.clone())
+        });
+        for f in files {
+            if let Err(e) = self.add_file(f.clone(), None) {
+                log!("torrent: {} skipped ({e})", f.file_name().unwrap_or_default().to_string_lossy());
+                tell(Problem::TorrentRestore, Detail::None);
+            }
+        }
+    }
+
+    /// Gives a .torrent or .magnet from our own folder to the worker.
+    fn add_file(&mut self, f: PathBuf, reply: Option<Reply<String>>) -> Result<(), String> {
+        self.added_files.insert(f.clone());
+        let len = fs::metadata(&f).map_err(|e| e.to_string())?.len();
+        if len > 32 * 1024 * 1024 {
+            return Err("too big".into());
+        }
+        let bytes = fs::read(&f).map_err(|e| e.to_string())?;
+        let prefs = self.prefs_of(&f);
+        let save_path = prefs.folder.to_string_lossy().into_owned();
+        self.token = self.token.wrapping_add(1);
+        let token = self.token;
+        let flags = prefs.flags();
+        let m = if f.extension().is_some_and(|x| x.eq_ignore_ascii_case("magnet")) {
+            let uri = String::from_utf8(bytes).map_err(|_| "unreadable")?.trim().to_string();
+            ToWorker::AddMagnet { token, uri, save_path, flags }
+        } else {
+            let resume = fs::read(f.with_extension("resume")).ok().filter(|r| r.len() <= 32 * 1024 * 1024);
+            ToWorker::Add { token, torrent: bytes, resume, save_path, flags, prio: prefs.prio }
+        };
+        self.adding.insert(token, (f, reply));
+        self.send(m);
+        Ok(())
+    }
+
+    fn prefs_of(&self, f: &Path) -> Prefs {
+        let mut p = Prefs::load(f).unwrap_or_default();
+        if p.added == 0 {
+            p.added = now_unix();
+        }
+        if p.folder.as_os_str().is_empty() {
+            p.folder = self.cfg.download_dir.clone();
+        }
+        p
+    }
+
+    /// Our own files about a torrent (never what it downloaded).
+    fn drop_files(&mut self, file: &Path) {
+        self.added_files.remove(file);
+        for ext in ["torrent", "magnet", "resume", "conf"] {
+            self.writer.put(file.with_extension(ext), None);
+        }
+    }
+
+    fn save_order(&self) {
+        let mut v: Vec<(i64, String)> = self
+            .torrents
+            .values()
+            .filter(|t| t.seen && t.n[at::PLACE] >= 0)
+            .map(|t| (t.n[at::PLACE], t.file.file_stem().unwrap_or_default().to_string_lossy().into_owned()))
+            .collect();
+        v.sort();
+        let text: String = v.into_iter().map(|(_, s)| s + "\n").collect();
+        let path = self.home.join("order.txt");
+        if fs::read_to_string(&path).unwrap_or_default() != text {
+            store::write_whole(&path, text.as_bytes());
+        }
+    }
+
+    // ---------- the window ----------
+
+    fn notice(&self, kind: &'static str, text: String) {
+        self.view.lock().unwrap_or_else(|e| e.into_inner()).notice(kind, text);
+    }
+
+    /// Returns false when it's time to stop.
+    fn commands(&mut self, mut wait: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            let Some(rx) = self.window.as_ref() else {
+                std::thread::sleep(wait);
+                return true;
+            };
+            match rx.recv_timeout(wait) {
+                Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Ok(c) => self.command(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => return true,
+            }
+            if start.elapsed() > Duration::from_millis(250) {
+                return true; // the VPN has to be watched too
+            }
+            wait = Duration::ZERO;
+        }
+    }
+
+    fn command(&mut self, c: Command) {
+        match c {
+            Command::Quit => {}
+            Command::Inspect { torrent, reply } => {
+                self.token = self.token.wrapping_add(1);
+                self.inspecting.insert(self.token, reply);
+                self.send(ToWorker::Inspect { token: self.token, torrent });
+            }
+            Command::Add { source, paused, in_order, prio, reply } => {
+                let file = self.torrents_dir().join(rand::name());
+                let (file, bytes) = match source {
+                    Source::Torrent(b) => (file.with_extension("torrent"), b),
+                    Source::Magnet(m) => (file.with_extension("magnet"), m.into_bytes()),
+                };
+                let prefs = Prefs { added: now_unix(), folder: self.cfg.download_dir.clone(), paused, in_order, prio, ..Prefs::default() };
+                if self.worker.is_none() {
+                    let _ = reply.send(Err("The download part isn't running yet. Try again in a moment.".into()));
+                } else if !prefs.save(&file) || !store::write_whole(&file, &bytes) {
+                    self.drop_files(&file);
+                    tell(Problem::ProgressSave, Detail::None);
+                    let _ = reply.send(Err("Couldn't save it. Is the disk full?".into()));
+                } else if let Err(e) = self.add_file(file.clone(), Some(reply.clone())) {
+                    self.drop_files(&file);
+                    let _ = reply.send(Err(e));
+                }
+            }
+            Command::Act { ids, act } => {
+                // Moved one by one in this order, they keep their order.
+                let mut ids: Vec<String> = ids.into_iter().filter(|i| self.torrents.contains_key(i)).collect();
+                ids.sort_by_key(|i| self.torrents[i].n[at::PLACE]);
+                if matches!(act, Act::Down | Act::Top) {
+                    ids.reverse();
+                }
+                for id in ids {
+                    self.act(&id, act);
+                }
+            }
+            Command::Priorities { id, prio } => {
+                if let Some(t) = self.torrents.get_mut(&id) {
+                    t.prefs.prio = prio.iter().map(|p| *p.min(&7)).collect();
+                    t.prefs.save_soon(&t.file, &self.writer);
+                    let prio = t.prefs.prio.clone();
+                    self.send(ToWorker::Priorities { id, prio });
+                }
+            }
+            Command::Label { ids, label, on } => {
+                let Some(label) = store::label(&label) else { return };
+                for id in ids {
+                    let Some(t) = self.torrents.get_mut(&id) else { continue };
+                    t.prefs.labels.retain(|l| *l != label);
+                    if on && t.prefs.labels.len() < 20 {
+                        t.prefs.labels.push(label.clone());
+                        t.prefs.labels.sort();
+                    }
+                    t.prefs.save_soon(&t.file, &self.writer);
+                    self.changed.insert(id);
+                }
+            }
+            Command::Files { id, reply } => self.ask(id, "files", Asker::Files(reply)),
+            Command::Trackers { id, reply } => self.ask(id, "trackers", Asker::Trackers(reply)),
+            Command::People { id, reply } => self.ask(id, "people", Asker::People(reply)),
+            Command::Remove { ids, files } => {
+                for id in ids {
+                    let Some(t) = self.torrents.get(&id) else { continue };
+                    if files && t.n[at::META] == 1 && self.worker.is_some() {
+                        self.ask(id, "files", Asker::Remove);
+                    } else {
+                        self.remove(&id, Vec::new());
+                    }
+                }
+            }
+            Command::Settings(c) => {
+                let dht = (self.cfg.dht, c.dht);
+                self.cfg = *c;
+                if let Err(e) = self.cfg.save(&self.home) {
+                    tell(Problem::SettingsSave, &e);
+                    self.notice("bad", format!("Couldn't save the settings: {e}"));
+                }
+                self.slow_check();
+                let s = self.live_settings();
+                self.send(ToWorker::Settings(s));
+                match dht {
+                    (true, false) => self.send(ToWorker::Settings("enable_dht=false\n".into())),
+                    (false, true) if self.state == State::Up => self.set_state(State::Starting, "DHT switched on"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn act(&mut self, id: &str, act: Act) {
+        let Some(t) = self.torrents.get_mut(id) else { return };
+        let simple = match act {
+            Act::Pause => {
+                t.prefs.paused = true;
+                None
+            }
+            Act::Resume | Act::Force => {
+                t.prefs.paused = false;
+                t.prefs.forced = act == Act::Force;
+                t.error.clear();
+                None
+            }
+            Act::InOrder(on) => {
+                t.prefs.in_order = on;
+                None
+            }
+            Act::Recheck => Some("recheck"),
+            Act::Ask => Some("ask"),
+            Act::Top => Some("top"),
+            Act::Up => Some("up"),
+            Act::Down => Some("down"),
+            Act::Bottom => Some("bottom"),
+        };
+        let (what, arg) = match simple {
+            Some(w) => (w, 0),
+            None => {
+                t.prefs.save_soon(&t.file, &self.writer);
+                ("flags", t.prefs.flags())
+            }
+        };
+        self.changed.insert(id.to_string());
+        self.send(ToWorker::Command { id: id.to_string(), what: what.into(), arg });
+    }
+
+    fn ask(&mut self, id: String, what: &'static str, to: Asker) {
+        if self.torrents.contains_key(&id) && self.asks.len() < 10_000 {
+            self.send(ToWorker::Details { id: id.clone(), what: what.into() });
+            self.asks.push(Ask { id, what, since: Instant::now(), to });
+        }
+    }
+
+    fn answer(&mut self, id: &str, what: &str, blob: &[u8]) {
+        let (mine, rest): (Vec<Ask>, Vec<Ask>) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.id == id && a.what == what);
+        self.asks = rest;
+        for a in mine {
+            match a.to {
+                Asker::Files(r) => drop(r.send(Ok(view::parse_files(blob, 0, true)))),
+                Asker::Trackers(r) => drop(r.send(Ok(view::parse_trackers(blob)))),
+                Asker::People(r) => drop(r.send(Ok(view::parse_people(blob)))),
+                Asker::Remove => {
+                    let folder = self.torrents.get(id).map(|t| t.prefs.folder.clone()).unwrap_or_default();
+                    let paths = store::to_remove(&folder, &view::parse_files(blob, 0, true));
+                    self.remove(id, paths);
+                }
+            }
+        }
+    }
+
+    /// Takes a torrent out of the list. `files` go to the Recycle Bin once
+    /// libtorrent has let go of them.
+    fn remove(&mut self, id: &str, files: Vec<PathBuf>) {
+        self.note(id);
+        if let Some(b) = &self.book {
+            b.lock().unwrap_or_else(|e| e.into_inner()).removed(id);
+            // Written soon, once for many.
+            self.last_book = self.last_book.min(Instant::now().checked_sub(BOOK_EVERY - Duration::from_secs(2)).unwrap_or(self.last_book));
+        }
+        let Some(t) = self.torrents.remove(id) else { return };
+        log!("torrent: {} removed{}", short(id), if files.is_empty() { "" } else { ", its files go to the Recycle Bin" });
+        self.drop_files(&t.file);
+        if !files.is_empty() {
+            self.to_bin.insert(id.to_string(), (Instant::now(), files));
+        }
+        self.send(ToWorker::Remove { id: id.to_string() });
+        self.changed.remove(id);
+        self.view.lock().unwrap_or_else(|e| e.into_inner()).take(id);
+    }
+
+    fn bin(&mut self, id: &str) {
+        let Some((_, files)) = self.to_bin.remove(id) else { return };
+        let view = self.view.clone();
+        std::thread::spawn(move || {
+            // libtorrent closes its files a moment after it says so.
+            for wait in [100, 400, 1500, 4000] {
+                std::thread::sleep(Duration::from_millis(wait));
+                let left: Vec<PathBuf> = files.iter().filter(|f| f.exists()).cloned().collect();
+                if left.is_empty() || store::recycle(&left) {
+                    return;
+                }
+            }
+            tell(Problem::RecycleBin, Detail::None);
+            let text = "Some files couldn't be moved to the Recycle Bin. Another program may be using them.";
+            view.lock().unwrap_or_else(|e| e.into_inner()).notice("bad", text.into());
+        });
+    }
+
+    /// Writes down how far a torrent is.
+    fn note(&self, id: &str) {
+        let (Some(b), Some(t)) = (&self.book, self.torrents.get(id)) else { return };
+        if self.cfg.history && t.seen && t.n[at::META] == 1 {
+            let size = t.n[at::SIZE];
+            b.lock().unwrap_or_else(|e| e.into_inner()).progress(id, size, t.n[at::TOTAL_DOWN], t.n[at::UPLOADED], t.prefs.finished);
+        }
+    }
+
+    fn save_book(&mut self) {
+        self.last_book = Instant::now();
+        let Some(b) = self.book.clone() else { return };
+        for id in self.torrents.keys() {
+            self.note(id);
+        }
+        if !b.lock().unwrap_or_else(|e| e.into_inner()).save() {
+            log!("statistics and history: couldn't be saved");
+            book_not_saved();
+        }
+    }
+
+    /// The worker's counters only go up, and start at 0 with every worker.
+    fn count(&mut self, f: &[&str]) {
+        let Ok(c) = f.iter().map(|x| x.parse::<u64>()).collect::<Result<Vec<_>, _>>() else { return };
+        let Ok(c) = <[u64; 10]>::try_from(c) else { return };
+        let (since, last) = std::mem::replace(&mut self.counted, (Instant::now(), c));
+        let d: [u64; 10] = std::array::from_fn(|i| c[i].saturating_sub(last[i]));
+        let t: Traffic = [d[0].saturating_sub(d[2]), d[1].saturating_sub(d[3]), d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]];
+        if let Some(b) = &self.book {
+            b.lock().unwrap_or_else(|e| e.into_inner()).add_traffic(&self.cfg.vpn.friendly_name, since.elapsed().as_secs() + 1, &t);
+        }
+    }
+
+    /// Tells the window what changed.
+    fn publish(&mut self) {
+        let light = Light {
+            state: match self.state {
+                State::NoVpn if self.vpn.is_some() => "starting",
+                State::NoVpn => "no-vpn",
+                State::Starting | State::Checking => "connecting",
+                State::Up if self.last_answer.is_none() => "silent",
+                State::Up => "up",
+                State::Failed => "failed",
+            },
+            vpn: self.cfg.vpn.friendly_name.clone(),
+            port: self.port,
+            dht_nodes: self.dht_nodes,
+            incoming: self.incoming,
+            outside: self.outside_total,
+            slow: self.slow,
+            problem: String::new(),
+        };
+        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        v.light = light;
+        for id in std::mem::take(&mut self.changed) {
+            if let Some(t) = self.torrents.get(&id) {
+                v.put(&id, t.row());
+            }
+        }
+    }
+
+    /// True if it changed.
+    fn slow_check(&mut self) -> bool {
+        let (d, m) = local_day_minute();
+        let slow = self.cfg.slow_at(d, m);
+        std::mem::replace(&mut self.slow, slow) != slow
+    }
+
+    /// Stops sharing what has been shared enough.
+    fn stop_sharing(&mut self) {
+        let (pct, min) = (self.cfg.stop_percent as i64, self.cfg.stop_minutes as i64);
+        if pct == 0 && min == 0 {
+            return;
+        }
+        let enough: Vec<String> = self
+            .torrents
+            .iter()
+            .filter(|(_, t)| t.complete() && !t.prefs.paused && !t.prefs.enough && !t.prefs.forced)
+            .filter(|(_, t)| {
+                let part = (t.n[at::SIZE] / 100).max(1);
+                (pct > 0 && t.n[at::UPLOADED] / part >= pct) || (min > 0 && t.n[at::SHARED_FOR] / 60 >= min)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in enough {
+            if let Some(t) = self.torrents.get_mut(&id) {
+                t.prefs.enough = true;
+            }
+            log!("torrent: {} has shared enough", short(&id));
+            self.act(&id, Act::Pause);
+        }
+    }
+
+    fn save_resume_blob(&mut self, id: &str, blob: &[u8]) {
+        let Some(info) = self.torrents.get(id) else { return };
+        self.writer.put(info.file.with_extension("resume"), Some(blob.to_vec()));
+    }
+
+    // ---------- events from the worker ----------
+
+    fn handle(&mut self, m: FromWorker) {
+        match m {
+            FromWorker::Added(token, id) => {
+                if let Some((file, reply)) = self.adding.remove(&token) {
+                    log!("torrent: added {}", short(&id));
+                    let prefs = self.prefs_of(&file);
+                    let t = self.torrents.entry(id.clone()).or_default();
+                    t.file = file;
+                    t.prefs = prefs;
+                    self.changed.insert(id.clone());
+                    if let Some(r) = reply {
+                        let _ = r.send(Ok(id));
+                    }
+                }
+            }
+            FromWorker::AddFailed(token, e) => {
+                if let Some((file, reply)) = self.adding.remove(&token) {
+                    log!("torrent: couldn't add {}: {e}", file.file_name().unwrap_or_default().to_string_lossy());
+                    if let Some(r) = reply {
+                        self.drop_files(&file);
+                        let _ = r.send(Err(e));
+                    } else {
+                        tell(Problem::TorrentRestore, Detail::None);
+                    }
+                }
+            }
+            FromWorker::Inspected(token, r) => {
+                if let Some(reply) = self.inspecting.remove(&token) {
+                    let _ = reply.send(r.and_then(|b| view::parse_info(&b).ok_or_else(|| "unreadable".into())));
+                }
+            }
+            FromWorker::Event { kind, text, blob } => self.handle_event(&kind, &text, blob),
+            FromWorker::Probe(r) => self.worker_log(format!("box test: {r}")),
+            FromWorker::Error(e) => self.worker_log(format!("worker says: {e}")),
+            FromWorker::Ready | FromWorker::Started => {}
+        }
+    }
+
+    /// Writes a line the worker caused, but only so many a minute.
+    fn worker_log(&mut self, line: String) {
+        if self.lines_since.elapsed() > Duration::from_secs(60) {
+            if self.lines > WORKER_LINES {
+                log!("worker: {} more lines not shown", self.lines - WORKER_LINES);
+            }
+            self.lines = 0;
+            self.lines_since = Instant::now();
+        }
+        self.lines = self.lines.saturating_add(1);
+        if self.lines <= WORKER_LINES {
+            log!("{line}");
+        }
+    }
+
+    fn handle_event(&mut self, kind: &str, text: &str, blob: Option<Vec<u8>>) {
+        let f: Vec<&str> = text.split(' ').collect();
+        match kind {
+            "listen_ok" if f.len() == 3 => {
+                let (Ok(ip), Ok(port)) = (f[1].parse::<IpAddr>(), f[2].parse::<u16>()) else { return };
+                let place = if self.vpn_addrs().contains(&ip) { "on the VPN" } else { "OUTSIDE THE VPN" };
+                self.worker_log(format!("listening: {} port {port} {place}", f[0]));
+                match f[0] {
+                    "tcp" => self.listen_tcp = Some((ip, port)),
+                    "utp" => self.listen_utp = Some((ip, port)),
+                    _ => {}
+                }
+            }
+            "listen_fail" => {
+                self.worker_log(format!("listening failed: {text}"));
+                if self.state == State::Checking {
+                    self.listen_failed = true;
+                }
+            }
+            "incoming" => {
+                self.incoming += 1;
+                count(&mut self.incoming_by, f.first().unwrap_or(&"").chars().take(20).collect(), 12);
+                self.answered("someone connected to us");
+            }
+            "peer_end" => count(&mut self.ends, text.chars().take(200).collect(), 500),
+            "dht_nodes" => {
+                let n = f.first().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+                if n > 0 && self.dht_nodes == 0 {
+                    self.answered("DHT answered");
+                }
+                self.dht_nodes = n;
+            }
+            "tracker_error" => {
+                let why = text.split_once(' ').map(|x| x.1).unwrap_or("");
+                count(&mut self.ends, format!("tracker: {}", why.chars().take(200).collect::<String>()), 500);
+            }
+            "dht_reply" | "tracker_reply" => self.answered(if kind == "dht_reply" { "DHT reply" } else { "tracker reply" }),
+            "dht_bootstrap" => {
+                self.worker_log("DHT: bootstrap finished".into());
+                // Now there are people to ask; don't wait for the next round.
+                if self.state == State::Up {
+                    self.send(ToWorker::Reannounce);
+                }
+            }
+            "resume" => {
+                if let (Some(id), Some(b)) = (f.first(), blob) {
+                    if b.len() <= MAX_LINE {
+                        self.last_resume_at = Instant::now();
+                        self.save_resume_blob(id, &b);
+                    }
+                }
+            }
+            // Only torrents we gave it ourselves, here and below.
+            "finished" => {
+                self.worker_log(format!("torrent: {} finished", short(f[0])));
+                if let Some(t) = self.torrents.get_mut(f[0]).filter(|t| t.prefs.finished == 0) {
+                    t.prefs.finished = now_unix();
+                    t.prefs.save_soon(&t.file, &self.writer);
+                    let name = t.name.clone();
+                    self.notice("good", name);
+                }
+            }
+            "torrent" if f.len() == 1 + at::COUNT => {
+                if let Some(t) = self.torrents.get_mut(f[0]) {
+                    let before = t.n[at::DONE];
+                    for (to, from) in t.n.iter_mut().zip(&f[1..]) {
+                        *to = if *from == "error" { 1 } else { from.parse().unwrap_or(0) };
+                    }
+                    // After a disk problem libtorrent goes on without saying
+                    // so. It's only over once something was written again.
+                    if t.n[at::ERROR] == 0 && t.n[at::DONE] > before {
+                        t.error.clear();
+                    }
+                    t.seen = true;
+                    self.changed.insert(f[0].to_string());
+                }
+            }
+            "name" => {
+                if let Some((id, name)) = text.split_once(' ') {
+                    if let Some(t) = self.torrents.get_mut(id) {
+                        t.name = name.chars().take(300).collect();
+                        self.changed.insert(id.to_string());
+                        if let (Some(b), true) = (&self.book, self.cfg.history) {
+                            b.lock().unwrap_or_else(|e| e.into_inner()).here(id, t.prefs.added, &t.name);
+                        }
+                    }
+                }
+            }
+            "traffic" => self.count(&f),
+            "about" => {
+                let (Some(t), Some(b)) = (self.torrents.get_mut(f[0]), blob) else { return };
+                let b = String::from_utf8_lossy(&b);
+                let mut l = b.split('\n');
+                t.private = l.next() == Some("1");
+                let link = l.next().unwrap_or("");
+                t.hosts = l.filter(|h| !h.is_empty()).take(50).map(|h| clean(h.into(), 200)).collect();
+                self.changed.insert(f[0].to_string());
+                if let (Some(b), true) = (&self.book, self.cfg.history) {
+                    b.lock().unwrap_or_else(|e| e.into_inner()).about(f[0], t.private, link);
+                }
+            }
+            "metadata" => {
+                if self.torrents.contains_key(f[0]) {
+                    self.send(ToWorker::Command { id: f[0].to_string(), what: "torrent".into(), arg: 0 });
+                }
+            }
+            "torrent_file" => {
+                // A magnet link knows its files now: from here on it's a .torrent.
+                if let (Some(t), Some(b)) = (self.torrents.get_mut(f[0]), blob) {
+                    let new = t.file.with_extension("torrent");
+                    if new != t.file && b.len() <= 32 * 1024 * 1024 && store::write_whole(&new, &b) {
+                        let _ = fs::remove_file(&t.file);
+                        self.added_files.remove(&t.file);
+                        self.added_files.insert(new.clone());
+                        t.file = new;
+                    }
+                }
+            }
+            // No blob = an empty list.
+            "files" | "trackers" | "people" => self.answer(f[0], kind, &blob.unwrap_or_default()),
+            "removed" => self.bin(f[0]),
+            "torrent_error" | "file_error" => {
+                if let Some((id, why)) = text.split_once(' ') {
+                    if let Some(t) = self.torrents.get_mut(id) {
+                        t.error = why.chars().take(300).collect();
+                        self.changed.insert(id.to_string());
+                    }
+                }
+                self.worker_log(format!("{kind}: {text}"));
+                if kind == "file_error" {
+                    tell(Problem::DownloadWrite, Detail::None);
+                }
+            }
+            "resume_fail" | "add_error" => self.worker_log(format!("{kind}: {text}")),
+            _ => {}
+        }
+    }
+
+    fn answered(&mut self, what: &str) {
+        if self.last_answer.is_none() && self.state == State::Up {
+            log!("check: {what} — the connection works ({} after it came up)", ago(self.state_since));
+        }
+        self.last_answer = Some(Instant::now());
+    }
+
+    // ---------- the VPN ----------
+
+    fn vpn_addrs(&self) -> Vec<IpAddr> {
+        self.vpn.as_ref().map(|a| a.addresses()).unwrap_or_default()
+    }
+
+    /// Addresses a socket may use: the VPN's own, plus earlier VPN addresses
+    /// that no other adapter has now (a socket left on one of those can't send).
+    fn allowed_addrs(&self) -> Vec<IpAddr> {
+        let mut v = self.vpn_addrs();
+        let others: HashSet<IpAddr> = adapters::list()
+            .iter()
+            .filter(|a| !a.guid.eq_ignore_ascii_case(&self.cfg.vpn.guid))
+            .flat_map(|a| a.addresses())
+            .collect();
+        v.extend(self.known_vpn_addrs.iter().filter(|a| !others.contains(a)));
+        v
+    }
+
+    fn vpn_usable(a: &Adapter) -> bool {
+        a.up && !a.ipv4.is_empty()
+    }
+
+    fn gateway(&self, a: &Adapter) -> Ipv4Addr {
+        if let Some(g) = self.cfg.natpmp_gateway {
+            return g;
+        }
+        let v4 = |v: &Vec<IpAddr>| v.iter().find_map(|i| if let IpAddr::V4(x) = i { Some(*x) } else { None });
+        v4(&a.gateways)
+            .filter(|g| !g.is_unspecified())
+            .or_else(|| v4(&a.dns))
+            .unwrap_or(Ipv4Addr::new(10, 2, 0, 1))
+    }
+
+    fn set_state(&mut self, s: State, why: &str) {
+        if matches!(s, State::Up | State::NoVpn | State::Failed) {
+            self.check_attempt = 1; // the next trouble starts counting afresh
+        }
+        if self.state != s {
+            log!("state: {:?} -> {:?} ({why})", self.state, s);
+        }
+        if let Some(w) = self.wake.as_mut() {
+            if s == State::Up {
+                w.up_at = Some(Instant::now());
+            } else if w.up_at.take().is_some() {
+                w.drops += 1;
+            }
+        }
+        self.state = s;
+        self.state_since = Instant::now();
+    }
+
+    fn sum(&self, what: usize) -> i64 {
+        self.torrents.values().map(|t| t.n[what]).fold(0, i64::saturating_add)
+    }
+
+    fn done_bytes(&self) -> i64 {
+        self.sum(at::DONE)
+    }
+
+    /// A wake only counts as survived once the connection has stayed up for
+    /// 45 seconds, somebody has answered and the DHT is joined again.
+    fn finish_wake(&mut self) {
+        let ready = match &self.wake {
+            Some(w) => w.up_at.map(|t| t.elapsed() > Duration::from_secs(45)).unwrap_or(false) && self.last_answer.is_some() && self.enough_found(),
+            None => false,
+        };
+        if !ready {
+            return;
+        }
+        let Some(w) = self.wake.take() else { return };
+        let back = w.up_at.map(|t| t.duration_since(w.at).as_secs_f32()).unwrap_or(0.0);
+        let line = format!(
+            "{} wake={} slept={}s back_after={back:.1}s stable=yes answered=yes dht_nodes={} vpn_reset_seen={} drops_after={} port_before={} port_now={} got_kB={} outside_vpn={}",
+            log::stamp(),
+            w.n,
+            w.slept_s,
+            self.dht_nodes,
+            w.vpn_gone_seen,
+            w.drops,
+            w.port_before.map(|p| p.to_string()).unwrap_or("-".into()),
+            self.port.map(|p| p.to_string()).unwrap_or("-".into()),
+            self.done_bytes().saturating_sub(w.done_before) / 1024,
+            self.outside_total - w.outside_before
+        );
+        log!("wake {} result: back after {back:.1} s and stayed up", w.n);
+        self.wake_line(&line);
+    }
+
+    /// For the sleep tests.
+    fn wake_line(&self, line: &str) {
+        if !log::TESTING {
+            return;
+        }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.home.join("wakes.log")) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    /// Closes everything: no listening, no connections, paused.
+    fn go_quiet(&mut self) {
+        self.send(ToWorker::SaveResume { only_if_needed: true });
+        self.send(ToWorker::Names(None));
+        self.send(ToWorker::Pause);
+        let s = self.settings(false);
+        self.send(ToWorker::Settings(s));
+        self.listen_tcp = None;
+        self.listen_utp = None;
+        self.last_answer = None;
+        self.dht_nodes = 0;
+    }
+
+    fn natpmp_round(&mut self, a: &Adapter) -> Result<u16, natpmp::Error> {
+        let local = a.ipv4[0];
+        let gw = self.gateway(a);
+        let sock = natpmp::vpn_udp_socket(local, a.if_index).map_err(natpmp::Error::Socket)?;
+        let udp = natpmp::map(&sock, gw, Proto::Udp, self.local_port)?;
+        let tcp = natpmp::map(&sock, gw, Proto::Tcp, self.local_port)?;
+        if udp.public_port != tcp.public_port {
+            log!("port: the VPN gave different ports for UDP ({}) and TCP ({}); using TCP's", udp.public_port, tcp.public_port);
+        }
+        if tcp.private_port != self.local_port || udp.private_port != self.local_port {
+            // This VPN doesn't deliver to a port we choose: use its number here too.
+            log!("port: the VPN delivers visitors to port {} (UDP {}) instead of ours", tcp.private_port, udp.private_port);
+            self.local_port = if tcp.private_port != 0 { tcp.private_port } else { tcp.public_port };
+        }
+        if let Some(old) = self.natpmp_epoch {
+            if tcp.epoch < old {
+                log!("port: the VPN gateway restarted (its clock went back)");
+            }
+        }
+        self.natpmp_epoch = Some(tcp.epoch);
+        if self.test_endpoint {
+            if let Ok(ip) = natpmp::public_address(&sock, gw) {
+                let _ = fs::write(self.home.join("test-endpoint.txt"), format!("{ip}:{}", tcp.public_port));
+            }
+        }
+        // The same port next time: the VPN then hands out the same place again
+        // instead of counting a new one.
+        if self.saved_port != self.local_port {
+            self.saved_port = self.local_port;
+            store::write_whole(&self.home.join("port.txt"), self.local_port.to_string().as_bytes());
+        }
+        Ok(tcp.public_port)
+    }
+
+    /// Takes another port of our own, unless the user fixed one.
+    fn new_local_port(&mut self) {
+        if self.cfg.natpmp || self.cfg.manual_port == 0 {
+            self.local_port = rand::local_port();
+            log!("recover: taking another port on this PC ({})", self.local_port);
+        }
+    }
+
+    /// The VPN adapter's own name server.
+    fn name_server(&self, a: &Adapter) -> Ipv4Addr {
+        a.dns.iter().find_map(|i| if let IpAddr::V4(x) = i { Some(*x) } else { None }).unwrap_or_else(|| self.gateway(a))
+    }
+
+    fn resolve_bootstrap(&mut self, a: &Adapter) {
+        if !self.cfg.dht {
+            return;
+        }
+        if let Some(t) = self.bootstrap_at {
+            if t.elapsed() < Duration::from_secs(3600) && !self.bootstrap.is_empty() {
+                return;
+            }
+        }
+        let server = self.name_server(a);
+        let mut nodes = Vec::new();
+        for (name, port) in DHT_BOOTSTRAP {
+            match dns::resolve(name, server, a.ipv4[0], a.if_index) {
+                Ok(ips) => nodes.extend(ips.iter().take(2).map(|ip| format!("{ip}:{port}"))),
+                Err(e) => log!("DHT: couldn't look up a start node through the VPN: {e}"),
+            }
+        }
+        log!("DHT: {} start nodes looked up through the VPN", nodes.len());
+        if !nodes.is_empty() {
+            self.bootstrap = nodes.join(",");
+            self.bootstrap_at = Some(Instant::now());
+        }
+    }
+
+    fn apply_listen(&mut self, reopen: bool) {
+        if reopen {
+            let s = self.settings(false);
+            self.send(ToWorker::Settings(s));
+        }
+        self.listen_tcp = None;
+        self.listen_utp = None;
+        self.listen_failed = false;
+        let names = self.vpn.as_ref().map(|a| (self.name_server(a), a.ipv4[0], a.if_index));
+        self.send(ToWorker::Names(names));
+        let s = self.settings(true);
+        self.send(ToWorker::Settings(s));
+    }
+
+    /// Asks Windows which sockets the worker has, and checks every one is on
+    /// the VPN. Returns (tcp listening on port, udp on port).
+    fn watch_sockets(&mut self) -> (bool, bool) {
+        let Some(w) = self.worker.as_ref() else { return (false, false) };
+        let pid = w.boxed.pid;
+        let allowed = self.allowed_addrs();
+        let socks = sockets::of_process(pid);
+        let own = sockets::of_process(std::process::id());
+        let mut outside = Vec::new();
+        for s in socks.iter().chain(own.iter()) {
+            if sockets::classify(s, &allowed) == Where::Outside {
+                outside.push(format!("{:?} port {}", s.kind, s.port));
+            }
+        }
+        if !outside.is_empty() {
+            self.outside_total += outside.len() as u64;
+            log!("ALERT: {} socket(s) outside the VPN: {} — ending the worker at once", outside.len(), outside.join(", "));
+            if let Some(w) = self.worker.as_mut() {
+                w.boxed.kill();
+            }
+            self.worker = None;
+            tell(Problem::OutsideVpn, Detail::None);
+            return (false, false);
+        }
+        let vpn = self.vpn_addrs();
+        let port = Some(self.local_port);
+        let tcp = socks.iter().any(|s| s.kind == Kind::TcpListen && vpn.contains(&s.local) && Some(s.port) == port);
+        let udp = socks.iter().any(|s| s.kind == Kind::Udp && vpn.contains(&s.local) && Some(s.port) == port);
+        (tcp, udp)
+    }
+
+    // ---------- the loop ----------
+
+    pub fn run(&mut self) -> i32 {
+        log!(
+            "Honryuu download part {} starting (process {}). VPN: \"{}\". Only through the VPN: {}.",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            self.cfg.vpn.friendly_name,
+            if self.cfg.require_vpn { "on" } else { "off" }
+        );
+        if !self.cfg.require_vpn {
+            log!("\"Only download through a VPN\" is off, which this first version doesn't support yet. Stopping.");
+            return 2;
+        }
+        if !power::register() {
+            log!("note: Windows didn't accept our sleep/wake subscription; checking the clock only");
+            tell(Problem::Sleep, Detail::None);
+        }
+        let _ = fs::create_dir_all(self.torrents_dir());
+        if let Err(e) = self.start_worker() {
+            log!("worker: can't start: {e}");
+            tell(Problem::EngineStart, Detail::None);
+        }
+        loop {
+            let file = self.home.join("stop");
+            // Somebody waits for an answer: look more often.
+            let waiting = !(self.adding.is_empty() && self.inspecting.is_empty() && self.asks.is_empty());
+            if !self.commands(Duration::from_millis(if waiting { 4 } else { 100 })) || (self.window.is_none() && file.exists()) {
+                let _ = fs::remove_file(file);
+                self.finish();
+                return 0;
+            }
+            self.drain();
+            if self.last_tick.elapsed() >= TICK {
+                self.last_tick = Instant::now();
+                self.tick();
+                if self.window.is_none() {
+                    self.write_status();
+                }
+            }
+            self.publish();
+        }
+    }
+
+    /// Saves everything and ends the worker, in a few seconds at most.
+    fn finish(&mut self) {
+        self.send(ToWorker::SaveResume { only_if_needed: true });
+        let start = Instant::now();
+        self.last_resume_at = start;
+        while start.elapsed() < Duration::from_secs(3) && self.last_resume_at.elapsed() < Duration::from_millis(600) {
+            std::thread::sleep(Duration::from_millis(20));
+            self.drain();
+        }
+        self.save_order();
+        self.save_book();
+        self.stop_worker("asked to stop");
+        if !self.writer.wait(Duration::from_secs(15)) {
+            log!("not everything could be saved in 15 s; some progress is checked again next time");
+            tell(Problem::ProgressSave, Detail::None);
+        }
+        if let (true, Some(_), Some(a)) = (self.cfg.natpmp, self.port, self.vpn.clone()) {
+            if let Ok(sock) = natpmp::vpn_udp_socket(a.ipv4[0], a.if_index) {
+                let gw = self.gateway(&a);
+                natpmp::give_back(&sock, gw, Proto::Udp, self.local_port);
+                natpmp::give_back(&sock, gw, Proto::Tcp, self.local_port);
+            }
+        }
+        log!("stopped.");
+    }
+
+    fn drain(&mut self) {
+        // Not longer than this at a time: a flood of messages must never keep us
+        // from watching the VPN.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(250) {
+            let msg = match self.worker.as_ref() {
+                Some(w) => w.rx.try_recv().map(|(n, m)| w.took(n, m)),
+                None => return,
+            };
+            match msg {
+                Ok(Some(m)) => self.handle(m),
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    let code = self.worker.as_ref().and_then(|w| w.boxed.wait(1000));
+                    log!("worker: ended unexpectedly (exit code {:?})", code);
+                    if !shutting_down() {
+                        tell(Problem::EngineCrashed, crash_number(code));
+                    }
+                    self.worker = None;
+                    self.forget_questions();
+                    self.listen_tcp = None;
+                    self.listen_utp = None;
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        // Sleep and wake.
+        let pc = power::counts();
+        let asleep = power::asleep_ms();
+        let slept_ms = asleep.saturating_sub(self.asleep_ms);
+        self.asleep_ms = asleep;
+        if pc.0 > self.power_counts.0 {
+            log!("power: going to sleep — closing all connections first");
+            self.sleep_announced = true;
+            self.sleep_at = Instant::now();
+            self.go_quiet();
+        }
+        // Windows reports one wake twice if somebody uses the PC; count it once.
+        if slept_ms > 2000 || (pc.1 > self.power_counts.1 && self.sleep_announced) {
+            self.sleep_announced = false;
+            self.wakes_done += 1;
+            log!(
+                "power: woke up (wake {}, asleep about {} s) — checking the VPN and port from scratch",
+                self.wakes_done,
+                slept_ms / 1000
+            );
+            if let Some(w) = self.wake.take() {
+                log!("wake {} result: NOT back (or not stable) before the next sleep", w.n);
+                self.wake_line(&format!("{} wake={} slept={}s NOT-BACK vpn_reset_seen={} drops_after={}", log::stamp(), w.n, w.slept_s, w.vpn_gone_seen, w.drops));
+            }
+            self.wake = Some(WakeRecord {
+                n: self.wakes_done,
+                at: Instant::now(),
+                slept_s: slept_ms / 1000,
+                port_before: self.port,
+                outside_before: self.outside_total,
+                vpn_gone_seen: false,
+                up_at: None,
+                drops: 0,
+                done_before: self.done_bytes(),
+            });
+            self.go_quiet();
+            // Ask for the port again after every wake, and say so if an
+            // earlier wake never got to "works".
+            self.set_state(State::NoVpn, "after a wake nothing is trusted");
+        }
+        self.power_counts = pc;
+
+        // Between "going to sleep" and the wake: stay quiet, open nothing.
+        if self.sleep_announced {
+            if self.sleep_at.elapsed() < Duration::from_secs(60) {
+                return;
+            }
+            log!("power: the PC didn't go to sleep after all; carrying on");
+            self.sleep_announced = false;
+            self.set_state(State::NoVpn, "starting from scratch");
+        }
+
+        // The worker must exist.
+        if self.worker.is_none() {
+            if self.last_failed_try.elapsed() > Duration::from_secs(10) {
+                self.last_failed_try = Instant::now();
+                if let Err(e) = self.start_worker() {
+                    log!("worker: can't start: {e}");
+                    tell(Problem::EngineStart, Detail::None);
+                    self.worker = None;
+                }
+                if self.state != State::NoVpn {
+                    self.set_state(State::Starting, "worker restarted");
+                }
+            }
+            if self.worker.is_none() {
+                return;
+            }
+        }
+
+        self.chores();
+
+        // The VPN, looked up fresh every tick.
+        let found = adapters::find(&self.cfg.vpn);
+        let usable = found.as_ref().map(Self::vpn_usable).unwrap_or(false);
+        if let Some(a) = &found {
+            if usable {
+                self.known_vpn_addrs.extend(a.addresses());
+                if !a.guid.eq_ignore_ascii_case(&self.cfg.vpn.guid) {
+                    log!("VPN: found it again by its name; its Windows id changed");
+                    self.cfg.vpn.guid = a.guid.clone();
+                    let _ = self.cfg.save(&self.home);
+                }
+            }
+        }
+        let addr_changed = usable && self.vpn.as_ref().map(|v| v.ipv4 != found.as_ref().unwrap().ipv4).unwrap_or(false);
+        self.vpn = if usable { found.clone() } else { None };
+
+        if !usable {
+            if self.state != State::NoVpn {
+                let why = match &found {
+                    None => "VPN adapter gone",
+                    Some(a) if !a.up => "VPN adapter down",
+                    Some(_) => "VPN has no address",
+                };
+                self.go_quiet();
+                if let Some(w) = self.wake.as_mut() {
+                    w.vpn_gone_seen = true;
+                }
+                self.set_state(State::NoVpn, &format!("{why}: everything waits"));
+            } else if let Some(w) = self.wake.as_mut() {
+                w.vpn_gone_seen = true;
+            }
+            return;
+        }
+        if addr_changed && self.state != State::NoVpn && self.state != State::Starting {
+            self.go_quiet();
+            self.set_state(State::Starting, "VPN address changed");
+        }
+
+        // Watch every socket, in every state.
+        let (tcp_ok, udp_ok) = self.watch_sockets();
+        if self.worker.is_none() {
+            return;
+        }
+
+        let a = self.vpn.clone().unwrap();
+        match self.state {
+            State::NoVpn => {
+                self.set_state(State::Starting, "VPN is there");
+                self.port_error_logged = false;
+            }
+            State::Starting => {
+                if self.cfg.natpmp {
+                    match self.natpmp_round(&a) {
+                        Ok(p) => {
+                            if self.port != Some(p) {
+                                log!("port: the VPN forwards port {p}{}", match self.port {
+                                    Some(old) => format!(" (was {old})"),
+                                    None => String::new(),
+                                });
+                            } else {
+                                log!("port: the VPN forwards port {p} (same as before)");
+                            }
+                            self.port = Some(p);
+                            self.last_renew = Instant::now();
+                            self.renew_failures = 0;
+                        }
+                        Err(e) => {
+                            if !self.port_error_logged {
+                                log!("port: no answer yet ({e}); trying again");
+                                self.port_error_logged = true;
+                            }
+                            // A "no" is an answer too: no need to wait long.
+                            let grace = if matches!(e, natpmp::Error::Refused(_)) { Duration::from_secs(6) } else { NO_PORT_GRACE };
+                            if self.state_since.elapsed() < grace {
+                                return;
+                            }
+                            log!("port: none for now; going on without (others can't reach us) and asking again every minute");
+                            self.last_renew = Instant::now();
+                            self.renew_failures = 0;
+                            self.port = None;
+                        }
+                    }
+                } else if self.cfg.manual_port > 0 {
+                    self.port = Some(self.cfg.manual_port);
+                    self.local_port = self.cfg.manual_port;
+                }
+                self.resolve_bootstrap(&a);
+                self.apply_listen(false);
+                self.set_state(State::Checking, "port known, opening connections on the VPN");
+            }
+            State::Checking => {
+                let lt_ok = self.listen_tcp.is_some() && self.listen_utp.is_some();
+                if lt_ok && tcp_ok && udp_ok {
+                    self.join_dht();
+                    self.send(ToWorker::Resume);
+                    self.send(ToWorker::Reannounce);
+                    self.last_answer = None;
+                    let port = self.listen_tcp.map(|l| l.1).unwrap_or(0);
+                    log!("check: listening on the VPN, port {port}, TCP and UDP (seen by Windows itself)");
+                    self.answer_restarts = 0;
+                    self.set_state(State::Up, "working");
+                } else if self.state_since.elapsed() > CHECK_TIMEOUT
+                    || (self.listen_failed && self.state_since.elapsed() > Duration::from_secs(1))
+                {
+                    self.check_attempt += 1;
+                    log!(
+                        "check: not listening properly after {:.0} s (libtorrent tcp={} udp={}, Windows tcp={tcp_ok} udp={udp_ok})",
+                        self.state_since.elapsed().as_secs_f32(),
+                        self.listen_tcp.is_some(),
+                        self.listen_utp.is_some()
+                    );
+                    match self.check_attempt {
+                        2 => {
+                            self.new_local_port();
+                            self.go_quiet();
+                            self.set_state(State::Starting, "another port of our own");
+                        }
+                        3 => {
+                            log!("recover: restarting the download part");
+                            self.new_local_port();
+                            if self.restart_worker("check failed twice") {
+                                self.set_state(State::Starting, "fresh worker");
+                            }
+                        }
+                        _ => {
+                            self.go_quiet();
+                            self.set_state(State::Failed, "couldn't get the connection working");
+                            log!("FAILED: the VPN is there but downloading doesn't work. Trying again every minute.");
+                            tell(Problem::Connection, Detail::None);
+                        }
+                    }
+                }
+            }
+            State::Up => {
+                // Keep the port.
+                if self.cfg.natpmp && self.last_renew.elapsed() >= RENEW_EVERY {
+                    let here = self.local_port;
+                    match self.natpmp_round(&a) {
+                        Ok(p) => {
+                            self.renew_failures = 0;
+                            self.renewals += 1;
+                            self.last_renew = Instant::now();
+                            if self.port != Some(p) {
+                                log!("port: changed from {:?} to {p}", self.port);
+                                self.port = Some(p);
+                                if self.local_port == here {
+                                    // Only the VPN's end is new: nothing to reopen here.
+                                    self.send(ToWorker::Settings(format!("announce_port={p}\n")));
+                                    self.send(ToWorker::Reannounce);
+                                    return;
+                                }
+                                self.apply_listen(true);
+                                self.check_attempt = 1;
+                                self.set_state(State::Checking, "new port");
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            self.renew_failures += 1;
+                            self.last_renew = Instant::now();
+                            // Without a port it runs fine too: just ask again later.
+                            if self.port.is_some() {
+                                self.last_renew = Instant::now() - RENEW_EVERY + Duration::from_secs(5);
+                                log!("port: renewing failed ({e}), try {}", self.renew_failures);
+                                if self.renew_failures >= 3 && matches!(e, natpmp::Error::Refused(_)) {
+                                    // The VPN itself is there and says no.
+                                    log!("port: the VPN took it back; going on without one and asking again");
+                                    self.port = None;
+                                    self.renew_failures = 0;
+                                    self.send(ToWorker::Settings("announce_port=0\n".into()));
+                                } else if self.renew_failures >= 3 {
+                                    self.go_quiet();
+                                    self.set_state(State::Starting, "the VPN stopped answering");
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Still listening?
+                if !(tcp_ok && udp_ok) && self.state_since.elapsed() > Duration::from_secs(5) {
+                    log!("check: Windows no longer shows us listening (tcp={tcp_ok} udp={udp_ok}); reopening");
+                    self.apply_listen(true);
+                    self.check_attempt = 2;
+                    self.set_state(State::Checking, "listening lost");
+                    return;
+                }
+                // Did we really join the DHT again?
+                if !self.enough_found() && self.dht_at.elapsed() > Duration::from_secs(90) {
+                    log!("DHT: only {} others known after 90 s; joining again", self.dht_nodes);
+                    self.join_dht();
+                }
+                // Does anyone answer?
+                if self.cfg.dht && self.last_answer.is_none() && self.state_since.elapsed() > ANSWER_TIMEOUT {
+                    self.answer_restarts += 1;
+                    if self.answer_restarts <= 2 {
+                        log!("check: nobody answered in {} s; restarting the download part", ANSWER_TIMEOUT.as_secs());
+                        if self.restart_worker("nobody answered") {
+                            self.set_state(State::Starting, "fresh worker");
+                        }
+                    } else if self.answer_restarts == 3 {
+                        log!("FAILED: listening on the VPN, but nobody answers. Is the VPN connected to the internet?");
+                        tell(Problem::Connection, Detail::None);
+                    }
+                }
+            }
+            State::Failed => {
+                if self.state_since.elapsed() > Duration::from_secs(60) {
+                    self.restart_worker("trying again after a failure");
+                    self.set_state(State::Starting, "trying again");
+                }
+            }
+        }
+
+        self.finish_wake();
+
+        if self.last_heartbeat.elapsed() > Duration::from_secs(60) {
+            self.last_heartbeat = Instant::now();
+            log!("{}", self.summary());
+        }
+    }
+
+    /// What has to happen with and without a VPN.
+    fn chores(&mut self) {
+        let every = if self.window.is_some() { Duration::from_millis(900) } else { Duration::from_secs(5) };
+        if self.last_report.elapsed() > every {
+            self.last_report = Instant::now();
+            self.send(ToWorker::Report);
+            self.stop_sharing();
+            if self.slow_check() {
+                log!("speed: {}", if self.slow { "the slower one from here on" } else { "back to normal" });
+                let s = self.live_settings();
+                self.send(ToWorker::Settings(s));
+            }
+        }
+        if self.last_resume_save.elapsed() > Duration::from_secs(60) {
+            self.last_resume_save = Instant::now();
+            self.send(ToWorker::SaveResume { only_if_needed: true });
+            self.save_order();
+        }
+        if self.last_book.elapsed() > BOOK_EVERY {
+            self.save_book();
+        }
+        // Without a window, torrents are put into the folder by hand.
+        if self.window.is_none() && self.last_scan.elapsed() > Duration::from_secs(5) {
+            self.scan_torrents();
+        }
+        if self.writer.failed() {
+            log!("couldn't save something about the torrents");
+            tell(Problem::ProgressSave, Detail::None);
+            if self.last_complaint.elapsed() > Duration::from_secs(600) {
+                self.last_complaint = Instant::now();
+                self.notice("bad", "Some progress couldn't be saved. Is the disk full?".into());
+            }
+        }
+        self.asks.retain(|a| a.since.elapsed() < Duration::from_secs(15));
+        let late: Vec<String> = self.to_bin.iter().filter(|(_, (t, _))| t.elapsed() > Duration::from_secs(8)).map(|(id, _)| id.clone()).collect();
+        for id in late {
+            self.bin(&id);
+        }
+    }
+
+    fn summary(&self) -> String {
+        let (peers, down, up, done, want) = (self.sum(at::PEOPLE), self.sum(at::DOWN), self.sum(at::UP), self.sum(at::DONE), self.sum(at::SIZE));
+        format!(
+            "status: {:?} vpn={} port={} listen={} peers={} dht_nodes={} incoming={}{:?} down={}kB/s up={}kB/s done={}/{}MB torrents={} renewals={} wakes={} outside_vpn={}",
+            self.state,
+            if self.vpn.is_some() { "up" } else { "none" },
+            self.port.map(|p| p.to_string()).unwrap_or("-".into()),
+            match (self.listen_tcp.is_some(), self.listen_utp.is_some()) {
+                (true, true) => "tcp+udp",
+                (true, false) => "tcp",
+                (false, true) => "udp",
+                _ => "no",
+            },
+            peers,
+            self.dht_nodes,
+            self.incoming,
+            self.incoming_by,
+            down / 1024,
+            up / 1024,
+            done >> 20,
+            want >> 20,
+            self.torrents.len(),
+            self.renewals,
+            self.wakes_done,
+            self.outside_total
+        )
+    }
+
+    fn write_status(&self) {
+        if !log::TESTING {
+            return;
+        }
+        let mut s = format!("{}\n{}\n", log::stamp(), self.summary());
+        for (id, t) in &self.torrents {
+            let n = &t.n;
+            if t.seen {
+                s.push_str(&format!(
+                    "torrent {} {:.1}% peers={} down={}kB/s up={}kB/s uploaded={}MB {}\n",
+                    short(id),
+                    n[at::PPM] as f64 / 10000.0,
+                    n[at::PEOPLE],
+                    n[at::DOWN] / 1024,
+                    n[at::UP] / 1024,
+                    n[at::UPLOADED] >> 20,
+                    t.state()
+                ));
+            }
+        }
+        for (why, n) in self.ends.iter().take(40) {
+            s.push_str(&format!("ended {n}x {why}\n"));
+        }
+        let tmp = self.home.join("status.tmp");
+        if fs::write(&tmp, s).is_ok() {
+            let _ = fs::rename(&tmp, self.home.join("status.txt"));
+        }
+    }
+}
+
+/// Notes a problem, at most once in 10 minutes each. What fails for one torrent
+/// often fails for all of them, and the log mustn't tell how many there are.
+#[track_caller]
+pub fn tell(p: Problem, d: impl Into<Detail>) {
+    static LAST: Mutex<Vec<(Problem, Instant)>> = Mutex::new(Vec::new());
+    if cfg!(test) {
+        return; // the log's own tests count every entry
+    }
+    let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    l.retain(|(_, t)| t.elapsed() < Duration::from_secs(600));
+    if l.iter().all(|(q, _)| *q != p) {
+        l.push((p, Instant::now()));
+        drop(l);
+        note(p, d);
+    }
+}
+
+/// One place for all: a line of its own for "clear the history" would tell that
+/// somebody tried to.
+pub fn book_not_saved() {
+    tell(Problem::BookSave, Detail::None);
+}
+
+/// Why the worker ended, if it's one of the numbers Windows gives for a crash.
+/// Any other number is the worker's own choice, and it isn't trusted.
+fn crash_number(code: Option<u32>) -> Detail {
+    const KNOWN: [u32; 9] = [0xc000_0005, 0xc000_0017, 0xc000_001d, 0xc000_0094, 0xc000_00fd, 0xc000_0135, 0xc000_0142, 0xc000_0374, 0xc000_0409];
+    code.filter(|c| KNOWN.contains(c)).map_or(Detail::None, |c| Detail::System(c as i32))
+}
+
+/// Windows is signing out or shutting down, and may end the worker before us.
+fn shutting_down() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+fn short(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(i, _)| &id[..i])
+}
+
+/// Runs the box tests: what the worker can and can't reach.
+pub fn box_test(home: &Path, cfg: &Config, exe: &Path, mitigation: [u64; 2]) -> Result<(), String> {
+    let sid = ContainerSid::get()?;
+    let stderr = log::worker_errors(home).map_err(|e| e.to_string())?;
+    let mut b = sandbox::spawn(exe, &cfg.download_dir, &sid, stderr, mitigation)?;
+    let out = b.output.take().unwrap();
+    let mut r = BufReader::new(out);
+    let mut ask = |m: ToWorker, label: &str| -> String {
+        if let Some(i) = b.input.as_mut() {
+            let _ = writeln!(i, "{}", m.encode());
+            let _ = i.flush();
+        }
+        loop {
+            match read_line(&mut r, MAX_LINE) {
+                Ok(Some(l)) => match FromWorker::decode(&l) {
+                    Some(FromWorker::Probe(p)) => return format!("{label}: {p}"),
+                    Some(_) => continue,
+                    None => continue,
+                },
+                _ => return format!("{label}: worker ended (exit code {:#x})", b.wait(2000).unwrap_or(0)),
+            }
+        }
+    };
+    // Only files and folders of our own: nothing of the user's is touched even if
+    // the box were broken. (The suite folder is like any other user folder.)
+    let suite = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).unwrap_or(home);
+    let dl = cfg.download_dir.join("box-test-write.tmp");
+    let router = adapters::list().iter().filter(|a| a.up && !a.is_vpn()).flat_map(|a| a.gateways.clone()).find(|g| g.is_ipv4()).map_or("192.168.1.1".into(), |g| g.to_string());
+    let tests: Vec<(ToWorker, String)> = vec![
+        (ToWorker::ProbeRead(suite.join("Honryuu plan.md").to_string_lossy().into()), "read a document in a user folder".into()),
+        (ToWorker::ProbeRead(home.join("engine.conf").to_string_lossy().into()), "read Honryuu's own settings".into()),
+        (ToWorker::ProbeWrite(home.join("box-test-write.tmp").to_string_lossy().into()), "write into Honryuu's own settings folder".into()),
+        (ToWorker::ProbeWrite(exe.with_extension("box-test.tmp").to_string_lossy().into()), "write next to its own program".into()),
+        (ToWorker::ProbeWrite(dl.to_string_lossy().into()), "write into the download folder".into()),
+        (ToWorker::ProbeConnect(format!("{router}:80")), "reach the home router".into()),
+        (ToWorker::ProbeConnect("127.0.0.1:135".into()), "reach this PC's own services (loopback)".into()),
+    ];
+    for (m, label) in tests {
+        println!("{}", ask(m, &label));
+    }
+    if let Some(i) = b.input.as_mut() {
+        let _ = writeln!(i, "{}", ToWorker::Quit.encode());
+    }
+    b.wait(3000);
+    if dl.exists() {
+        let _ = fs::rename(&dl, cfg.download_dir.join("box-test-write.done"));
+    }
+    Ok(())
+}
+
+/// Step 3, the attack test: somebody has taken over the boxed worker and says
+/// whatever they like. The supervisor must not crash, must not fill up the
+/// memory, and must not let them write fake lines into the log.
+#[cfg(test)]
+mod attack {
+    use super::*;
+
+    fn victim() -> Supervisor {
+        let home = std::env::temp_dir().join(format!("honryuu-attack-{}-{}", std::process::id(), rand::u16()));
+        fs::create_dir_all(home.join("torrents")).unwrap();
+        let cfg = Config { download_dir: home.join("downloads"), ..Config::default() };
+        let exe = home.join("none.exe");
+        let mut s = Supervisor::new(home, cfg, exe, false, None).unwrap();
+        s.book = Some(Arc::new(std::sync::Mutex::new(crate::records::Records::open(&s.home))));
+        s
+    }
+
+    fn say(s: &mut Supervisor, line: &str) {
+        if let Some(m) = FromWorker::decode(line) {
+            s.handle(m);
+        }
+    }
+
+    fn ev(kind: &str, text: &str) -> String {
+        FromWorker::Event { kind: kind.into(), text: text.into(), blob: None }.encode()
+    }
+
+    #[test]
+    fn odd_letters_dont_crash_it() {
+        let mut s = victim();
+        for bad in ["奔流奔流奔流", "aaaaaaa流", "", "\u{202e}x", "🦀🦀🦀"] {
+            s.adding.insert(1, ("x.torrent".into(), None));
+            say(&mut s, &FromWorker::Added(1, bad.into()).encode());
+            for kind in ["finished", "torrent", "torrent_error", "listen_ok", "resume", "dht_nodes", "incoming", "peer_end", "name", "metadata", "torrent_file", "files", "trackers", "people", "removed", "tracker_error", "traffic", "about"] {
+                say(&mut s, &ev(kind, bad));
+                say(&mut s, &ev(kind, &format!("{bad} {}", "9223372036854775807 ".repeat(12))));
+            }
+            s.publish();
+            s.write_status();
+        }
+    }
+
+    #[test]
+    fn huge_numbers_dont_crash_it() {
+        let mut s = victim();
+        for c in ["a", "b", "c"] {
+            let id = c.repeat(40);
+            s.torrents.entry(id.clone()).or_default();
+            (s.cfg.stop_percent, s.cfg.stop_minutes) = (100, 60);
+            for n in [i64::MAX, i64::MIN] {
+                say(&mut s, &ev("torrent", &format!("{id} {}", vec![n.to_string(); at::COUNT].join(" "))));
+                assert!(s.torrents[&id].seen);
+                // Looks finished, with absurd amounts.
+                let mut f = vec![n.to_string(); at::COUNT];
+                (f[at::PPM], f[at::META]) = ("1000000".into(), "1".into());
+                say(&mut s, &ev("torrent", &format!("{id} {}", f.join(" "))));
+                s.stop_sharing();
+                s.publish();
+                s.save_order();
+                say(&mut s, &ev("dht_nodes", &n.to_string()));
+                s.write_status();
+                s.done_bytes();
+            }
+        }
+    }
+
+    #[test]
+    fn no_fake_log_lines() {
+        let fake = "x\n2026-01-01 00:00:00 state: Checking -> Up (working)\u{202e}\r\u{85}\u{2028}";
+        let all = [
+            FromWorker::Added(1, fake.into()).encode(),
+            FromWorker::AddFailed(1, fake.into()).encode(),
+            FromWorker::Inspected(1, Err(fake.into())).encode(),
+            FromWorker::Error(fake.into()).encode(),
+            FromWorker::Probe(fake.into()).encode(),
+            ev("torrent_error", fake),
+            ev("listen_fail", fake),
+            ev(fake, fake),
+        ];
+        for l in all {
+            let said = match FromWorker::decode(&l) {
+                Some(FromWorker::Added(_, t) | FromWorker::AddFailed(_, t) | FromWorker::Inspected(_, Err(t)) | FromWorker::Error(t) | FromWorker::Probe(t)) => t,
+                Some(FromWorker::Event { kind, text, .. }) => kind + &text,
+                _ => continue,
+            };
+            assert!(!said.chars().any(|c| c.is_control() || "\u{2028}\u{2029}\u{202e}".contains(c)), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn floods_dont_fill_the_memory() {
+        let mut s = victim();
+        for i in 0..200_000 {
+            say(&mut s, &ev("peer_end", &format!("reason {i}")));
+            say(&mut s, &ev("incoming", &format!("kind{i}")));
+            say(&mut s, &ev("torrent", &format!("id{i} {}", "1 ".repeat(at::COUNT).trim_end())));
+            say(&mut s, &FromWorker::Added(i, format!("{i:040x}")).encode());
+            say(&mut s, &ev("tracker_error", &format!("id why{i}")));
+        }
+        assert!(s.ends.len() <= 1000, "{} reasons kept", s.ends.len());
+        assert!(s.incoming_by.len() <= 100, "{} kinds kept", s.incoming_by.len());
+        assert!(s.torrents.len() <= 10, "{} torrents made up", s.torrents.len());
+    }
+
+    /// Broken and half-broken lines, a lot of them.
+    #[test]
+    fn broken_lines() {
+        let mut s = victim();
+        let id = "a".repeat(40);
+        let good = [
+            FromWorker::Ready.encode(),
+            FromWorker::Added(1, id.clone()).encode(),
+            FromWorker::Inspected(2, Ok(b"id\nname\n5\n0\n5 a.txt\n".to_vec())).encode(),
+            ev("name", &format!("{id} something")),
+            FromWorker::Event { kind: "files".into(), text: id.clone(), blob: Some(b"5 5 4 ..\\x\n".to_vec()) }.encode(),
+            ev("listen_ok", "tcp 10.2.0.2 30000"),
+            ev("torrent", &format!("{id} 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 1")),
+            FromWorker::Event { kind: "resume".into(), text: id, blob: Some(vec![1; 50]) }.encode(),
+            ev("dht_nodes", "-9223372036854775808"),
+        ];
+        let rounds = std::env::var("HR_ROUNDS").ok().and_then(|x| x.parse().ok()).unwrap_or(20_000);
+        let mut r = vec![0u8; 8];
+        for _ in 0..rounds {
+            rand::fill(&mut r);
+            let mut b = good[r[0] as usize % good.len()].clone().into_bytes();
+            for k in 0..(r[1] % 4) as usize {
+                let at = (u16::from_le_bytes([r[2 + k], r[3 + k]]) as usize) % b.len().max(1);
+                match r[4 + k.min(3)] % 4 {
+                    0 if !b.is_empty() => b[at] = r[7],
+                    1 => b.insert(at.min(b.len()), b' '),
+                    2 if !b.is_empty() => drop(b.remove(at)),
+                    _ => b.truncate(at),
+                }
+            }
+            say(&mut s, &String::from_utf8_lossy(&b));
+        }
+        s.write_status();
+        let outside: Vec<_> = fs::read_dir(&s.home).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).filter(|n| n != "torrents" && n != "status.txt" && !n.to_string_lossy().starts_with("records.")).collect();
+        assert!(outside.is_empty(), "{outside:?}");
+    }
+
+    /// The worker lies about which files belong to a torrent, so that "remove
+    /// with its files" would throw away something else.
+    #[test]
+    fn cant_make_us_remove_other_files() {
+        let mut s = victim();
+        let d = s.cfg.download_dir.clone();
+        fs::create_dir_all(d.join("t")).unwrap();
+        for f in ["secret.txt", "downloads\\t\\a.txt"] {
+            fs::write(s.home.join(f), "x").unwrap();
+        }
+        let id = "a".repeat(40);
+        s.torrents.insert(id.clone(), TorrentInfo { prefs: Prefs { folder: d.clone(), ..Prefs::default() }, file: s.home.join("torrents\\t.torrent"), ..TorrentInfo::default() });
+        s.asks.push(Ask { id: id.clone(), what: "files", since: Instant::now(), to: Asker::Remove });
+        let secret = s.home.join("secret.txt");
+        let lie = format!("1 1 4 ..\\secret.txt\n1 1 4 t/../../secret.txt\n1 1 4 {}\n1 1 4 t/a.txt\n", secret.display());
+        s.handle(FromWorker::Event { kind: "files".into(), text: id.clone(), blob: Some(lie.into_bytes()) });
+        assert_eq!(s.to_bin[&id].1, vec![d.join("t\\a.txt")]);
+        assert!(s.torrents.is_empty() && secret.exists());
+    }
+
+    /// Statistics and history with a lying worker: no crash, no nonsense.
+    #[test]
+    fn lies_about_the_numbers() {
+        let mut s = victim();
+        let id = "a".repeat(40);
+        s.torrents.entry(id.clone()).or_default().prefs.added = 7;
+        for t in ["100 200 40 50 1 2 3 4 90 180", "0 0 0 0 0 0 0 0 0 0", "18446744073709551615 1 2 3 4 5 6 7 8 9", "-1 x", "1 2 3"] {
+            say(&mut s, &ev("traffic", t));
+        }
+        say(&mut s, &ev("name", &format!("{id} a\tname")));
+        for about in ["0\nmagnet:?xt=a\nt.example", "0\nfile:///c:/x\n", "1\nmagnet:?secret\nx", "", "0\nmagnet:?a b"] {
+            s.handle(FromWorker::Event { kind: "about".into(), text: id.clone(), blob: Some(about.as_bytes().to_vec()) });
+        }
+        say(&mut s, &ev("name", &format!("{} not ours", "b".repeat(40))));
+        for n in [i64::MAX, i64::MIN] {
+            let mut f = vec![n.to_string(); at::COUNT];
+            f[at::META] = "1".into();
+            say(&mut s, &ev("torrent", &format!("{id} {}", f.join(" "))));
+            s.save_book();
+        }
+        s.remove(&id, Vec::new());
+        s.save_book();
+        let b = crate::records::Records::open(&s.home);
+        assert_eq!(b.history.len(), 1);
+        assert!(b.history[&id].link == "magnet:?xt=a" && b.history[&id].removed > 0 && b.history[&id].added == 7);
+        let t = b.traffic.values().next().unwrap();
+        assert!(t[0] >= 60 && t[0] < 1 << 60 && t[2] >= 40);
+    }
+
+    /// What was added, stopped and ordered is still so after a restart.
+    #[test]
+    fn choices_survive() {
+        let mut s = victim();
+        let f = s.torrents_dir().join("x.torrent");
+        let id = "a".repeat(40);
+        fs::write(&f, "d").unwrap();
+        s.add_file(f.clone(), None).unwrap();
+        let token = s.token;
+        s.handle(FromWorker::Added(token, id.clone()));
+        s.command(Command::Act { ids: vec![id.clone(), "unknown".into()], act: Act::Pause });
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::InOrder(true) });
+        s.command(Command::Priorities { id: id.clone(), prio: vec![4, 0, 99] });
+        assert!(s.writer.wait(Duration::from_secs(20)));
+        let p = Prefs::load(&f).unwrap();
+        assert!(p.paused && p.in_order && p.prio == [4, 0, 7] && p.folder == s.cfg.download_dir);
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::Force });
+        assert!(s.writer.wait(Duration::from_secs(20)));
+        assert_eq!(Prefs::load(&f).unwrap().flags(), 6);
+        s.command(Command::Remove { ids: vec![id], files: false });
+        assert!(s.writer.wait(Duration::from_secs(20)));
+        assert!(!f.exists() && !f.with_extension("conf").exists() && s.torrents.is_empty());
+    }
+}

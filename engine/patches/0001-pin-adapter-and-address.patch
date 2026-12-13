@@ -1,0 +1,17 @@
+--- a/include/libtorrent/aux_/enum_net.hpp
++++ b/include/libtorrent/aux_/enum_net.hpp
+@@ -168,8 +168,14 @@
+ 		// try to use SO_BINDTODEVICE here, if that exists. If it fails,
+ 		// fall back to the mechanism we have below
+ 		aux::bind_device(sock, device_name, ec);
++#if defined TORRENT_WINDOWS
++		// Honryuu: never connect without the adapter pin, and tie the socket
++		// to the adapter's own address as well (below), not to "any address".
++		if (ec) return bind_ep.address();
++#else
+ 		if (ec)
+ #endif
++#endif
+ 		{
+ 			ec.clear();
+ 			// TODO: 2 this could be done more efficiently by just looking up

@@ -1,0 +1,931 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The window. Names and texts come from strangers: they only ever go in as
+// text (h() below never reads HTML).
+"use strict";
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const $ = id => document.getElementById(id);
+
+/** h("div.a.b", {onclick}, "text", node...) */
+function h(what, props, ...inside) {
+  const [tag, ...classes] = what.split(".");
+  const e = document.createElement(tag);
+  if (classes.length) e.className = classes.join(" ");
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k in e && !k.startsWith("aria")) e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  e.append(...inside.flat().filter(x => x !== null && x !== undefined && x !== false));
+  return e;
+}
+function shape(box, d) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"), p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  s.setAttribute("viewBox", box);
+  s.setAttribute("aria-hidden", "true");
+  p.setAttribute("d", d);
+  s.append(p);
+  return s;
+}
+const PLAY = "M4.5 2.600v10.800L13 8z", PAUSE = "M3.500 2.500h3v11h-3zM9.500 2.500h3v11h-3z", CROSS = "m4 4 8 8M12 4l-8 8";
+
+// ---------- numbers ----------
+
+function bytes(n) {
+  if (!(n > 0)) return "0 kB";
+  const u = ["kB", "MB", "GB", "TB", "PB"];
+  let v = n / 1024, i = 0;
+  while (v >= 1000 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${u[i]}`;
+}
+const speed = n => bytes(n) + "/s";
+function duration(s) {
+  if (!Number.isFinite(s) || s > 8640000) return "";
+  if (s < 60) return "under a minute";
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min`;
+  if (m < 1440) return `${Math.floor(m / 60)} h ${m % 60 ? m % 60 + " min" : ""}`.trim();
+  return `${Math.floor(m / 1440)} d ${Math.round(m % 1440 / 60)} h`;
+}
+const people = n => n === 1 ? "1 person" : `${n} people`;
+const count = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+// Never shows 100% before it's really all there.
+const percent = ppm => ppm >= 1e6 ? "100" : (Math.min(999, Math.floor(ppm / 1000)) / 10).toFixed(1);
+
+// ---------- state ----------
+
+const FIELDS = ["id", "name", "state", "error", "ppm", "people", "seeds", "known", "down", "up", "done", "size", "uploaded", "place", "added", "inOrder", "forced", "hasFiles", "labels", "hosts", "trackerOk", "private", "finished"];
+const rows = new Map();
+let shown = [];
+let picked = new Set(), anchor = null, cursor = null;
+let rev = 0, light = { state: "starting" }, query = "", order = "added", firstNews = true;
+const newcomers = new Set();
+
+const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const last = r => r.place < 0 ? 1e12 : r.place;
+const ORDERS = {
+  added: (a, b) => b.added - a.added || byName.compare(a.name, b.name),
+  queue: (a, b) => last(a) - last(b) || byName.compare(a.name, b.name),
+  name: (a, b) => byName.compare(a.name, b.name),
+  speed: (a, b) => (b.down + b.up) - (a.down + a.up) || byName.compare(a.name, b.name),
+  progress: (a, b) => b.ppm - a.ppm || byName.compare(a.name, b.name),
+  size: (a, b) => b.size - a.size || byName.compare(a.name, b.name),
+};
+
+function says(r) {
+  const part = `${bytes(r.done)} of ${bytes(r.size)}`;
+  switch (r.state) {
+    case "error": return r.error ? `Problem: ${r.error}` : "There's a problem with its files";
+    case "paused": return r.hasFiles ? `Paused, ${part}` : "Paused";
+    case "queued": return r.place >= 0 ? `Waiting its turn, number ${r.place + 1} in the queue` : "Waiting its turn";
+    case "checking": return "Checking its files";
+    case "asking": return r.people ? `Asking ${people(r.people)} what's in it` : "Looking for people who know what's in it";
+    case "done": return `Finished, ${bytes(r.size)}`;
+    case "sharing": return `Finished. Shared ${bytes(r.uploaded)} so far` + (r.people ? ` with ${people(r.people)} here now` : "");
+    default: {
+      if (!r.people) return `${part}, looking for people`;
+      const left = r.calm > 1024 ? duration((r.size - r.done) / r.calm) : "";
+      return `${part}${left ? `, ${left} left` : ""}, from ${people(r.people)}`;
+    }
+  }
+}
+
+// ---------- the list: only what's visible exists ----------
+
+let STEP = 72;
+const list = $("list"), space = list.querySelector(".space");
+const live = new Map();
+let drawing = 0;
+const redraw = () => { drawing ||= requestAnimationFrame(() => { drawing = 0; paint(); }); };
+
+function makeRow(id) {
+  const e = h("div.row", { role: "option", id: "t-" + id });
+  const p = {
+    e, fill: h("div.fill", {}, h("b"), h("i")), icon: shape("0 0 16 16", PLAY), name: h("div.name"), what: h("div.what"),
+    rate: h("div.rate"), down: h("b"), up: h("span"), num: document.createTextNode(""),
+  };
+  p.play = h("button.play", { tabIndex: -1, onclick: ev => { ev.stopPropagation(); toggle([id]); }, ondblclick: ev => ev.stopPropagation() }, p.icon);
+  p.rate.append(p.down, p.up);
+  p.fill.classList.add("jump");
+  e.append(p.fill, h("div.in", {}, p.play, h("div", { style: "min-width:0" }, h("div.title", {}, p.name, p.chips = h("span.chips")), p.what), p.rate, h("div.pct", {}, p.num, h("small", {}, "%"))));
+  return alive(id, p);
+}
+/** What both kinds of rows do. */
+function alive(id, p) {
+  const e = p.e;
+  e.addEventListener("click", ev => pick(id, ev));
+  e.addEventListener("dblclick", () => showFiles(id));
+  e.addEventListener("contextmenu", ev => {
+    ev.preventDefault();
+    if (!picked.has(id)) pick(id, {});
+    rowMenu(ev.clientX, ev.clientY);
+  });
+  return p;
+}
+const text = (e, t) => { if (e.textContent !== t) e.textContent = t; };
+function fillRow(p, r, y) {
+  const e = p.e;
+  if (p.y !== y) { p.y = y; e.style.top = y + "px"; }
+  const stopped = r.state === "paused" || r.state === "done" || r.state === "error";
+  const flows = (r.down > 0 || r.up > 0) && !stopped;
+  const c = `row${flows ? " flows" : ""}${stopped || r.state === "queued" ? " rests" : ""}${r.ppm >= 1e6 && r.state !== "error" ? " full" : ""}${r.state === "error" ? " error" : ""}${p.came ? " came" : ""}`;
+  if (e.className !== c) e.className = c;
+  e.setAttribute("aria-selected", picked.has(r.id));
+  if (p.ppm !== r.ppm) { p.ppm = r.ppm; p.fill.style.width = r.ppm / 10000 + "%"; p.fill.classList.toggle("none", r.ppm <= 0); }
+  const v = r.down + r.up, t = v > 4e6 ? "4s" : v > 4e5 ? "8s" : "15s";
+  if (p.t !== t) { p.t = t; p.fill.style.setProperty("--t", t); }
+  text(p.name, r.name);
+  const l = r.labels.join("\n");
+  if (p.labels !== l) { p.labels = l; p.chips.replaceChildren(...r.labels.slice(0, 3).map(chip)); }
+  text(p.what, says(r));
+  text(p.down, r.down > 0 ? "↓ " + speed(r.down) : "");
+  text(p.up, r.up > 0 ? "↑ " + speed(r.up) : "");
+  const n = percent(r.ppm);
+  if (p.num.data !== n) p.num.data = n;
+  if (p.stopped !== stopped) {
+    p.stopped = stopped;
+    p.icon.firstChild.setAttribute("d", stopped ? PLAY : PAUSE);
+    p.play.setAttribute("aria-label", stopped ? "Start" : "Pause");
+    p.play.title = stopped ? "Start" : "Pause";
+  }
+  if (p.fresh !== false) { p.fresh = false; requestAnimationFrame(() => p.fill.classList.remove("jump")); }
+}
+function paint() {
+  if (place !== "list") return;
+  const table = looks === "table", tall = shown.length * STEP + 8;
+  if (space.tall !== tall) { space.tall = tall; space.style.height = tall + "px"; }
+  const from = Math.max(0, Math.floor(list.scrollTop / STEP) - 3), to = Math.min(shown.length, Math.ceil((list.scrollTop + list.clientHeight) / STEP) + 3);
+  const want = new Set();
+  for (let i = from; i < to; i++) want.add(shown[i].id);
+  for (const [id, p] of live) if (!want.has(id)) { p.e.remove(); live.delete(id); }
+  for (let i = from; i < to; i++) {
+    const r = shown[i];
+    let p = live.get(r.id);
+    if (!p) {
+      p = table ? makeLine(r.id) : makeRow(r.id);
+      p.came = newcomers.delete(r.id);
+      live.set(r.id, p);
+      space.append(p.e);
+    }
+    (table ? fillLine : fillRow)(p, r, i * STEP);
+  }
+  list.setAttribute("aria-activedescendant", cursor && live.has(cursor) ? "t-" + cursor : "");
+}
+list.addEventListener("scroll", redraw, { passive: true });
+new ResizeObserver(redraw).observe(list);
+
+function arrange() {
+  if (place !== "list") {
+    $("empty").hidden = true;
+    if (place === "history") arrangePast();
+    return;
+  }
+  const test = wanted(), q = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  shown = [...rows.values()].filter(r => test(r) && q.every(w => r.name.toLowerCase().includes(w))).sort(looks === "table" ? tableOrder() : ORDERS[order]);
+  const none = !shown.length && !firstNews;
+  $("empty").hidden = !none;
+  if (none) {
+    text($("e-title"), !rows.size ? "The river is clear" : q.length ? "Nothing found" : "Nothing here right now");
+    text($("e-text"), !rows.size ? "Drop a torrent file anywhere on this window, or paste a magnet link with Ctrl+V." : q.length ? "No torrent has that in its name." : "");
+  }
+  redraw();
+}
+
+// ---------- choosing ----------
+
+function pick(id, ev) {
+  if (ev.shiftKey && anchor) {
+    const a = shown.findIndex(r => r.id === anchor), b = shown.findIndex(r => r.id === id);
+    if (a >= 0) picked = new Set(shown.slice(Math.min(a, b), Math.max(a, b) + 1).map(r => r.id));
+  } else if (ev.ctrlKey) {
+    if (!picked.delete(id)) picked.add(id);
+    anchor = id;
+  } else {
+    picked = new Set([id]);
+    anchor = id;
+  }
+  cursor = id;
+  redraw();
+  side();
+}
+function move(to, ev) {
+  if (!shown.length) return;
+  to = Math.max(0, Math.min(shown.length - 1, to));
+  pick(shown[to].id, { shiftKey: ev.shiftKey });
+  const y = to * STEP;
+  if (y < list.scrollTop) list.scrollTop = y;
+  else if (y + STEP + $("heads").offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = y + STEP + $("heads").offsetHeight - list.clientHeight + 8;
+}
+list.addEventListener("click", ev => { if (ev.target === list || ev.target === space) { picked.clear(); redraw(); side(); } });
+list.addEventListener("keydown", ev => {
+  const at = shown.findIndex(r => r.id === cursor), page = Math.max(1, Math.floor(list.clientHeight / STEP) - 1);
+  const to = { ArrowDown: at + 1, ArrowUp: at < 0 ? 0 : at - 1, PageDown: at + page, PageUp: at - page, Home: 0, End: shown.length - 1 }[ev.key];
+  if (to !== undefined) move(to, ev);
+  else if (ev.key === "a" && ev.ctrlKey) { picked = new Set(shown.map(r => r.id)); redraw(); side(); }
+  else if (ev.key === " ") toggle([...picked]);
+  else if (ev.key === "Enter" && picked.size === 1) showFiles([...picked][0]);
+  else if (ev.key === "Delete" && picked.size) askRemove([...picked]);
+  else if (ev.key === "Escape") { picked.clear(); redraw(); side(); }
+  else if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
+    const p = live.get(cursor);
+    if (p && picked.size) { const b = p.e.getBoundingClientRect(); rowMenu(b.left + 60, b.top + 40); }
+  } else return;
+  ev.preventDefault();
+});
+
+const act = (ids, what) => ids.length && invoke("act", { ids, what }).then(news).catch(bad);
+function toggle(ids) {
+  const r = ids.map(id => rows.get(id)).filter(Boolean);
+  const off = r.filter(x => ["paused", "done", "error"].includes(x.state));
+  if (off.length) act(off.map(x => x.id), "resume");
+  else act(ids, "pause");
+}
+const showFiles = id => invoke("show_files", { id }).catch(bad);
+
+// ---------- small windows ----------
+
+function menu(x, y, items) {
+  closeFloat();
+  const m = h("div.menu", { role: "menu" }, items.filter(Boolean).map(i => i === "-" ? h("hr") :
+    h("button" + (i.danger ? ".danger" : ""), { role: "menuitem", onclick: ev => {
+      const tick = ev.currentTarget.lastChild;
+      if (!i.stay) closeFloat();
+      else tick.textContent = tick.textContent ? "" : "✓";
+      i.run();
+    } }, i.dot && h("i.dot", { style: `background:${i.dot}` }), h("span", {}, i.name), (i.key || i.stay) && h("small", {}, i.key || ""))));
+  m.addEventListener("keydown", ev => {
+    const b = [...m.querySelectorAll("button")], at = b.indexOf(document.activeElement);
+    if (ev.key === "ArrowDown") b[(at + 1) % b.length].focus();
+    else if (ev.key === "ArrowUp") b[(at - 1 + b.length) % b.length].focus();
+    else return;
+    ev.preventDefault();
+  });
+  float(m, x, y);
+  m.querySelector("button").focus({ preventScroll: true });
+}
+let floating = null, floatBack = null;
+function float(e, x, y) {
+  floatBack = document.activeElement;
+  document.body.append(e);
+  floating = e;
+  e.style.left = Math.max(8, Math.min(x, innerWidth - e.offsetWidth - 8)) + "px";
+  e.style.top = Math.max(8, Math.min(y, innerHeight - e.offsetHeight - 8)) + "px";
+}
+function closeFloat() {
+  if (!floating) return;
+  floating.remove();
+  floating = null;
+  floatBack?.focus?.({ preventScroll: true });
+}
+addEventListener("pointerdown", ev => { if (floating && !floating.contains(ev.target)) closeFloat(); }, true);
+addEventListener("blur", closeFloat);
+
+function rowMenu(x, y) {
+  const ids = [...picked], all = ids.map(id => rows.get(id)).filter(Boolean);
+  if (!all.length) return;
+  const some = f => all.some(f), off = r => ["paused", "done", "error"].includes(r.state), one = all.length === 1;
+  const queue = some(r => r.place >= 0);
+  menu(x, y, [
+    some(off) && { name: "Start", run: () => act(ids, "resume"), key: "Space" },
+    some(r => !off(r)) && { name: "Pause", run: () => act(ids, "pause"), key: some(off) ? null : "Space" },
+    some(r => !r.forced || off(r)) && { name: "Start now, past the queue", run: () => act(ids, "force") },
+    one && { name: "Show in folder", run: () => showFiles(ids[0]), key: "Enter" },
+    "-",
+    queue && { name: "First in the queue", run: () => act(ids, "top") },
+    queue && { name: "Earlier", run: () => act(ids, "up") },
+    queue && { name: "Later", run: () => act(ids, "down") },
+    queue && { name: "Last in the queue", run: () => act(ids, "bottom") },
+    queue && "-",
+    some(r => r.hasFiles) && { name: "Check its files again", run: () => act(ids, "recheck") },
+    { name: "Labels…", run: () => labelMenu(x, y, ids) },
+    { name: "Look for more people", run: () => act(ids, "ask") },
+    "-",
+    { name: one ? "Remove…" : `Remove ${all.length}…`, run: () => askRemove(ids), key: "Del", danger: true },
+  ]);
+}
+
+const boxes = [];
+/** A window inside the window. `make(close)` returns its content. */
+function box(make, { wide = false, onclose } = {}) {
+  closeFloat();
+  const back = document.activeElement;
+  const shade = h("div.shade");
+  const close = () => {
+    const i = boxes.indexOf(entry);
+    if (i < 0) return;
+    boxes.splice(i, 1);
+    shade.remove();
+    inert();
+    onclose?.();
+    back?.focus?.({ preventScroll: true });
+  };
+  const b = h("div.box" + (wide ? ".wide" : ""), { role: "dialog", "aria-modal": "true", tabIndex: -1 }, make(close));
+  shade.append(b);
+  shade.addEventListener("pointerdown", ev => { if (ev.target === shade) close(); });
+  const entry = { close, shade };
+  boxes.push(entry);
+  $("layer").append(shade);
+  inert();
+  (b.querySelector("[autofocus]") || b.querySelector("footer .go, footer .bad") || b).focus({ preventScroll: true });
+  return { close, box: b };
+}
+function inert() {
+  $("app").inert = boxes.length > 0;
+  boxes.forEach((b, i) => { b.shade.inert = i < boxes.length - 1; });
+}
+addEventListener("keydown", ev => {
+  if (ev.key !== "Escape") return;
+  if (floating) closeFloat();
+  else if (boxes.length) boxes[boxes.length - 1].close();
+  else return;
+  ev.preventDefault();
+  ev.stopPropagation();
+}, true);
+
+function toast(kind, t, ms = kind === "bad" ? 9000 : 5000) {
+  const e = h("div.toast." + kind, {}, h("span", {}, t));
+  $("toasts").append(e);
+  while ($("toasts").children.length > 4) $("toasts").firstChild.remove();
+  setTimeout(() => { e.classList.add("gone"); setTimeout(() => e.remove(), 400); }, ms);
+}
+const bad = e => { pageError(e); toast("bad", e instanceof Error ? "Something in the window didn't work. Try again." : String(e)); };
+
+function askRemove(ids) {
+  const all = ids.map(id => rows.get(id)).filter(Boolean);
+  if (!all.length) return;
+  const files = all.some(r => r.hasFiles && r.done > 0);
+  const too = h("input", { type: "checkbox" });
+  box(close => [
+    h("h2", {}, all.length === 1 ? "Remove this torrent?" : `Remove ${all.length} torrents?`),
+    h("p", {}, all.length === 1 ? all[0].name : "They leave the list and stop sharing."),
+    h("div.inside", {}, files && h("label.check", {}, too, "Also move the downloaded files to the Recycle Bin"), !files && h("span.hint", {}, "Nothing has been downloaded yet.")),
+    h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Keep"), h("button.bad", {
+      onclick: () => { close(); invoke("remove", { ids: all.map(r => r.id), files: too.checked }).then(news).catch(bad); },
+    }, "Remove")),
+  ]);
+}
+
+// ---------- files with checkboxes (adding, and details) ----------
+
+/** rows: [index, size, done, prio, path, danger] */
+function fileList(files, withDone, changed) {
+  const H = 44, e = h("div.files"), inner = h("div", { style: "position:relative" }), on = new Map();
+  inner.style.height = files.length * H + "px";
+  e.append(inner);
+  const draw = () => {
+    const from = Math.max(0, Math.floor(e.scrollTop / H) - 4), to = Math.min(files.length, Math.ceil((e.scrollTop + e.clientHeight) / H) + 4);
+    for (const [i, p] of on) if (i < from || i >= to) { p.e.remove(); on.delete(i); }
+    for (let i = from; i < to; i++) {
+      const f = files[i];
+      let p = on.get(i);
+      if (!p) {
+        const cut = f[4].lastIndexOf("\\"), c = h("input", { type: "checkbox", onchange: () => { f[3] = c.checked ? 4 : 0; draw(); changed(); } });
+        const under = f[5] ? h("span.warn", {}, f[5][0].toUpperCase() + f[5].slice(1)) : h("span", {}, cut >= 0 ? f[4].slice(0, cut) : "");
+        p = { c, n: h("span.amount"), e: h("label.file", { title: f[5] ? `${f[4]}\nCareful: ${f[5]}` : f[4] }, c, h("div.path", {}, h("b", {}, f[4].slice(cut + 1)), (f[5] || cut >= 0) && under)) };
+        p.e.append(p.n);
+        p.e.style.top = i * H + "px";
+        on.set(i, p);
+        inner.append(p.e);
+      }
+      p.c.checked = f[3] > 0;
+      p.e.classList.toggle("off", !f[3]);
+      text(p.n, withDone && f[3] && f[1] > 0 && f[2] < f[1] ? `${Math.floor(f[2] * 100 / f[1])}% of ${bytes(f[1])}` : bytes(f[1]));
+    }
+  };
+  e.addEventListener("scroll", draw, { passive: true });
+  new ResizeObserver(draw).observe(e);
+  return { e, draw };
+}
+/** One number per file of the torrent; ones we can't see stay normal. */
+function prios(files) {
+  const p = new Array(files.reduce((m, f) => Math.max(m, f[0] + 1), 0)).fill(4);
+  for (const f of files) p[f[0]] = f[3];
+  return p;
+}
+
+// ---------- adding ----------
+
+/** Does something with all of them, a few at a time. */
+async function several(all, what) {
+  const left = [...all];
+  await Promise.all(Array.from({ length: 16 }, async () => { while (left.length) await what(left.shift()); }));
+}
+
+async function pickTorrents() {
+  try { looked(await invoke("pick_torrents")); } catch (e) { bad(e); }
+}
+const waiting = [];
+let looking = false;
+function looked(all) {
+  for (const a of all) {
+    if (a.problem) toast("bad", `${a.file}: ${a.problem}`);
+    else if (a.there) { toast("info", `Already in your list: ${a.name}`); invoke("forget", { tokens: [a.token] }); }
+    else if (!waiting.some(w => w.id === a.id)) waiting.push(a);
+  }
+  if (waiting.length && !looking && !document.body.classList.contains("first")) lookAt(waiting.splice(0));
+}
+function lookAt(found) {
+  looking = true;
+  let taken = false;
+  const done = () => {
+    looking = false;
+    if (!taken) invoke("forget", { tokens: found.map(f => f.token) }).catch(() => {});
+    if (waiting.length) lookAt(waiting.splice(0));
+  };
+  const later = h("input", { type: "checkbox" }), inOrder = h("input", { type: "checkbox" });
+  const add = async (close, which) => {
+    taken = true;
+    close();
+    const rest = found.filter(f => !which.includes(f)).map(f => f.token);
+    if (rest.length) invoke("forget", { tokens: rest }).catch(() => {});
+    await several(which, async f => {
+      const prio = f.files.every(x => x[3] > 0) ? [] : prios(f.files);
+      try { await invoke("add", { what: { token: f.token, paused: later.checked, in_order: inOrder.checked, prio } }); Scene.drop(); } catch (e) { toast("bad", `${f.name}: ${e}`); }
+    });
+    news();
+  };
+  const extras = h("div.inside", {}, h("label.check", {}, later, "Add it paused"), h("label.check", {}, inOrder, "Download in order, from start to end"));
+  const warn = n => n > 0 && h("div.alert", {}, n === 1 ? "One file in here can harm your PC if you open it. It's marked below." : `${n} files in here can harm your PC if you open them. They're marked below.`);
+  if (found.length === 1) {
+    const f = found[0];
+    const sum = h("span.left"), go = h("button.go", {}, "Add"), every = h("input", { type: "checkbox" });
+    const files = fileList(f.files, false, () => refresh());
+    const refresh = () => {
+      const on = f.files.filter(x => x[3] > 0);
+      text(sum, `${bytes(on.reduce((s, x) => s + x[1], 0))} in ${count(on.length, "file", "files")}`);
+      every.checked = on.length === f.files.length;
+      every.indeterminate = on.length > 0 && !every.checked;
+      go.disabled = !on.length;
+    };
+    every.addEventListener("change", () => { const v = every.checked ? 4 : 0; f.files.forEach(x => { x[3] = v; }); files.draw(); refresh(); });
+    files.e.style.height = Math.max(88, Math.min(300, f.files.length * 44)) + "px";
+    box(close => {
+      go.addEventListener("click", () => add(close, [f]));
+      return [
+        h("h2", {}, f.name), warn(f.files.filter(x => x[5]).length),
+        f.files.length >= 20000 && h("div.alert", {}, "Only the first 20,000 files are shown. The others are downloaded too."),
+        f.files.length > 1 && h("label.allfiles", {}, every, "All files"), files.e, extras,
+        h("footer", {}, sum, h("button.plain", { onclick: close }, "Cancel"), go),
+      ];
+    }, { wide: true, onclose: done });
+    refresh();
+    return;
+  }
+  // Several at once: which ones, with everything in them.
+  const asFiles = found.map((f, i) => {
+    const n = f.files.filter(x => x[5]).length;
+    return [i, f.size, 0, 4, f.name, n ? `${count(n, "file", "files")} in it can harm your PC if opened` : null];
+  });
+  const sum = h("span.left"), go = h("button.go", {}, "Add");
+  const refresh = () => {
+    const on = asFiles.filter(x => x[3] > 0);
+    text(sum, `${bytes(on.reduce((s, x) => s + x[1], 0))} in ${count(on.length, "torrent", "torrents")}`);
+    go.disabled = !on.length;
+  };
+  const files = fileList(asFiles, false, refresh);
+  files.e.style.height = Math.min(300, asFiles.length * 44) + "px";
+  extras.firstChild.lastChild.data = "Add them paused";
+  box(close => {
+    go.addEventListener("click", () => add(close, found.filter((_, i) => asFiles[i][3] > 0)));
+    return [h("h2", {}, `Add ${found.length} torrents`), files.e, extras, h("footer", {}, sum, h("button.plain", { onclick: close }, "Cancel"), go)];
+  }, { wide: true, onclose: done });
+  refresh();
+}
+
+function magnet(start = "") {
+  const link = h("textarea", { autofocus: true, spellcheck: false, placeholder: "magnet:?xt=urn:btih:…", value: start, "aria-label": "Magnet links" });
+  const wrong = h("p.wrong", { role: "alert" }), later = h("input", { type: "checkbox" }), go = h("button.go", {}, "Add");
+  box(close => {
+    go.addEventListener("click", async () => {
+      const links = link.value.split(/\s+/).filter(Boolean), left = [];
+      if (!links.length) return;
+      go.disabled = true;
+      let why = "";
+      for (const l of links.slice(0, 100)) {
+        try { await invoke("add_magnet", { link: l, paused: later.checked }); Scene.drop(); } catch (e) { left.push(l); why = String(e); }
+      }
+      go.disabled = false;
+      news();
+      if (!left.length) { close(); return; }
+      link.value = left.join("\n");
+      text(wrong, left.length === 1 ? why : `${left.length} links didn't work. ${why}`);
+    });
+    link.addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); go.click(); } });
+    return [
+      h("h2", {}, "Add a magnet link"), h("p", {}, "One link per line. What's in it shows up once somebody has answered."),
+      h("div.inside", {}, link, wrong, h("label.check", {}, later, "Add it paused")),
+      h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Cancel"), go),
+    ];
+  });
+}
+
+// ---------- details ----------
+
+let sideId = null, page = "about", sideTimer = 0, sideParts = null, asked = 0;
+function side() {
+  quick();
+  const id = picked.size === 1 ? [...picked][0] : null;
+  if (id === sideId && id) { sideNow(); return; }
+  sideId = id && rows.has(id) ? id : null;
+  const s = $("side");
+  clearInterval(sideTimer);
+  sideParts = null;
+  if (!sideId) { s.hidden = true; s.replaceChildren(); redraw(); return; }
+  s.hidden = place !== "list";
+  const name = h("h3"), body = h("div.page");
+  const pages = [["about", "Overview"], ["files", "Files"], ["trackers", "Trackers"], ["people", "People"]];
+  const bar = h("div.pages", { role: "tablist" }, pages.map(([k, n]) => h("button", { role: "tab", "data-k": k, onclick: () => { page = k; openPage(); } }, n)));
+  s.replaceChildren(h("header", {}, name, h("button.icon", { "aria-label": "Close", title: "Close", onclick: () => { picked.clear(); redraw(); side(); } }, shape("0 0 16 16", CROSS))), bar, body);
+  sideParts = { name, body, bar };
+  openPage();
+  redraw();
+}
+function openPage() {
+  const { body, bar } = sideParts;
+  clearInterval(sideTimer);
+  for (const b of bar.children) b.setAttribute("aria-selected", b.dataset.k === page);
+  body.className = "page" + (page === "about" ? "" : " list");
+  body.replaceChildren();
+  sideParts.about = sideParts.files = null;
+  if (page === "about") buildAbout();
+  else {
+    body.append(h("p.hint", { style: "padding:14px 18px;margin:0" }, "One moment…"));
+    sidePoll();
+    sideTimer = setInterval(sidePoll, page === "files" ? 3000 : 2000);
+  }
+  sideNow();
+}
+function buildAbout() {
+  const id = sideId, dl = h("dl"), v = {};
+  for (const [k, n] of [["state", "State"], ["done", "Downloaded"], ["left", "Time left"], ["shared", "Shared"], ["people", "Connected"], ["known", "Seen so far"], ["place", "In the queue"], ["kind", "Kind"], ["added", "Added"]]) {
+    v[k] = h("dd");
+    dl.append(h("dt", {}, n), v[k]);
+  }
+  const go = h("button.plain", { onclick: () => toggle([id]) }), inOrder = h("button.switch", { role: "switch", "aria-label": "Download in order" });
+  inOrder.addEventListener("click", () => act([id], rows.get(id)?.inOrder ? "any_order" : "in_order"));
+  sideParts.body.append(
+    h("div.acts", {}, go, h("button.plain", { onclick: () => showFiles(id) }, "Show in folder"), h("button.plain", { onclick: ev => { const b = ev.currentTarget.getBoundingClientRect(); rowMenu(b.left, b.bottom + 6); } }, "More")),
+    dl, h("div.set", { style: "margin-top:14px" }, h("span", {}, "Download in order", h("small", {}, "From start to end. Handy for watching early, a bit slower.")), inOrder));
+  sideParts.about = { v, go, inOrder };
+}
+const STATES = { error: "Problem", paused: "Paused", queued: "Waiting its turn", checking: "Checking files", asking: "Asking what's in it", downloading: "Downloading", sharing: "Sharing", done: "Finished" };
+function sideNow() {
+  const r = rows.get(sideId);
+  if (!r || !sideParts) return;
+  text(sideParts.name, r.name);
+  const a = sideParts.about;
+  if (!a) return;
+  const off = ["paused", "done", "error"].includes(r.state);
+  text(a.go, off ? "Start" : "Pause");
+  a.inOrder.setAttribute("aria-checked", r.inOrder);
+  text(a.v.state, r.state === "error" && r.error ? r.error : STATES[r.state] || "");
+  text(a.v.done, r.hasFiles ? `${bytes(r.done)} of ${bytes(r.size)}` : "Not known yet");
+  text(a.v.left, r.state === "downloading" && r.calm > 1024 ? duration((r.size - r.done) / r.calm) || "Very long" : "–");
+  text(a.v.shared, bytes(r.uploaded) + (r.done > 0 ? ` (${(r.uploaded / r.done * 100).toFixed(0)}%)` : ""));
+  text(a.v.people, r.people ? `${people(r.people)}, ${r.seeds} with everything` : "Nobody");
+  text(a.v.known, people(r.known));
+  text(a.v.place, r.place >= 0 ? `Number ${r.place + 1}` + (r.forced ? ", started past it" : "") : "–");
+  text(a.v.kind, !r.hasFiles ? "Not known yet" : r.private ? "Private" : "Open to everyone");
+  text(a.v.added, r.added ? new Date(r.added * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "–");
+}
+async function sidePoll() {
+  const id = sideId, what = page, mine = ++asked;
+  if (document.hidden && sideParts?.files) return;
+  let d;
+  try { d = await invoke("details", { id, what }); } catch { d = null; }
+  if (id !== sideId || what !== page || mine !== asked || !sideParts) return;
+  const body = sideParts.body;
+  if (!d) {
+    if (!sideParts.files) body.replaceChildren(h("p.hint", { style: "padding:14px 18px;margin:0" }, "No answer yet. It tries again by itself."));
+    return;
+  }
+  if (what === "files") {
+    const f = sideParts.files;
+    if (f && f.files.length === d.length) {
+      // A change of ours may not have arrived yet.
+      const own = performance.now() - f.touched < 2500;
+      d.forEach((x, i) => { f.files[i][2] = x[2]; if (!own) f.files[i][3] = x[3]; });
+      f.list.draw();
+      return;
+    }
+    if (!d.length) { body.replaceChildren(h("p.hint", { style: "padding:14px 18px;margin:0" }, "The files aren't known yet.")); return; }
+    const mineFiles = { files: d, touched: -1e9 };
+    mineFiles.list = fileList(d, true, () => { mineFiles.touched = performance.now(); invoke("priorities", { id, prio: prios(d) }).catch(bad); });
+    mineFiles.list.e.style.height = "100%";
+    sideParts.files = mineFiles;
+    body.replaceChildren(mineFiles.list.e);
+    return;
+  }
+  const at = body.scrollTop;
+  if (what === "trackers") {
+    const st = { works: "Works", fails: "No answer", asking: "Asking…", waiting: "Waiting" };
+    body.replaceChildren(...d.map(([s, n, host, msg]) => h("div.server." + (s in st ? s : "waiting"), {}, h("b", {}, host), h("span", {}, (st[s] || "Waiting") + (s === "works" && n > 0 ? `, knows ${people(n)}` : "") + (msg ? `: ${msg}` : "")))));
+    if (!d.length) body.append(h("p.hint", { style: "padding:14px 18px;margin:0" }, "This torrent has no trackers. People are found through each other."));
+  } else {
+    body.replaceChildren(...d.map(([ppm, down, up, came, enc, app]) => h("div.person", {}, h("b", {}, app || "Unknown program"),
+      h("span", {}, [`has ${percent(ppm)}%`, down > 0 && "↓ " + speed(down), up > 0 && "↑ " + speed(up), came ? "came to you" : "", enc ? "encrypted" : ""].filter(Boolean).join(", ")))));
+    if (!d.length) body.append(h("p.hint", { style: "padding:14px 18px;margin:0" }, "Nobody is connected right now."));
+  }
+  body.scrollTop = at;
+}
+
+// ---------- the light ----------
+
+function lightSays() {
+  const l = light, vpn = l.vpn || "your VPN";
+  switch (l.state) {
+    case "up": return ["Protected", l.port ? `Through ${vpn}${l.incoming ? ", others can reach you" : ""}` : `Through ${vpn}, without an open port`];
+    case "silent": return ["Protected", `Through ${vpn}, waiting for the first answer`];
+    case "connecting": return ["Connecting…", `Getting ready on ${vpn}`];
+    case "no-vpn": return ["No VPN, everything stands still", `It flows again as soon as ${vpn} is on`];
+    case "failed": return ["Can't get through", "Trying again in a moment"];
+    case "broken": return ["Can't start", l.problem || "Something is missing"];
+    default: return ["Starting…", "One moment"];
+  }
+}
+function lightCard() {
+  const b = $("light").getBoundingClientRect(), [t, s] = lightSays(), l = light;
+  const row = (n, v) => [h("dt", {}, n), h("dd", {}, v)];
+  const ok = l.state === "up" || l.state === "silent";
+  const card = h("div.card", { role: "dialog", tabIndex: -1 }, h("h3", {}, t), h("p", {}, l.state === "broken" ? l.problem : ok ? "Everything goes through your VPN. If it drops, the downloads stop at once and go on when it's back." : s + "."),
+    h("dl", {}, row("VPN", l.vpn || "–"), row("Open port", l.port ? String(l.port) : "None"), row("Connections that came to you", (l.incoming || 0).toLocaleString()), row("Found without trackers through", l.nodes > 0 ? `${l.nodes.toLocaleString()} PCs` : "–"),
+      row("Attempts past the VPN", l.outside ? `${l.outside.toLocaleString()}, all stopped` : "None")));
+  closeFloat();
+  float(card, b.right - 340, b.bottom + 8);
+  card.focus({ preventScroll: true });
+}
+
+// ---------- news ----------
+
+let nowDown = 0, asking = false, again = false;
+async function news() {
+  if (asking) { again = true; return; }
+  asking = true;
+  try {
+    const n = await invoke("news", { since: rev });
+    if (n.fresh) { rows.clear(); }
+    rev = n.rev;
+    for (const a of n.rows) {
+      const r = {};
+      FIELDS.forEach((k, i) => { r[k] = a[i]; });
+      const old = rows.get(r.id);
+      // Evened out, so the time left doesn't jump about.
+      r.calm = r.state !== "downloading" ? 0 : old?.calm ? old.calm * .85 + r.down * .15 : r.down;
+      if (!old && !n.fresh) newcomers.add(r.id);
+      rows.set(r.id, r);
+    }
+    for (const id of n.gone) { rows.delete(id); picked.delete(id); newcomers.delete(id); if (cursor === id) cursor = null; }
+    if (n.fresh) for (const id of picked) if (!rows.has(id)) picked.delete(id);
+    const many = n.notices.filter(x => x[0] === "good");
+    many.slice(0, 8).forEach(() => Scene.lantern());
+    if (many.length > 3) toast("good", `${many.length} downloads finished`);
+    else many.forEach(x => toast("good", `Finished: ${x[1]}`));
+    n.notices.filter(x => x[0] !== "good").forEach(x => toast(x[0] === "bad" ? "bad" : "info", x[1]));
+    light = n.light;
+    const listChanged = n.fresh || n.rows.length || n.gone.length;
+    firstNews = false;
+    if (listChanged) { drawMenu(); if (place === "list") arrange(); side(); }
+    top_();
+  } catch (e) { pageError(e); }
+  asking = false;
+  if (again) { again = false; news(); }
+}
+function top_() {
+  let down = 0, up = 0, busy = 0, share = 0;
+  for (const r of rows.values()) { down += r.down; up += r.up; if (r.down > 0) busy++; if (r.up > 0) share++; }
+  nowDown += (down - nowDown) * (down ? .6 : 1);
+  const [n, u] = bytes(nowDown).split(" ");
+  text($("s-down"), n);
+  text($("s-down-u"), u + "/s");
+  text($("s-up"), speed(up));
+  text($("s-sum"), rows.size ? [busy && `${busy} downloading`, share && `${share} sharing`].filter(Boolean).join(", ") : "");
+  const l = $("light"), [t, s] = lightSays();
+  if (l.dataset.state !== light.state) l.dataset.state = light.state;
+  text($("l-title"), t);
+  text($("l-text"), s);
+  const runs = light.state === "up" || light.state === "silent";
+  document.body.classList.toggle("waits", !runs);
+  Scene.still(!runs);
+  // 20 MB/s is a torrent of water; a few kB/s already move it.
+  Scene.flow(Math.min(1, Math.log1p((down + up * .5) / 20000) / Math.log1p(1000)));
+  const slow = $("b-slow");
+  slow.setAttribute("aria-pressed", !!light.slow);
+  slow.title = light.slow ? "Slower speed is on" : "Slower speed";
+}
+
+// ---------- settings ----------
+
+let chosen = null;
+function field(c, k, { min = 0, max = 2000000, times = 1 } = {}) {
+  const i = h("input.field", { type: "number", min, max, value: Math.round(c[k] / times * 10) / 10 });
+  i.addEventListener("change", () => {
+    const v = Math.max(min, Math.min(max, Number(i.value) || 0));
+    i.value = v;
+    c[k] = Math.round(v * times);
+    invoke("set", { name: k, value: c[k] }).catch(bad);
+  });
+  return i;
+}
+function flip(c, k, after) {
+  const b = h("button.switch", { role: "switch", "aria-checked": String(c[k]) });
+  b.addEventListener("click", () => {
+    c[k] = !c[k];
+    b.setAttribute("aria-checked", c[k]);
+    invoke("set", { name: k, value: c[k] }).then(() => { after?.(); news(); }).catch(bad);
+  });
+  return b;
+}
+const set = (name, note, ...put) => h("div.set", {}, h("span", {}, name, note && h("small", {}, note)), h("div.put", {}, put));
+function clock(c, k) {
+  const two = n => String(n).padStart(2, "0"), i = h("input.field", { type: "time", value: `${two(Math.floor(c[k] / 60))}:${two(c[k] % 60)}` });
+  i.addEventListener("change", () => {
+    const [a, b] = i.value.split(":").map(Number);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return;
+    c[k] = a * 60 + b;
+    invoke("set", { name: k, value: c[k] }).then(news).catch(bad);
+  });
+  return i;
+}
+async function settings() {
+  let c;
+  try { c = await invoke("settings"); } catch (e) { bad(e); return; }
+  const plan = h("div", {}, set("From", null, clock(c, "slow_from"), "to", clock(c, "slow_to")), set("On these days", null, h("div.days", {}, [1, 2, 3, 4, 5, 6, 0].map(d => {
+    const name = new Date(2024, 8, 1 + d).toLocaleDateString([], { weekday: "long" }), b = h("button", { "aria-label": name, title: name, "aria-pressed": String(!!(c.slow_days >> d & 1)) }, name.slice(0, 2));
+    b.addEventListener("click", () => {
+      c.slow_days ^= 1 << d;
+      b.setAttribute("aria-pressed", !!(c.slow_days >> d & 1));
+      invoke("set", { name: "slow_days", value: c.slow_days }).then(news).catch(bad);
+    });
+    return b;
+  }))));
+  const port = h("div", {}, set("Port", "The one your VPN gave you. 0 means none.", field(c, "manual_port", { max: 65535 })));
+  const see = () => { plan.hidden = !c.slow_plan; port.hidden = c.natpmp; };
+  see();
+  box(close => [
+    h("h2", {}, "Settings"),
+    h("div.inside.sets", {},
+      h("h3", {}, "VPN and folder"),
+      set(c.vpn_name || "No VPN chosen", "Everything goes through this VPN, or nowhere.", h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
+      set("Downloads go to", c.folder, h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
+      h("h3", {}, "Speed"),
+      set("Fastest download", "0 means no limit.", field(c, "down_limit"), "kB/s"),
+      set("Fastest upload", "0 means no limit.", field(c, "up_limit"), "kB/s"),
+      h("h3", {}, "Slower speed"),
+      set("Download", null, field(c, "slow_down"), "kB/s"),
+      set("Upload", null, field(c, "slow_up"), "kB/s"),
+      set("Switch to it by the clock", "The turtle in the window switches it by hand.", flip(c, "slow_plan", see)), plan,
+      h("h3", {}, "Queue and sharing"),
+      set("Downloads at the same time", "The others wait their turn.", field(c, "active_downloads", { min: 1, max: 100 })),
+      set("Sharing at the same time", null, field(c, "active_seeds", { max: 200 })),
+      set("Stop sharing after", "Of the torrent's own size. 100% gives back as much as you took, 0 never stops.", field(c, "stop_percent", { max: 1000000 }), "%"),
+      set("Or after", "0 never stops.", field(c, "stop_minutes", { max: 100000, times: 60 }), "hours"),
+      h("h3", {}, "Records"),
+      set("Keep a history", "Every torrent you add is remembered, encrypted, until you clear it.", flip(c, "history")),
+      h("h3", {}, "Finding people"),
+      set("Without trackers too", "People find each other directly (DHT). Private torrents never use it.", flip(c, "dht")),
+      set("Encrypted connections only", "Fewer people to connect to.", flip(c, "require_encryption")),
+      set("Get a port from the VPN by itself", "Works with Proton. With it, others can reach you.", flip(c, "natpmp", see)), port,
+      h("h3", {}, "When something goes wrong"),
+      set("Problems", "What went wrong and when, without anything private.", h("button.plain", { onclick: showProblems }, "Show"))),
+    h("footer", {}, h("span.left"), h("button.go", { onclick: close }, "Done")),
+  ], { wide: true });
+}
+async function turtle() {
+  try {
+    const c = await invoke("settings");
+    if (light.slow && !c.slow_on) { toast("info", "The clock switched it on. You can change the times in the settings."); return; }
+    await invoke("set", { name: "slow_on", value: !c.slow_on });
+    news();
+  } catch (e) { bad(e); }
+}
+
+// ---------- VPN and folder (first start, and from the settings) ----------
+
+/** The list of problems has something in it. Without settings there is no other way to it. */
+let troubled = false;
+async function setup(first) {
+  let vpn = null, folder, timer, now = { vpn: null };
+  if (first) folder = await invoke("first_folder");
+  else { now = await invoke("settings"); vpn = now.vpn; folder = now.folder; }
+  const vpns = h("div", { role: "radiogroup", "aria-label": "VPN" }), where = h("span", {}, folder), wrong = h("p.wrong", { role: "alert" });
+  const go = h("button.go", { disabled: true }, first ? "Start" : "Use these");
+  let before = "";
+  const look = async () => {
+    const all = await invoke("vpns").catch(() => []);
+    // Only one VPN is on: that's most likely the one.
+    const on = all.filter(v => v.up);
+    if (!vpn && on.length === 1) vpn = on[0].id;
+    const key = JSON.stringify([all, vpn]);
+    if (key === before) return;
+    before = key;
+    const focused = vpns.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+    vpns.replaceChildren(...all.map(v => h("button.vpn" + (v.up ? ".up" : ""), {
+      role: "radio", "aria-checked": String(v.id === vpn), "data-id": v.id, onclick: () => { vpn = v.id; look(); },
+    }, h("span.lamp"), h("span", {}, h("b", {}, v.name), h("small", {}, (v.up ? "Connected" : "Not connected") + (v.kind && v.kind !== v.name ? `, ${v.kind}` : ""))))));
+    if (!all.length) vpns.append(h("div.alert.red", { style: "margin:8px 0 0" }, "No VPN found on this PC. Connect yours and it shows up here by itself."));
+    if (focused) [...vpns.children].find(b => b.dataset.id === focused)?.focus();
+    go.disabled = !all.some(v => v.id === vpn);
+  };
+  const change = h("button.plain", { onclick: async () => {
+    try { const p = await invoke("pick_folder"); if (p) { folder = p; text(where, p); } text(wrong, ""); } catch (e) { text(wrong, String(e)); }
+  } }, "Change");
+  const inside = close => {
+    go.addEventListener("click", async () => {
+      go.disabled = true;
+      try {
+        await invoke("choose", { vpn, folder });
+        clearInterval(timer);
+        close();
+      } catch (e) { text(wrong, String(e)); go.disabled = false; }
+    });
+    return [
+      h("h2", {}, first ? "Welcome to Honryuu" : "VPN and folder"),
+      h("p", {}, first ? "A torrent app that only ever flows through your VPN. Two things first." : "Changing these starts the connections again."),
+      h("div.inside", {}, h("h3", {}, "Which VPN?"), vpns, h("h3", { style: "margin-top:18px" }, "Where should downloads go?"), h("div.where", {}, where, change),
+        !first && h("p.hint", { style: "margin:8px 0 0" }, "Torrents already in the list stay in their old folder."), wrong),
+      h("footer", {}, h("span.left"), first ? troubled && h("button.plain", { onclick: showProblems }, "Problems") : h("button.plain", { onclick: close }, "Cancel"), go),
+    ];
+  };
+  if (first) {
+    document.body.classList.add("first");
+    const f = $("first");
+    f.hidden = false;
+    Scene.still(false);
+    Scene.flow(.25);
+    f.replaceChildren(h("div.box", {}, inside(() => {
+      f.hidden = true;
+      f.replaceChildren();
+      document.body.classList.remove("first");
+      open();
+    })));
+  } else box(inside, { onclose: () => clearInterval(timer) });
+  await look();
+  timer = setInterval(look, 1500);
+}
+
+// ---------- start ----------
+
+let ticking = 0;
+function open() {
+  $("app").hidden = false;
+  document.body.classList.toggle("narrow", !!localStorage.getItem("narrow"));
+  quick();
+  dress();
+  drawMenu();
+  news();
+  clearInterval(ticking);
+  let n = 0;
+  ticking = setInterval(() => { if (!document.hidden || ++n % 4 === 0) news(); }, 500);
+  list.focus();
+  looked([]);
+}
+
+$("b-add").addEventListener("click", pickTorrents);
+$("b-set").addEventListener("click", settings);
+$("b-slow").addEventListener("click", turtle);
+$("light").addEventListener("click", lightCard);
+$("q").addEventListener("input", () => { query = $("q").value; list.scrollTop = 0; arrange(); });
+$("q").addEventListener("keydown", ev => { if (ev.key === "Escape") { $("q").value = query = ""; arrange(); list.focus(); } else if (ev.key === "ArrowDown" && place === "list") { ev.preventDefault(); list.focus(); move(0, {}); } });
+$("sort").addEventListener("change", () => { order = $("sort").value; localStorage.setItem("order", order); list.scrollTop = 0; arrange(); });
+if (ORDERS[localStorage.getItem("order")]) order = $("sort").value = localStorage.getItem("order");
+
+const win = window.__TAURI__.window.getCurrentWindow();
+$("w-min").addEventListener("click", () => win.minimize());
+$("w-max").addEventListener("click", () => win.toggleMaximize());
+$("w-close").addEventListener("click", () => win.close());
+
+const typing = e => e.target.closest?.("input, textarea, select");
+addEventListener("contextmenu", ev => { if (!typing(ev)) ev.preventDefault(); });
+addEventListener("keydown", ev => {
+  if ((ev.ctrlKey && "rpufgj".includes(ev.key.toLowerCase())) || ev.key === "F5" || ev.key === "F3" || ev.key === "F7") {
+    ev.preventDefault();
+    if (ev.key.toLowerCase() === "f" && !$("app").hidden && !boxes.length) { if (place === "stats") go("list"); $("q").select(); }
+  }
+  if (ev.ctrlKey && ev.key === "o" && !$("app").hidden && !boxes.length) { ev.preventDefault(); pickTorrents(); }
+});
+addEventListener("paste", ev => {
+  if (typing(ev) || $("app").hidden || boxes.length) return;
+  const t = (ev.clipboardData?.getData("text") || "").trim();
+  if (/^magnet:\?/i.test(t)) magnet(t);
+});
+listen("hover", ev => {
+  const n = ev.payload, first = document.body.classList.contains("first");
+  $("over").hidden = n < 0 || first;
+  text($("o-text"), n > 0 ? `Let go to add ${count(n, "torrent", "torrents")}` : "That isn't a torrent file");
+});
+listen("looked", ev => { $("over").hidden = true; looked(ev.payload); });
+
+(async () => {
+  Scene.start($("scene"));
+  try {
+    const b = await invoke("boot");
+    if (b.problem) toast("bad", b.problem);
+    if (b.crashed) toast("info", "Last time Honryuu ended without closing. Your torrents are still here. If it keeps happening, look under Problems" + (b.ready ? " in the settings." : "."), 15000);
+    if (!b.ready) troubled = await invoke("problem_log").then(l => l.list.length > 0, () => false);
+    if (b.ready) open(); else await setup(true);
+  } catch (e) { bad(e); }
+  await document.fonts.ready;
+  requestAnimationFrame(() => invoke("show"));
+})();

@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Static C runtime (no separate runtime install needed), Control Flow Guard,
+# and shadow-stack compatible.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard", "-C", "link-arg=/CETCOMPAT", "-C", "link-arg=/DYNAMICBASE", "-C", "link-arg=/HIGHENTROPYVA", "-C", "link-arg=/NXCOMPAT"]

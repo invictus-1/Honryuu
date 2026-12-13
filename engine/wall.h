@@ -1,0 +1,106 @@
+/* Honryuu's small wall around libtorrent.
+ *
+ * Everything the Rust side knows about libtorrent goes through these few C
+ * functions. No C++ exception ever crosses this wall, and no event text
+ * contains another person's address: events only carry our own listen
+ * address, torrent ids, counts and error messages.
+ */
+#ifndef HONRYUU_WALL_H
+#define HONRYUU_WALL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct hr_session hr_session;
+
+/* kind: short ASCII word. text: one line, fields separated by spaces.
+ * blob: optional binary data (resume data), else NULL. */
+typedef void (*hr_event_fn)(void* ctx, const char* kind, const char* text,
+                            const uint8_t* blob, size_t blob_len);
+
+/* settings: lines of "name=value" using libtorrent's setting names.
+ * Returns NULL on error and writes the reason to err. */
+hr_session* hr_session_new(const char* settings, char* err, size_t errlen);
+int hr_apply_settings(hr_session* s, const char* settings, char* err, size_t errlen);
+
+/* How a torrent behaves. Neither of the first two: it waits in the queue and
+ * starts when it's its turn. */
+#define HR_PAUSED 1     /* stopped by the user */
+#define HR_FORCED 2     /* runs at once, past the queue */
+#define HR_IN_ORDER 4   /* first pieces first */
+
+/* Adds a torrent from .torrent bytes, with optional resume data.
+ * save_path is UTF-8. prio: one byte per file, 0 = don't download, or NULL.
+ * id_out receives the torrent id (hex, 64+1 bytes). */
+int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
+                   const uint8_t* resume, size_t resume_len, const char* save_path,
+                   unsigned flags, const uint8_t* prio, size_t prio_len,
+                   char* id_out, char* err, size_t errlen);
+
+/* Refuses every home-network, loopback and other special address
+ * (peers and trackers alike). test_exception: NULL, or for test runs only
+ * one single IPv4 address that stays allowed. */
+int hr_block_special_addresses(hr_session* s, const char* test_exception);
+
+/* Adds a torrent from a magnet link. Only what it is, its name, trackers and
+ * web seeds are taken from the link; addresses of people in it are ignored. */
+int hr_add_magnet(hr_session* s, const char* uri, const char* save_path, unsigned flags,
+                  char* id_out, char* err, size_t errlen);
+
+/* Looks into a .torrent without adding it: one "info" event whose blob has
+ * the lines "id", "name", "total size", "private 0|1", then per file
+ * "size path". */
+int hr_inspect(const uint8_t* torrent, size_t len, hr_event_fn fn, void* ctx,
+               char* err, size_t errlen);
+
+/* The details of one torrent. Events with the id as text and a blob of lines:
+ * "files": "size done prio path"; "trackers": "state people name-of-server message";
+ * "people": "ppm down up flags app" (never an address). what = which of them. */
+int hr_details(hr_session* s, const char* id, const char* what, hr_event_fn fn, void* ctx);
+
+/* what: "flags" (arg = HR_ flags), "recheck", "top", "up", "down", "bottom",
+ * "ask" (trackers and DHT again), "torrent" (the .torrent of a magnet link,
+ * arrives as a "torrent_file" event). */
+int hr_command(hr_session* s, const char* id, const char* what, unsigned arg);
+int hr_set_priorities(hr_session* s, const char* id, const uint8_t* prio, size_t len);
+
+/* Names are never looked up through Windows. fn is called with a token and
+ * the name, must return at once, and the answer is given later from any thread
+ * with hr_finish_lookup (count 0 = not found; addresses as a.b.c.d in memory
+ * order, 4 bytes each). Without fn every lookup fails. */
+typedef void (*hr_lookup_fn)(uint64_t token, const char* host);
+void hr_set_lookup(hr_lookup_fn fn);
+void hr_finish_lookup(uint64_t token, const uint8_t* ipv4, size_t count);
+
+void hr_pause(hr_session* s);
+void hr_resume(hr_session* s);
+/* Tell all trackers and the DHT about us again. */
+void hr_reannounce(hr_session* s);
+/* Ask every torrent for fresh resume data (arrives as "resume" events). */
+void hr_save_resume(hr_session* s, int only_if_needed);
+/* Asks for news: "torrent" events for those that changed, and the DHT's size.
+ * They arrive with hr_poll. */
+void hr_report(hr_session* s);
+/* Waits up to wait_ms for events and hands them to fn. Returns count. */
+int hr_poll(hr_session* s, int wait_ms, hr_event_fn fn, void* ctx);
+/* Removes a torrent (files stay). */
+int hr_remove_torrent(hr_session* s, const char* id);
+/* Test tool only: connect a torrent to a given peer. */
+int hr_connect_peer(hr_session* s, const char* id, const char* ip, int port);
+/* Stops the session. Blocks until libtorrent has shut down. */
+void hr_session_free(hr_session* s);
+
+/* Makes a .torrent (no trackers) for a file or folder. */
+int hr_make_torrent(const char* path, int piece_size, uint8_t** out, size_t* out_len,
+                    char* err, size_t errlen);
+void hr_free_buf(uint8_t* p);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

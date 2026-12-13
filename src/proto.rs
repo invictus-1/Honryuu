@@ -1,0 +1,269 @@
+//! Messages between the supervisor and the boxed worker, one per line over
+//! the worker's own pipes. No network port is ever opened for this.
+//!
+//! Every field that could contain spaces or bytes is hex-encoded. The
+//! supervisor treats everything the worker says as possibly hostile: a
+//! worker that has been broken into can only lie about its status, and the
+//! supervisor checks the important things (sockets) with Windows itself.
+
+use crate::hex;
+
+/// Longest line accepted (a 32 MB torrent in hex, or a big torrent's resume data).
+pub const MAX_LINE: usize = 72 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum ToWorker {
+    /// Test runs only, before the first settings: one address the filter for
+    /// private addresses lets through (the VPN's gateway).
+    TestAllow(std::net::Ipv4Addr),
+    /// The VPN's name server, our address on the VPN and the adapter number;
+    /// None while the VPN is away: every name lookup then fails.
+    Names(Option<(std::net::Ipv4Addr, std::net::Ipv4Addr, u32)>),
+    /// libtorrent settings, "name=value" lines. The first one starts libtorrent.
+    Settings(String),
+    /// token: comes back with the answer. flags: the HR_ flags of wall.h.
+    Add { token: u32, torrent: Vec<u8>, resume: Option<Vec<u8>>, save_path: String, flags: u32, prio: Vec<u8> },
+    AddMagnet { token: u32, uri: String, save_path: String, flags: u32 },
+    /// Look into a .torrent without adding it.
+    Inspect { token: u32, torrent: Vec<u8> },
+    /// "files", "trackers" or "people" of one torrent.
+    Details { id: String, what: String },
+    /// See hr_command in wall.h.
+    Command { id: String, what: String, arg: u32 },
+    Priorities { id: String, prio: Vec<u8> },
+    Remove { id: String },
+    Pause,
+    Resume,
+    Reannounce,
+    SaveResume { only_if_needed: bool },
+    Report,
+    /// Box tests: try to read or write a file, or reach an address.
+    ProbeRead(String),
+    ProbeWrite(String),
+    ProbeConnect(String),
+    Quit,
+}
+
+impl ToWorker {
+    pub fn encode(&self) -> String {
+        match self {
+            ToWorker::TestAllow(a) => format!("test_allow {a}"),
+            ToWorker::Names(None) => "names -".into(),
+            ToWorker::Names(Some((s, l, i))) => format!("names {s} {l} {i}"),
+            ToWorker::Settings(s) => format!("settings {}", hex::encode(s.as_bytes())),
+            ToWorker::Add { token, torrent, resume, save_path, flags, prio } => format!(
+                "add {token} {} {} {} {flags} {}",
+                hex::encode(torrent),
+                resume.as_ref().map(|r| hex::encode(r)).unwrap_or_else(|| "-".into()),
+                hex::encode(save_path.as_bytes()),
+                some(prio)
+            ),
+            ToWorker::AddMagnet { token, uri, save_path, flags } => {
+                format!("add_magnet {token} {} {} {flags}", hex::encode(uri.as_bytes()), hex::encode(save_path.as_bytes()))
+            }
+            ToWorker::Inspect { token, torrent } => format!("inspect {token} {}", some(torrent)),
+            ToWorker::Details { id, what } => format!("details {id} {what}"),
+            ToWorker::Command { id, what, arg } => format!("command {id} {what} {arg}"),
+            ToWorker::Priorities { id, prio } => format!("priorities {id} {}", some(prio)),
+            ToWorker::Remove { id } => format!("remove {id}"),
+            ToWorker::Pause => "pause".into(),
+            ToWorker::Resume => "resume".into(),
+            ToWorker::Reannounce => "reannounce".into(),
+            ToWorker::SaveResume { only_if_needed } => format!("save_resume {}", *only_if_needed as u8),
+            ToWorker::Report => "report".into(),
+            ToWorker::ProbeRead(p) => format!("probe_read {}", hex::encode(p.as_bytes())),
+            ToWorker::ProbeWrite(p) => format!("probe_write {}", hex::encode(p.as_bytes())),
+            ToWorker::ProbeConnect(a) => format!("probe_connect {}", hex::encode(a.as_bytes())),
+            ToWorker::Quit => "quit".into(),
+        }
+    }
+
+    pub fn decode(line: &str) -> Option<ToWorker> {
+        let mut it = line.split(' ');
+        let cmd = it.next()?;
+        let m = match cmd {
+            "test_allow" => ToWorker::TestAllow(it.next()?.parse().ok()?),
+            "names" => match it.next()? {
+                "-" => ToWorker::Names(None),
+                s => ToWorker::Names(Some((s.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))),
+            },
+            "settings" => ToWorker::Settings(hex::decode_str(it.next()?)?),
+            "add" => {
+                let token = it.next()?.parse().ok()?;
+                let torrent = hex::decode(it.next()?)?;
+                let r = it.next()?;
+                let resume = if r == "-" { None } else { Some(hex::decode(r)?) };
+                let save_path = hex::decode_str(it.next()?)?;
+                ToWorker::Add { token, torrent, resume, save_path, flags: it.next()?.parse().ok()?, prio: unsome(it.next()?)? }
+            }
+            "add_magnet" => ToWorker::AddMagnet {
+                token: it.next()?.parse().ok()?,
+                uri: hex::decode_str(it.next()?)?,
+                save_path: hex::decode_str(it.next()?)?,
+                flags: it.next()?.parse().ok()?,
+            },
+            "inspect" => ToWorker::Inspect { token: it.next()?.parse().ok()?, torrent: unsome(it.next()?)? },
+            "details" => ToWorker::Details { id: id(it.next()?.into())?, what: it.next()?.into() },
+            "command" => ToWorker::Command { id: id(it.next()?.into())?, what: it.next()?.into(), arg: it.next()?.parse().ok()? },
+            "priorities" => ToWorker::Priorities { id: id(it.next()?.into())?, prio: unsome(it.next()?)? },
+            "remove" => ToWorker::Remove { id: id(it.next()?.into())? },
+            "pause" => ToWorker::Pause,
+            "resume" => ToWorker::Resume,
+            "reannounce" => ToWorker::Reannounce,
+            "save_resume" => ToWorker::SaveResume { only_if_needed: it.next()? == "1" },
+            "report" => ToWorker::Report,
+            "probe_read" => ToWorker::ProbeRead(hex::decode_str(it.next()?)?),
+            "probe_write" => ToWorker::ProbeWrite(hex::decode_str(it.next()?)?),
+            "probe_connect" => ToWorker::ProbeConnect(hex::decode_str(it.next()?)?),
+            "quit" => ToWorker::Quit,
+            _ => return None,
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        Some(m)
+    }
+}
+
+#[derive(Debug)]
+pub enum FromWorker {
+    Ready,
+    Started,
+    Added(u32, String),
+    AddFailed(u32, String),
+    Inspected(u32, Result<Vec<u8>, String>),
+    Event { kind: String, text: String, blob: Option<Vec<u8>> },
+    Probe(String),
+    Error(String),
+}
+
+impl FromWorker {
+    pub fn encode(&self) -> String {
+        match self {
+            FromWorker::Ready => "ready".into(),
+            FromWorker::Started => "started".into(),
+            FromWorker::Added(t, id) => format!("added {t} {}", hex::encode(id.as_bytes())),
+            FromWorker::AddFailed(t, e) => format!("add_failed {t} {}", hex::encode(e.as_bytes())),
+            FromWorker::Inspected(t, Ok(b)) => format!("inspected {t} ok {}", some(b)),
+            FromWorker::Inspected(t, Err(e)) => format!("inspected {t} bad {}", some(e.as_bytes())),
+            FromWorker::Event { kind, text, blob } => format!(
+                "ev {} {} {}",
+                hex::encode(kind.as_bytes()),
+                hex::encode(text.as_bytes()),
+                blob.as_ref().map(|b| hex::encode(b)).unwrap_or_else(|| "-".into())
+            ),
+            FromWorker::Probe(r) => format!("probe {}", hex::encode(r.as_bytes())),
+            FromWorker::Error(e) => format!("error {}", hex::encode(e.as_bytes())),
+        }
+    }
+
+    pub fn decode(line: &str) -> Option<FromWorker> {
+        let mut it = line.split(' ');
+        let m = match it.next()? {
+            "ready" => FromWorker::Ready,
+            "started" => FromWorker::Started,
+            "added" => FromWorker::Added(it.next()?.parse().ok()?, id(hex::decode_str(it.next()?)?)?),
+            "add_failed" => FromWorker::AddFailed(it.next()?.parse().ok()?, clean(hex::decode_str(it.next()?)?, 500)),
+            "inspected" => {
+                let token = it.next()?.parse().ok()?;
+                let good = it.next()? == "ok";
+                let b = unsome(it.next()?)?;
+                FromWorker::Inspected(token, if good { Ok(b) } else { Err(clean(String::from_utf8_lossy(&b).into_owned(), 500)) })
+            }
+            "ev" => {
+                let kind = hex::decode_str(it.next()?)?;
+                let text = hex::decode_str(it.next()?)?;
+                let b = it.next()?;
+                let blob = if b == "-" { None } else { Some(hex::decode(b)?) };
+                if kind.len() > 32 || text.len() > 4096 {
+                    return None;
+                }
+                FromWorker::Event { kind: clean(kind, 32), text: clean(text, 4096), blob }
+            }
+            "probe" => FromWorker::Probe(clean(hex::decode_str(it.next()?)?, 500)),
+            "error" => FromWorker::Error(clean(hex::decode_str(it.next()?)?, 500)),
+            _ => return None,
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        Some(m)
+    }
+}
+
+/// What the worker says may end up in the log and the window: no line breaks,
+/// no control characters, none of the invisible signs that turn text around,
+/// and not endlessly long.
+pub fn clean(s: String, max: usize) -> String {
+    let bad = is_hidden;
+    if s.len() <= max && !s.contains(bad) {
+        return s;
+    }
+    s.chars().take(max).map(|c| if bad(c) { '?' } else { c }).collect()
+}
+
+/// Signs nobody sees: control characters and the ones that turn text around.
+pub fn is_hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+/// Bytes as hex, "-" for none (an empty field would be lost).
+fn some(b: &[u8]) -> String {
+    if b.is_empty() { "-".into() } else { hex::encode(b) }
+}
+
+fn unsome(s: &str) -> Option<Vec<u8>> {
+    if s == "-" { Some(Vec::new()) } else { hex::decode(s) }
+}
+
+/// A torrent's id: 40 or 64 hex digits and nothing else.
+fn id(s: String) -> Option<String> {
+    (matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+}
+
+/// Reads one line of at most `max` bytes. Returns None at the end.
+pub fn read_line<R: std::io::BufRead>(r: &mut R, max: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = r.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(if buf.is_empty() { None } else { Some(String::from_utf8_lossy(&buf).into_owned()) });
+        }
+        if let Some(i) = chunk.iter().position(|&b| b == b'\n') {
+            buf.extend_from_slice(&chunk[..i]);
+            r.consume(i + 1);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let n = chunk.len();
+        buf.extend_from_slice(chunk);
+        r.consume(n);
+        if buf.len() > max {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn round_trip() {
+        let m = ToWorker::Add { token: 7, torrent: vec![1, 2, 3], resume: None, save_path: "C:\\x y".into(), flags: 5, prio: vec![4, 0] };
+        match ToWorker::decode(&m.encode()).unwrap() {
+            ToWorker::Add { token, torrent, resume, save_path, flags, prio } => {
+                assert_eq!((token, flags, prio), (7, 5, vec![4, 0]));
+                assert_eq!(torrent, vec![1, 2, 3]);
+                assert!(resume.is_none());
+                assert_eq!(save_path, "C:\\x y");
+            }
+            _ => panic!(),
+        }
+        assert!(FromWorker::decode("ev zz 00 -").is_none());
+        assert!(FromWorker::decode("ready extra").is_none());
+        let e = FromWorker::Event { kind: "listen_ok".into(), text: "tcp 1.2.3.4 5".into(), blob: Some(vec![9]) };
+        assert!(matches!(FromWorker::decode(&e.encode()), Some(FromWorker::Event { .. })));
+    }
+}

@@ -1,0 +1,38 @@
+[package]
+name = "honryuu-app"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Honryuu 奔流, the 生活 Suite's torrent app: the window"
+publish = false
+
+[[bin]]
+name = "honryuu"
+path = "src/main.rs"
+
+[workspace]
+
+[features]
+# Never in a release: lets the tests press buttons, and lets the test helper
+# in through the VPN's gateway.
+testing = ["honryuu/testing"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Without "engine": no libtorrent in the window. It only talks to the supervisor.
+honryuu = { path = "..", default-features = false }
+tauri = { version = "2", features = ["custom-protocol"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+debug = "line-tables-only"
+overflow-checks = true

@@ -1,0 +1,158 @@
+//! Asking the VPN for a forwarded port over NAT-PMP (RFC 6886), the way Proton
+//! documents it: gateway 10.2.0.1, 60-second leases, UDP and TCP asked
+//! separately, renewed well before the lease runs out.
+//!
+//! Every packet goes out of a socket bound to the VPN's own address and pinned
+//! to the VPN adapter, so it can't leave any other way.
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::windows::io::AsRawSocket;
+use std::time::Duration;
+
+use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF, SOCKET};
+
+pub const LEASE_SECONDS: u32 = 60;
+
+/// A UDP socket that can only use the given adapter.
+pub fn vpn_udp_socket(local: Ipv4Addr, if_index: u32) -> std::io::Result<UdpSocket> {
+    let s = UdpSocket::bind(SocketAddrV4::new(local, 0))?;
+    // IP_UNICAST_IF takes the adapter number in network byte order.
+    let idx: u32 = if_index.to_be();
+    let r = unsafe {
+        setsockopt(
+            s.as_raw_socket() as SOCKET,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            &idx as *const u32 as *const u8,
+            4,
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(s)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proto {
+    Udp = 1,
+    Tcp = 2,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Mapping {
+    pub public_port: u16,
+    /// Where the VPN says it delivers visitors. 0 or the public port is right.
+    pub private_port: u16,
+    pub lifetime: u32,
+    pub epoch: u32,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    NoAnswer,
+    Refused(u16),
+    Socket(std::io::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NoAnswer => write!(f, "no answer from the VPN gateway"),
+            Error::Refused(c) => write!(f, "the VPN gateway refused (code {c})"),
+            Error::Socket(e) => write!(f, "socket error: {e}"),
+        }
+    }
+}
+
+/// Sends `req` and waits for a matching answer, retrying with growing waits
+/// (0.25 + 0.5 + 1 + 2 s). Anything that isn't a well-formed answer from the
+/// gateway itself is ignored.
+fn exchange(sock: &UdpSocket, gw: Ipv4Addr, req: &[u8], want_op: u8, want_len: usize) -> Result<Vec<u8>, Error> {
+    let to = SocketAddr::V4(SocketAddrV4::new(gw, 5351));
+    let mut wait = Duration::from_millis(250);
+    for _ in 0..4 {
+        sock.send_to(req, to).map_err(Error::Socket)?;
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            sock.set_read_timeout(Some(left)).map_err(Error::Socket)?;
+            let mut buf = [0u8; 64];
+            match sock.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    if from != to || n < want_len || buf[0] != 0 || buf[1] != want_op {
+                        continue;
+                    }
+                    let code = u16::from_be_bytes([buf[2], buf[3]]);
+                    if code != 0 {
+                        return Err(Error::Refused(code));
+                    }
+                    return Ok(buf[..n].to_vec());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
+                // Windows reports an earlier "port unreachable" this way; just try again.
+                Err(e) if e.raw_os_error() == Some(10054) => continue,
+                Err(e) => return Err(Error::Socket(e)),
+            }
+        }
+        wait *= 2;
+    }
+    Err(Error::NoAnswer)
+}
+
+/// `private` is the port on this PC where the VPN should deliver visitors;
+/// 0 means "the same number as the public one" (Proton's documented form,
+/// `natpmpc -a 1 0 udp 60`). The public port is picked by Proton; renewing
+/// gives the same one while the connection lives.
+fn map_request(proto: Proto, private: u16) -> [u8; 12] {
+    let mut req = [0u8; 12];
+    req[1] = proto as u8;
+    req[4..6].copy_from_slice(&private.to_be_bytes());
+    req[6..8].copy_from_slice(&1u16.to_be_bytes()); // public
+    req[8..12].copy_from_slice(&LEASE_SECONDS.to_be_bytes());
+    req
+}
+
+/// Asks for (or renews) a mapping.
+pub fn map(sock: &UdpSocket, gw: Ipv4Addr, proto: Proto, private: u16) -> Result<Mapping, Error> {
+    let req = map_request(proto, private);
+    let r = exchange(sock, gw, &req, 128 + proto as u8, 16)?;
+    let epoch = u32::from_be_bytes([r[4], r[5], r[6], r[7]]);
+    let private_port = u16::from_be_bytes([r[8], r[9]]);
+    let public_port = u16::from_be_bytes([r[10], r[11]]);
+    let lifetime = u32::from_be_bytes([r[12], r[13], r[14], r[15]]);
+    if public_port == 0 || lifetime == 0 {
+        return Err(Error::Refused(0));
+    }
+    Ok(Mapping { public_port, private_port, lifetime, epoch })
+}
+
+/// Gives a port back, so that the next start gets one at once. One try only:
+/// it would run out after a minute anyway.
+pub fn give_back(sock: &UdpSocket, gw: Ipv4Addr, proto: Proto, private: u16) {
+    let mut req = map_request(proto, private);
+    req[6..12].fill(0); // no port, for no time
+    let _ = sock.send_to(&req, SocketAddr::V4(SocketAddrV4::new(gw, 5351)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = sock.recv_from(&mut [0u8; 64]);
+}
+
+/// The VPN's public address, as the gateway sees it.
+pub fn public_address(sock: &UdpSocket, gw: Ipv4Addr) -> Result<Ipv4Addr, Error> {
+    let r = exchange(sock, gw, &[0, 0], 128, 12)?;
+    Ok(Ipv4Addr::new(r[8], r[9], r[10], r[11]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn request_as_proton_documents_it() {
+        assert_eq!(map_request(Proto::Tcp, 0), [0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 60]);
+        assert_eq!(map_request(Proto::Tcp, 0x1234)[4..8], [0x12, 0x34, 0, 1]);
+        assert_eq!(map_request(Proto::Udp, 0)[1], 1);
+    }
+}

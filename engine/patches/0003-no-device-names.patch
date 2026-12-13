@@ -1,0 +1,46 @@
+--- a/src/torrent_info.cpp
++++ b/src/torrent_info.cpp
+@@ -115,6 +115,22 @@
+ 		return c == '/' || c == '\\' || c == '\0';
+ 	}
+ 
++#ifdef TORRENT_WINDOWS
++	bool is_device_name(string_view const element)
++	{
++		std::string stem(element.substr(0, element.find('.')));
++		while (!stem.empty() && stem.back() == ' ') stem.pop_back();
++		for (auto& c : stem) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
++		for (auto const* n : {"con", "prn", "aux", "nul", "clock$", "conin$", "conout$"})
++			if (stem == n) return true;
++		if (stem.compare(0, 3, "com") != 0 && stem.compare(0, 3, "lpt") != 0) return false;
++		std::string const digit = stem.substr(3);
++		// also the raised digits 1, 2 and 3, which Windows treats the same
++		return (digit.size() == 1 && digit[0] >= '0' && digit[0] <= '9')
++			|| digit == "\xc2\xb9" || digit == "\xc2\xb2" || digit == "\xc2\xb3";
++	}
++#endif
++
+ 	} // anonymous namespace
+ 
+ namespace aux {
+@@ -178,6 +194,8 @@
+ 			path += TORRENT_SEPARATOR;
+ 			added_separator = 1;
+ 		}
++		std::size_t const element_start = path.size();
++		TORRENT_UNUSED(element_start);
+ 
+ 		if (element.empty())
+ 		{
+@@ -325,6 +343,11 @@
+ 			path.erase(path.end() - 1);
+ 			return;
+ 		}
++
++		// Honryuu: names Windows keeps for devices (CON, NUL, COM1...), alone
++		// or before the first dot, make files that are hard to open or delete.
++		if (is_device_name(string_view(path).substr(element_start)))
++			path.insert(element_start, 1, '_');
+ #endif
+ 
+ 		if (path.empty()) path = "_";

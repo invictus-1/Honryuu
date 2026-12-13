@@ -1,0 +1,12 @@
+/downloads/
+/third_party/
+/build/
+/target/
+/bin/
+/testdata/
+*.log
+/app/target/
+/app/gen/
+__pycache__/
+# Our own working notes: they tell about one PC and its VPN.
+/notes/

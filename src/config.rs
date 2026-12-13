@@ -1,0 +1,239 @@
+//! Settings of the download part, in a small "name=value" file.
+
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+use crate::adapters::Fingerprint;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub vpn: Fingerprint,
+    /// "Only download through a VPN". On from the start.
+    pub require_vpn: bool,
+    /// Ask the VPN for a port over NAT-PMP.
+    pub natpmp: bool,
+    pub natpmp_gateway: Option<Ipv4Addr>,
+    /// A port typed in by hand (0 = none). Used when NAT-PMP is off.
+    pub manual_port: u16,
+    pub download_dir: PathBuf,
+    pub dht: bool,
+    /// Encrypted connections only (fewer people to connect to).
+    pub require_encryption: bool,
+    /// Speed limits in kB/s, 0 = none.
+    pub down_limit: u32,
+    pub up_limit: u32,
+    /// The second, slower speed: switched on by hand, or by the clock.
+    pub slow_on: bool,
+    pub slow_down: u32,
+    pub slow_up: u32,
+    pub slow_plan: bool,
+    /// Minutes since midnight. If `to` is earlier than `from` it runs past midnight.
+    pub slow_from: u32,
+    pub slow_to: u32,
+    /// Bit 0 = Sunday ... bit 6 = Saturday: the days on which it starts.
+    pub slow_days: u32,
+    /// How many may download and share at the same time.
+    pub active_downloads: u32,
+    pub active_seeds: u32,
+    /// When to stop sharing: percent of the size, and minutes. 0 = never.
+    pub stop_percent: u32,
+    pub stop_minutes: u32,
+    /// Remember every torrent that was ever in the list (encrypted).
+    pub history: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            vpn: Fingerprint::default(),
+            require_vpn: true,
+            natpmp: true,
+            natpmp_gateway: None,
+            manual_port: 0,
+            download_dir: PathBuf::new(),
+            dht: true,
+            require_encryption: false,
+            down_limit: 0,
+            up_limit: 0,
+            slow_on: false,
+            slow_down: 500,
+            slow_up: 200,
+            slow_plan: false,
+            slow_from: 8 * 60,
+            slow_to: 17 * 60,
+            slow_days: 127,
+            active_downloads: 5,
+            active_seeds: 10,
+            stop_percent: 0,
+            stop_minutes: 0,
+            history: true,
+        }
+    }
+}
+
+pub const NUMBERS: [&str; 11] = [
+    "down_limit", "up_limit", "slow_down", "slow_up", "slow_from", "slow_to", "slow_days", "active_downloads", "active_seeds", "stop_percent", "stop_minutes",
+];
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v {
+        "true" | "on" | "1" => Some(true),
+        "false" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+impl Config {
+    /// The settings that are plain numbers, by name.
+    pub fn number(&mut self, name: &str) -> Option<&mut u32> {
+        Some(match name {
+            "down_limit" => &mut self.down_limit,
+            "up_limit" => &mut self.up_limit,
+            "slow_down" => &mut self.slow_down,
+            "slow_up" => &mut self.slow_up,
+            "slow_from" => &mut self.slow_from,
+            "slow_to" => &mut self.slow_to,
+            "slow_days" => &mut self.slow_days,
+            "active_downloads" => &mut self.active_downloads,
+            "active_seeds" => &mut self.active_seeds,
+            "stop_percent" => &mut self.stop_percent,
+            "stop_minutes" => &mut self.stop_minutes,
+            _ => return None,
+        })
+    }
+
+    /// Whether the slower speed counts at this moment. day: 0 = Sunday.
+    pub fn slow_at(&self, day: u32, minute: u32) -> bool {
+        if self.slow_on {
+            return true;
+        }
+        if !self.slow_plan || self.slow_from == self.slow_to {
+            return false;
+        }
+        let on = |d: u32| self.slow_days & (1 << (d % 7)) != 0;
+        if self.slow_from < self.slow_to {
+            on(day) && minute >= self.slow_from && minute < self.slow_to
+        } else {
+            (on(day) && minute >= self.slow_from) || (on(day + 6) && minute < self.slow_to)
+        }
+    }
+
+    pub fn path(home: &Path) -> PathBuf {
+        home.join("engine.conf")
+    }
+
+    pub fn load(home: &Path) -> Result<Config, String> {
+        let text = fs::read_to_string(Self::path(home))
+            .map_err(|e| format!("can't read {}: {e}", Self::path(home).display()))?;
+        let mut c = Config::default();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (k, v) = line
+                .split_once('=')
+                .ok_or_else(|| format!("line {}: expected name=value", n + 1))?;
+            let (k, v) = (k.trim(), v.trim());
+            let bad = || format!("line {}: bad value for {k}", n + 1);
+            match k {
+                "vpn_guid" => c.vpn.guid = v.to_string(),
+                "vpn_name" => c.vpn.friendly_name = v.to_string(),
+                "vpn_description" => c.vpn.description = v.to_string(),
+                "vpn_type" => c.vpn.if_type = v.parse().map_err(|_| bad())?,
+                "require_vpn" => c.require_vpn = parse_bool(v).ok_or_else(bad)?,
+                "natpmp" => c.natpmp = parse_bool(v).ok_or_else(bad)?,
+                "natpmp_gateway" => {
+                    c.natpmp_gateway = if v.is_empty() { None } else { Some(v.parse().map_err(|_| bad())?) }
+                }
+                "manual_port" => c.manual_port = v.parse().map_err(|_| bad())?,
+                "history" => c.history = parse_bool(v).unwrap_or(true),
+                "download_dir" => c.download_dir = PathBuf::from(v),
+                "dht" => c.dht = parse_bool(v).ok_or_else(bad)?,
+                "require_encryption" => c.require_encryption = parse_bool(v).ok_or_else(bad)?,
+                "slow_on" => c.slow_on = parse_bool(v).ok_or_else(bad)?,
+                "slow_plan" => c.slow_plan = parse_bool(v).ok_or_else(bad)?,
+                _ => match c.number(k) {
+                    Some(x) => *x = v.parse().map_err(|_| bad())?,
+                    None => return Err(format!("line {}: unknown setting {k}", n + 1)),
+                },
+            }
+        }
+        if c.vpn.guid.is_empty() {
+            return Err("no VPN chosen yet: run `honryuu-engine choose`".into());
+        }
+        if c.download_dir.as_os_str().is_empty() {
+            return Err("no download folder set".into());
+        }
+        Ok(c)
+    }
+
+    pub fn save(&self, home: &Path) -> std::io::Result<()> {
+        let gw = self.natpmp_gateway.map(|g| g.to_string()).unwrap_or_default();
+        let mut text = format!(
+            "# Honryuu download part settings\n\
+             vpn_guid={}\nvpn_name={}\nvpn_description={}\nvpn_type={}\n\
+             require_vpn={}\nnatpmp={}\nnatpmp_gateway={}\nmanual_port={}\n\
+             download_dir={}\ndht={}\nrequire_encryption={}\n",
+            self.vpn.guid,
+            self.vpn.friendly_name,
+            self.vpn.description,
+            self.vpn.if_type,
+            self.require_vpn,
+            self.natpmp,
+            gw,
+            self.manual_port,
+            self.download_dir.display(),
+            self.dht,
+            self.require_encryption
+        );
+        text.push_str(&format!("slow_on={}\nslow_plan={}\nhistory={}\n", self.slow_on, self.slow_plan, self.history));
+        let mut me = self.clone();
+        for k in NUMBERS {
+            text.push_str(&format!("{k}={}\n", me.number(k).map(|x| *x).unwrap_or(0)));
+        }
+        fs::create_dir_all(home)?;
+        // Never a half-written file, also if the power goes out.
+        let tmp = home.join("engine.conf.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, Self::path(home))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_and_read_back() {
+        let home = std::env::temp_dir().join(format!("honryuu-conf-{}", std::process::id()));
+        let mut c = Config { download_dir: "C:\\somewhere\\水".into(), slow_plan: true, ..Config::default() };
+        c.vpn.guid = "{x}".into();
+        for (i, k) in NUMBERS.iter().enumerate() {
+            *c.number(k).unwrap() = 100 + i as u32;
+        }
+        c.save(&home).unwrap();
+        let mut d = Config::load(&home).unwrap();
+        for (i, k) in NUMBERS.iter().enumerate() {
+            assert_eq!(*d.number(k).unwrap(), 100 + i as u32);
+        }
+        assert!(d.slow_plan && d.require_vpn && d.download_dir == c.download_dir);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn slower_speed_by_the_clock() {
+        let mut c = Config { slow_plan: true, slow_from: 8 * 60, slow_to: 17 * 60, slow_days: 0b0111110, ..Config::default() };
+        assert!(c.slow_at(1, 8 * 60) && !c.slow_at(1, 17 * 60) && !c.slow_at(0, 9 * 60));
+        // Friday night into Saturday.
+        (c.slow_from, c.slow_to, c.slow_days) = (22 * 60, 6 * 60, 1 << 5);
+        assert!(c.slow_at(5, 23 * 60) && c.slow_at(6, 5 * 60) && !c.slow_at(5, 5 * 60) && !c.slow_at(6, 23 * 60));
+        (c.slow_from, c.slow_to, c.slow_days) = (22 * 60, 6 * 60, 1 << 6);
+        assert!(c.slow_at(0, 60)); // Saturday night into Sunday
+        c.slow_plan = false;
+        assert!(!c.slow_at(0, 60));
+        c.slow_on = true;
+        assert!(c.slow_at(3, 0));
+    }
+}

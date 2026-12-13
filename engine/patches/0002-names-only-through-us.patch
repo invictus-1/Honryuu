@@ -1,0 +1,199 @@
+--- a/src/resolver.cpp
++++ b/src/resolver.cpp
+@@ -9,6 +9,11 @@
+ */
+ 
+ #include "libtorrent/aux_/resolver.hpp"
++
++#include <functional>
++#include <iterator>
++#include <map>
++#include <mutex>
+ #include "libtorrent/aux_/debug.hpp"
+ #include "libtorrent/aux_/time.hpp"
+ 
+@@ -16,8 +21,6 @@
+ 
+ 	resolver::resolver(io_context& ios)
+ 		: m_ios(ios)
+-		, m_resolver(ios)
+-		, m_critical_resolver(ios)
+ 		, m_max_size(700)
+ 		, m_timeout(seconds(1200))
+ 	{}
+@@ -34,7 +37,58 @@
+ 	}
+ }
+ 
+-	void resolver::on_lookup(error_code const& ec, tcp::resolver::results_type ips
++namespace {
++	// Honryuu: lookups that are under way, by token. The answers come from
++	// other threads, so this is guarded, and a resolver that goes away takes
++	// its entries with it while holding the same lock.
++	struct pending_lookup
++	{
++		resolver const* owner;
++		std::function<void(std::vector<address>)> done;
++	};
++	std::mutex g_mutex;
++	std::map<std::uint64_t, pending_lookup> g_pending;
++	std::uint64_t g_next_token = 1;
++	honryuu_lookup_fn g_lookup = nullptr;
++
++	void forget(resolver const* owner)
++	{
++		std::lock_guard<std::mutex> l(g_mutex);
++		for (auto i = g_pending.begin(); i != g_pending.end();)
++			i = i->second.owner == owner ? g_pending.erase(i) : std::next(i);
++	}
++}
++
++	void honryuu_set_lookup(honryuu_lookup_fn fn)
++	{
++		std::lock_guard<std::mutex> l(g_mutex);
++		g_lookup = fn;
++	}
++
++	void honryuu_finish_lookup(std::uint64_t const token, std::vector<address> ips)
++	{
++		std::lock_guard<std::mutex> l(g_mutex);
++		auto const i = g_pending.find(token);
++		if (i == g_pending.end()) return;
++		auto done = std::move(i->second.done);
++		g_pending.erase(i);
++		// only posts to the owner's io_context; the owner can't go away here
++		// because forget() needs the lock
++		done(std::move(ips));
++	}
++
++	resolver::~resolver() { forget(this); }
++
++	void resolver::fail_all()
++	{
++		auto pending = std::move(m_callbacks);
++		m_callbacks.clear();
++		for (auto& c : pending)
++			post(m_ios, [h = std::move(c.second)] {
++				callback(h, boost::asio::error::operation_aborted, {}); });
++	}
++
++	void resolver::on_lookup(error_code const& ec, std::vector<address> const& ips
+ 		, std::string const& hostname)
+ 	{
+ 		COMPLETE_ASYNC("resolver::on_lookup");
+@@ -75,8 +129,7 @@
+ 		dns_cache_entry& ce = m_cache[hostname];
+ 		ce.last_seen = time_now();
+ 		ce.addresses.clear();
+-		for (auto i : ips)
+-			ce.addresses.push_back(i.endpoint().address());
++		ce.addresses = ips;
+ 
+ 		auto const range = m_callbacks.equal_range(hostname);
+ 		for (auto c = range.first; c != range.second; ++c)
+@@ -132,7 +185,7 @@
+ 			// keep cache entries valid for m_timeout seconds
+ 			// failures are cached for a shorter time to optimistically retry
+ 			if ((flags & resolver_interface::cache_only)
+-				|| k->second.last_seen + m_timeout / 8 >= time_now())
++				|| k->second.last_seen + seconds(15) >= time_now())
+ 			{
+ 				error_code error_code = k->second.error;
+ 				post(m_ios, [h, error_code] { callback(h, error_code, {}); });
+@@ -158,24 +211,34 @@
+ 		// called once it completes. We're done here.
+ 		if (done) return;
+ 
+-		// the port is ignored
+-		using namespace std::placeholders;
++		// Honryuu: ask the program, never the system.
+ 		ADD_OUTSTANDING_ASYNC("resolver::on_lookup");
+-		if (flags & resolver_interface::abort_on_shutdown)
++		honryuu_lookup_fn fn = nullptr;
++		std::uint64_t token = 0;
+ 		{
+-			m_resolver.async_resolve(host, "80", std::bind(&resolver::on_lookup, this, _1, _2
+-				, host));
++			std::lock_guard<std::mutex> l(g_mutex);
++			fn = m_aborted ? nullptr : g_lookup;
++			if (fn)
++			{
++				token = g_next_token++;
++				g_pending[token] = {this, [this, host](std::vector<address> found) {
++					post(m_ios, [this, host, found = std::move(found)] {
++						on_lookup(found.empty() ? error_code(boost::asio::error::host_not_found)
++							: error_code(), found, host); });
++				}};
++			}
+ 		}
++		if (fn)
++			fn(token, host.c_str());
+ 		else
+-		{
+-			m_critical_resolver.async_resolve(host, "80", std::bind(&resolver::on_lookup, this, _1, _2
+-				, host));
+-		}
++			post(m_ios, [this, host] { on_lookup(boost::asio::error::host_not_found, {}, host); });
+ 	}
+ 
+ 	void resolver::abort()
+ 	{
+-		m_resolver.cancel();
++		m_aborted = true;
++		forget(this);
++		fail_all();
+ 	}
+ 
+ 	void resolver::set_cache_timeout(seconds const timeout)
+--- a/include/libtorrent/aux_/resolver.hpp
++++ b/include/libtorrent/aux_/resolver.hpp
+@@ -31,6 +31,7 @@
+ struct TORRENT_EXTRA_EXPORT resolver final : resolver_interface
+ {
+ 	explicit resolver(io_context& ios);
++	~resolver();
+ 
+ 	void async_resolve(std::string const& host, resolver_flags flags
+ 		, callback_t h) override;
+@@ -41,8 +42,11 @@
+ 
+ private:
+ 
+-	void on_lookup(error_code const& ec, tcp::resolver::results_type ips
++	// Honryuu: names are never looked up through the system, which might ask
++	// outside the VPN. See honryuu_lookup below.
++	void on_lookup(error_code const& ec, std::vector<address> const& ips
+ 		, std::string const& hostname);
++	void fail_all();
+ 
+ 	struct dns_cache_entry
+ 	{
+@@ -60,11 +64,7 @@
+ 	std::unordered_map<std::string, failed_dns_cache_entry> m_failed_cache;
+ 	io_context& m_ios;
+ 
+-	// all lookups in this resolver are aborted on shutdown.
+-	tcp::resolver m_resolver;
+-
+-	// lookups in this resolver are not aborted on shutdown
+-	tcp::resolver m_critical_resolver;
++	bool m_aborted = false;
+ 
+ 	// max number of cached entries
+ 	int m_max_size;
+@@ -77,6 +77,15 @@
+ 	std::multimap<std::string, resolver_interface::callback_t> m_callbacks;
+ };
+ 
++// Honryuu: the program provides the lookups. ``fn`` is called with a token and
++// the name, must return at once, and the answer is given later, from any
++// thread, through honryuu_finish_lookup(). No addresses means "not found".
++// Without a function every lookup fails.
++using honryuu_lookup_fn = void (*)(std::uint64_t token, char const* host);
++TORRENT_EXTRA_EXPORT void honryuu_set_lookup(honryuu_lookup_fn fn);
++TORRENT_EXTRA_EXPORT void honryuu_finish_lookup(std::uint64_t token
++	, std::vector<address> ips);
++
+ }
+ }
+ 

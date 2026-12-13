@@ -1,0 +1,66 @@
+[package]
+name = "honryuu"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Honryuu 奔流, the 生活 Suite's torrent app: the download part"
+publish = false
+
+[[bin]]
+name = "honryuu-engine"
+path = "src/bin/engine.rs"
+required-features = ["engine"]
+
+[[bin]]
+name = "honryuu-testpeer"
+path = "src/bin/testpeer.rs"
+required-features = ["engine"]
+
+[[bin]]
+name = "honryuu-breakin"
+path = "src/bin/breakin.rs"
+required-features = ["engine"]
+
+# "engine" = libtorrent and everything that runs in the box. The window is built
+# without it, so it contains no torrent code at all.
+[features]
+default = ["engine"]
+engine = []
+# Never in a release: the log for tests, which names torrents and VPNs, and
+# every command of honryuu-engine except the boxed worker.
+testing = []
+
+[dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_System_IO",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+debug = "line-tables-only"
+overflow-checks = true

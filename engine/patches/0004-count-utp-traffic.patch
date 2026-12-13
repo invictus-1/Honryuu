@@ -1,0 +1,42 @@
+--- a/include/libtorrent/performance_counters.hpp
++++ b/include/libtorrent/performance_counters.hpp
+@@ -218,6 +218,10 @@
+ 			recv_ip_overhead_bytes,
+ 			recv_tracker_bytes,
+ 
++			// Honryuu: the part of sent_bytes and recv_bytes that went over uTP
++			sent_utp_bytes,
++			recv_utp_bytes,
++
+ 			recv_failed_bytes,
+ 			recv_redundant_bytes,
+ 
+--- a/src/session_stats.cpp
++++ b/src/session_stats.cpp
+@@ -164,6 +164,8 @@
+ 		METRIC(net, recv_bytes),
+ 		METRIC(net, recv_ip_overhead_bytes),
+ 		METRIC(net, recv_tracker_bytes),
++		METRIC(net, sent_utp_bytes),
++		METRIC(net, recv_utp_bytes),
+ 
+ 		// the number of sockets currently waiting for upload and download
+ 		// bandwidth from the rate limiter.
+--- a/src/peer_connection.cpp
++++ b/src/peer_connection.cpp
+@@ -1142,6 +1142,7 @@
+ 		auto t = m_torrent.lock();
+ 		if (!t) return;
+ 		t->received_bytes(bytes_payload, bytes_protocol);
++		if (is_utp(m_socket)) m_counters.inc_stats_counter(counters::recv_utp_bytes, bytes_payload + bytes_protocol);
+ 	}
+ 
+ 	void peer_connection::sent_bytes(int const bytes_payload, int const bytes_protocol)
+@@ -1162,6 +1163,7 @@
+ 		auto t = m_torrent.lock();
+ 		if (!t) return;
+ 		t->sent_bytes(bytes_payload, bytes_protocol);
++		if (is_utp(m_socket)) m_counters.inc_stats_counter(counters::sent_utp_bytes, bytes_payload + bytes_protocol);
+ 	}
+ 
+ 	void peer_connection::trancieve_ip_packet(int const bytes, bool const ipv6)

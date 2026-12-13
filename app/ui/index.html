@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en" data-theme="keiryu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Honryuu</title>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="more.css">
+</head>
+<body>
+<header id="top" data-tauri-drag-region>
+  <div class="brand" data-tauri-drag-region>
+    <svg viewBox="0 0 32 32" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M8.500 4.500v10c0 4.500-1.500 7-4.500 9"/><path d="M13 4.500v11c0 5.500-1.800 8.600-5.300 11.500"/><path d="M19 4.500v11c0 5.500 1.800 8.600 5.300 11.500"/><path d="M23.500 4.500v10c0 4.500 1.500 7 4.500 9"/><path d="M16 5v23"/></g><circle cx="16" cy="4.600" r="2.400" fill="var(--shu)"/></svg>
+    <b>Honryuu</b><span lang="ja">奔流</span><i>Torrent Client</i>
+  </div>
+  <div id="win">
+    <button id="w-min" aria-label="Minimize" tabindex="-1"><svg viewBox="0 0 12 12"><path d="M1.500 6h9"/></svg></button>
+    <button id="w-max" aria-label="Maximize" tabindex="-1"><svg viewBox="0 0 12 12"><path d="M2 2h8v8H2z"/></svg></button>
+    <button id="w-close" aria-label="Close" tabindex="-1"><svg viewBox="0 0 12 12"><path d="m2 2 8 8M10 2l-8 8"/></svg></button>
+  </div>
+</header>
+
+<section id="scene" aria-hidden="true"><canvas class="back"></canvas><canvas class="front"></canvas></section>
+
+<main id="app" hidden>
+  <div id="hero">
+    <div id="speed">
+      <div class="big"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v11M3.500 8.500 8 13l4.500-4.500"/></svg><span id="s-down">0</span><small id="s-down-u">kB/s</small></div>
+      <div class="lesser"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 14V3M3.500 7.500 8 3l4.500 4.500"/></svg><span id="s-up">0 kB/s</span><span id="s-sum"></span></div>
+    </div>
+    <button id="light" data-state="starting" aria-haspopup="dialog"><span class="lamp" aria-hidden="true"></span><span class="words"><b id="l-title">Starting…</b><span id="l-text"></span></span></button>
+  </div>
+
+  <div id="bar">
+    <button id="b-add" class="go"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>Add torrent</button>
+    <div id="quick" role="toolbar" aria-label="Chosen torrents"></div>
+    <label id="find"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.500"/><path d="m10.500 10.500 3.500 3.500"/></svg><input id="q" type="search" placeholder="Search" spellcheck="false" aria-label="Search"></label>
+    <select id="sort" aria-label="Order"><option value="added">Newest first</option><option value="queue">By queue</option><option value="name">By name</option><option value="speed">Fastest first</option><option value="progress">By progress</option><option value="size">Largest first</option></select>
+    <div id="views" role="radiogroup" aria-label="View"></div>
+    <button id="b-slow" class="icon" aria-pressed="false" title="Slower speed"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 13c0-4 3-6.500 6.500-6.500S16 9 16 13z"/><path d="M16 11c1.500-.500 2-2 1.500-3"/><path d="M5 13v2M13 13v2"/><path d="M7 9.500 9.500 13M12 9.500 9.500 13"/></svg></button>
+    <button id="b-set" class="icon" title="Settings" aria-label="Settings"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h8M15 6h2M3 14h2M9 14h8"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></svg></button>
+  </div>
+
+  <div id="body">
+    <nav id="menu" aria-label="What to show"></nav>
+    <div id="stage">
+      <div id="list" tabindex="0" role="listbox" aria-multiselectable="true" aria-label="Torrents"><div id="heads" hidden></div><div class="space"></div></div>
+      <div id="empty" hidden><div class="ring" aria-hidden="true"></div><h2 id="e-title"></h2><p id="e-text"></p></div>
+      <div id="paper" hidden></div>
+    </div>
+    <aside id="side" hidden></aside>
+  </div>
+</main>
+
+<main id="first" hidden></main>
+<div id="over" hidden><div><span class="ring" aria-hidden="true"></span><b id="o-text"></b></div></div>
+<div id="layer"></div>
+<div id="toasts" role="status"></div>
+<script src="problems.js"></script>
+<script src="scene.js"></script>
+<script src="menu.js"></script>
+<script src="book.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

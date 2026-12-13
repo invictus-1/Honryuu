@@ -1,0 +1,59 @@
+// Only for looking at the page in a browser (dev/serve.py). Never in the app.
+// ?n=5000 how many torrents, ?first first start, ?light=no-vpn the state.
+"use strict";
+(() => {
+  const ask = new URLSearchParams(location.search), n = Number(ask.get("n") ?? 14);
+  const names = ["Big Buck Bunny 2008 1080p", "debian-13.2.0-amd64-netinst.iso", "Sintel (Blender Foundation)", "Tears of Steel 4K", "ubuntu-26.04-desktop-amd64.iso", "水の音 Field Recordings Vol. 3", "Public Domain Jazz 1923", "<img src=x onerror=document.title='broken'><b>bold?</b>", "LibriVox: Moby Dick", "archlinux-2026.12.01-x86_64.iso", "Internet Archive Posters", "A_very_long_name.that.goes.on.and.on.without.any.spaces.so.that.it.has.to.be.cut.somewhere.in.the.middle.of.nowhere.2026.mkv", "Elephants Dream", "Cosmos Laundromat"];
+  const states = ["downloading", "sharing", "downloading", "asking", "downloading", "paused", "queued", "error", "done", "checking", "sharing", "queued", "downloading", "paused"];
+  const row = i => {
+    const size = [276e6, 790e6, 5.2e9, 12.4e9, 6.1e9, 1.3e9][i % 6], state = states[i % states.length], full = state === "sharing" || state === "done";
+    const part = full ? 1 : state === "asking" ? 0 : ((i * 37) % 89 + 5) / 100, runs = state === "downloading";
+    return [String(i).padStart(40, "0"), names[i % names.length] + (i >= names.length ? ` ${i}` : ""), state, state === "error" ? "The disk is full" : "", full ? 1e6 : Math.round(part * 1e6), state === "paused" || state === "queued" ? 0 : i % 23 + 1, i % 7, i % 23 + 60,
+      runs ? (i % 5 + .3) * 1.7e6 : 0, runs ? 9e4 : state === "sharing" ? 4e5 : 0, size * part, size, full ? size * .6 : 3e6, full ? -1 : i, 1765500000 - i * 9000, i % 5 === 0, false, state !== "asking", [["Films"], ["Linux"], ["Films", "For Sunday"], [], ["Linux"], ["音楽"]][i % 6], i % 7 === 3 ? [] : ["tracker.example.org", `t${i % 12}.example.net`].slice(i % 2), i % 4 > 0, i % 9 === 0, full ? 1765500000 - i * 8000 : 0];
+  };
+  let all = Array.from({ length: n }, (_, i) => row(i)), rev = 0, first = ask.has("first"), gone = [], notices = [];
+  const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, history: true };
+  const files = k => Array.from({ length: k }, (_, i) => [i, (i % 9 + 1) * 3.1e7, (i % 9 + 1) * 1.1e7, i % 6 === 4 ? 0 : 4, i === 1 ? "Extras\\Trailer.mp4.exe" : `Season 1\\Episode ${i + 1}.mkv`, i === 1 ? "a program dressed up as something else" : null]);
+  const hourNow = Math.floor(Date.now() / 3600e3), traffic = [];
+  if (!ask.has("new")) for (let hour = hourNow - 24 * 420; hour <= hourNow; hour++) {
+    const at = new Date(hour * 3600e3).getHours(), wild = Math.abs(Math.sin(hour * 12.9898) * 43758.5453) % 1, old = hour < hourNow - 2400;
+    if ((old && hour % 24 !== 12) || wild < .35) continue;
+    const d = wild ** 3 * 9e9 * (at > 16 || at < 2 ? 1 : .25) * (old ? 9 : 1), u = (.2 + wild * .4) * 2e9;
+    traffic.push([hour, hour % 40 === 0 ? 1 : 0, [d * .3, u * .2, d * .7, u * .8, 4e6, 5e6, 3e5, 2e5, d * .97, u * .97]]);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  let past = Array.from({ length: Number(ask.get("past") ?? 60) }, (_, i) => ["p" + i, names[i % names.length] + (i > 13 ? ` (${i})` : ""), (i % 9 + 1) * 7e8, (i % 9 + 1) * 7e8, (i % 5) * 3e8, now - i * 86400 * 5, i % 8 === 7 ? 0 : now + 3000 - i * 86400 * 5, i < 8 ? 0 : now + 1e5 - i * 86400 * 5, i % 11 === 10, i % 11 !== 10]);
+  const on = {};
+  const log = { on: true, list: ask.has("calm") ? [] : [
+    { when: "2026-12-12 16:40", version: "0.1.0", place: "While downloading or sharing", what: "The download part stopped by itself.", fix: "Honryuu starts it again. If it keeps happening, copy the report and send it to whoever helps you with Honryuu.", code: 13, detail: "Windows error -1073740791", spot: "supervisor.rs 1520", times: 1 },
+    { when: "2026-12-11 09:05", version: "0.1.0", place: "Saving a download", what: "A file couldn't be read or written.", fix: "Check that the disk isn't full and that no other program is using the file.", code: 41, detail: "", spot: "supervisor.rs 1210", times: 3 },
+  ], report: "Honryuu 0.1.0, Windows 10.0.26300\n\n2026-12-12 16:40  Honryuu 0.1.0\nWhile downloading or sharing: The download part stopped by itself.\ncode 13, Windows error -1073740791, supervisor.rs 1520\n\n2026-12-11 09:05  Honryuu 0.1.0\nSaving a download: A file couldn't be read or written.\ncode 41, supervisor.rs 1210, 3 times\n" };
+  const answers = {
+    problem_log: () => log, clear_problems: () => { if (ask.has("stuck")) return false; log.list = []; return true; }, record_problems: ({ on }) => { if (ask.has("stuck")) return false; log.on = on; log.list = []; return true; },
+    page_problem: a => { (window.noted ||= []).push(a); },
+    boot: () => ({ ready: !first, crashed: ask.has("crashed") }),
+    news: ({ since }) => {
+      for (const r of all) if (r[2] === "downloading") { r[10] = Math.min(r[11], r[10] + r[8] / 2); r[4] = Math.floor(r[10] / r[11] * 1e6); r[8] *= .95 + Math.random() * .1; if (r[4] >= 1e6) { r[2] = "sharing"; r[8] = 0; r[13] = -1; notices.push(["good", r[1]]); } }
+      const g = gone, k = notices;
+      gone = []; notices = [];
+      return { rev: ++rev, fresh: !since, rows: since ? all.filter(r => ["downloading", "paused", "queued"].includes(r[2])) : all, gone: since ? g : [], notices: k, light: { state: ask.get("light") || "up", vpn: "ProtonVPN", port: 51820, nodes: 412, incoming: 37, outside: 0, slow: conf.slow_on, problem: ask.get("light") === "broken" ? "honryuu-engine.exe is missing next to the program." : "" } };
+    },
+    vpns: () => [{ id: "a", name: "ProtonVPN", up: true }, { id: "b", name: "Work VPN", up: false }], first_folder: () => conf.folder, pick_folder: () => null, choose: () => { first = false; },
+    pick_torrents: () => ask.has("many") ? [0, 1, 2].map(i => ({ token: i, id: "n" + i, name: names[i], size: 5e8, files: files(i + 1), there: false })) : [{ token: 1, id: "new", name: "Some Series, Season 1", size: 2e9, files: files(24), there: false }],
+    add: () => { all.unshift(Object.assign(row(0), { 0: String(Math.random()), 1: "Some Series, Season 1", 4: 0, 10: 0, 14: 1765600000 })); }, add_magnet: ({ link }) => { if (link.length < 30) throw "That magnet link doesn't work."; },
+    label: ({ ids, label, on }) => { for (const r of all) if (ids.includes(r[0])) { r[18] = r[18].filter(l => l !== label); if (on) r[18] = [...r[18], label].sort(); } rev = 0; },
+    stats: () => ({ vpns: ["ProtonVPN", "Work VPN"], traffic }), history: () => past, add_again: ({ id }) => { past.find(p => p[0] === id)[7] = 0; },
+    forget_history: ({ ids }) => { past = past.filter(p => ids.length ? !ids.includes(p[0]) : p[7] === 0); }, forget_stats: () => { traffic.length = 0; },
+    forget() {}, show() {}, show_files() {}, priorities() {},
+    act: ({ ids, what }) => { for (const r of all) if (ids.includes(r[0])) { if (what === "pause") { r[2] = "paused"; r[8] = r[9] = 0; } if (what === "resume") { r[2] = "downloading"; r[8] = 2e6; r[5] = 9; } } },
+    remove: ({ ids }) => { gone.push(...ids); all = all.filter(r => !ids.includes(r[0])); },
+    details: ({ what }) => what === "files" ? files(40) : what === "trackers" ? [["works", 88, "tracker.example.org", ""], ["fails", 0, "old.example.net", "timed out"], ["waiting", 0, "third.example.com", ""]] : Array.from({ length: 12 }, (_, i) => [i * 9e4, i * 8e4, i % 3 * 2e4, i % 2 === 0, i % 3 > 0, ["qBittorrent 5.1", "Transmission 4", ""][i % 3]]),
+    settings: () => ({ ...conf }), set: ({ name, value }) => { conf[name] = value; },
+  };
+  window.__TAURI__ = {
+    core: { invoke: async (c, a) => answers[c](a || {}) },
+    event: { listen: (k, f) => { on[k] = f; } },
+    window: { getCurrentWindow: () => ({ minimize() {}, toggleMaximize() {}, close() {} }) },
+  };
+  window.mock = { say: (k, payload) => on[k]({ payload }), finish: t => notices.push(["good", t]), files };
+})();

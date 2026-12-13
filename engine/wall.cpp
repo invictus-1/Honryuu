@@ -1,0 +1,748 @@
+// Honryuu's small wall around libtorrent. See wall.h.
+
+#include "wall.h"
+
+#include <libtorrent/add_torrent_params.hpp>
+#include <libtorrent/aux_/resolver.hpp>
+#include <libtorrent/alert_types.hpp>
+#include <libtorrent/announce_entry.hpp>
+#include <libtorrent/create_torrent.hpp>
+#include <libtorrent/file_storage.hpp>
+#include <libtorrent/hex.hpp>
+#include <libtorrent/peer_info.hpp>
+#include <libtorrent/ip_filter.hpp>
+#include <libtorrent/load_torrent.hpp>
+#include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/read_resume_data.hpp>
+#include <libtorrent/session.hpp>
+#include <libtorrent/session_params.hpp>
+#include <libtorrent/session_stats.hpp>
+#include <libtorrent/settings_pack.hpp>
+#include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_info.hpp>
+#include <libtorrent/torrent_status.hpp>
+#include <libtorrent/write_resume_data.hpp>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <sstream>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace lt = libtorrent;
+
+struct hr_session {
+	lt::session ses;
+	explicit hr_session(lt::session_params&& p) : ses(std::move(p)) {}
+};
+
+namespace {
+
+void set_err(char* err, size_t errlen, std::string const& msg)
+{
+	if (err == nullptr || errlen == 0) return;
+	std::snprintf(err, errlen, "%s", msg.c_str());
+}
+
+// Event text is one line. Replace anything that could break the line format.
+std::string one_line(std::string s)
+{
+	for (auto& c : s)
+		if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+	return s;
+}
+
+std::string id_of(lt::info_hash_t const& ih)
+{
+	std::ostringstream os;
+	os << ih.get_best();
+	return os.str();
+}
+
+std::string id_of(lt::torrent_handle const& h)
+{
+	return id_of(h.info_hashes());
+}
+
+lt::torrent_handle find(hr_session* s, char const* id)
+{
+	lt::sha1_hash h;
+	if (id == nullptr || std::strlen(id) != 40 || !lt::aux::from_hex({id, 40}, h.data())) return {};
+	return s->ses.find_torrent(h);
+}
+
+// Neither paused nor forced: paused for now, and the queue starts it. A torrent
+// added without "paused" would start at once, no matter how many others run.
+lt::torrent_flags_t flags_of(unsigned f)
+{
+	lt::torrent_flags_t r{};
+	if (f & HR_PAUSED) r |= lt::torrent_flags::paused;
+	else if (!(f & HR_FORCED)) r |= lt::torrent_flags::auto_managed | lt::torrent_flags::paused;
+	if (f & HR_IN_ORDER) r |= lt::torrent_flags::sequential_download;
+	return r;
+}
+
+constexpr lt::torrent_flags_t our_flags = lt::torrent_flags::paused
+	| lt::torrent_flags::auto_managed | lt::torrent_flags::sequential_download;
+
+// "torrent" events: everything the list shows, except the name.
+std::string status_line(lt::torrent_status const& st)
+{
+	auto const n = [](auto v) { return " " + std::to_string(v); };
+	return id_of(st.info_hashes)
+		+ n(static_cast<int>(st.state)) + n(st.progress_ppm) + n(st.num_peers) + n(st.num_seeds)
+		+ n(st.download_payload_rate) + n(st.upload_payload_rate)
+		+ n(st.total_wanted_done) + n(st.total_wanted) + n(st.all_time_upload)
+		+ " " + (st.errc ? "error" : "ok")
+		+ n(static_cast<int>(st.queue_position))
+		+ n(bool(st.flags & lt::torrent_flags::paused) ? 1 : 0)
+		+ n(bool(st.flags & lt::torrent_flags::auto_managed) ? 1 : 0)
+		+ n(bool(st.flags & lt::torrent_flags::sequential_download) ? 1 : 0)
+		+ n(st.has_metadata ? 1 : 0)
+		+ n(static_cast<std::int64_t>(st.seeding_duration.count()))
+		+ n(st.list_peers) + n(st.all_time_download)
+		+ n(st.current_tracker.empty() ? 0 : 1);
+}
+
+// The server's name only: the rest of a tracker's address can hold a personal key.
+std::string host_of(std::string const& url)
+{
+	auto a = url.find("://");
+	a = a == std::string::npos ? 0 : a + 3;
+	auto b = url.find_first_of("/?#", a);
+	std::string h = url.substr(a, b == std::string::npos ? b : b - a);
+	auto at = h.rfind('@');
+	if (at != std::string::npos) h = h.substr(at + 1);
+	for (auto& c : h) if (static_cast<unsigned char>(c) <= ' ') c = '_';
+	return h.empty() ? "-" : h.substr(0, 200);
+}
+
+char const* sock_name(lt::socket_type_t t)
+{
+	switch (t) {
+		case lt::socket_type_t::tcp: return "tcp";
+		case lt::socket_type_t::utp: return "utp";
+		case lt::socket_type_t::tcp_ssl: return "tcp_ssl";
+		case lt::socket_type_t::utp_ssl: return "utp_ssl";
+		case lt::socket_type_t::socks5: return "socks5";
+		case lt::socket_type_t::http: return "http";
+		default: return "other";
+	}
+}
+
+// Parses "name=value" lines into a settings pack. Unknown names are an error,
+// so a typo can never silently leave a safety setting at its default.
+bool parse_settings(char const* text, lt::settings_pack& pack, std::string& err)
+{
+	std::istringstream in(text ? text : "");
+	std::string line;
+	while (std::getline(in, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.empty() || line[0] == '#') continue;
+		auto eq = line.find('=');
+		if (eq == std::string::npos) { err = "bad setting line: " + line; return false; }
+		std::string name = line.substr(0, eq);
+		std::string value = line.substr(eq + 1);
+		int const idx = lt::setting_by_name(name);
+		if (idx < 0) { err = "unknown setting: " + name; return false; }
+		switch (idx & lt::settings_pack::type_mask) {
+			case lt::settings_pack::string_type_base:
+				pack.set_str(idx, value);
+				break;
+			case lt::settings_pack::int_type_base:
+				try { pack.set_int(idx, std::stoi(value)); }
+				catch (...) { err = "bad number for " + name; return false; }
+				break;
+			case lt::settings_pack::bool_type_base:
+				if (value == "true" || value == "1") pack.set_bool(idx, true);
+				else if (value == "false" || value == "0") pack.set_bool(idx, false);
+				else { err = "bad true/false for " + name; return false; }
+				break;
+			default:
+				err = "unsupported setting: " + name;
+				return false;
+		}
+	}
+	return true;
+}
+
+// Size limits for anything parsed from outside. Generous for real torrents.
+lt::load_torrent_limits limits()
+{
+	lt::load_torrent_limits l;
+	l.max_buffer_size = 32 * 1024 * 1024;
+	l.max_pieces = 0x200000;
+	l.max_decode_depth = 100;
+	l.max_decode_tokens = 3000000;
+	return l;
+}
+
+void emit(hr_event_fn fn, void* ctx, char const* kind, std::string const& text,
+	std::vector<char> const* blob = nullptr)
+{
+	std::string t = one_line(text);
+	fn(ctx, kind, t.c_str(),
+		blob ? reinterpret_cast<uint8_t const*>(blob->data()) : nullptr,
+		blob ? blob->size() : 0);
+}
+
+// What the list and the history want to know once: private or not, a link to
+// find it again, and the names of its trackers.
+void emit_about(lt::torrent_handle const& h, hr_event_fn fn, void* ctx)
+{
+	std::string const id = id_of(h);
+	auto const st = h.status(lt::torrent_handle::query_name | lt::torrent_handle::query_torrent_file);
+	emit(fn, ctx, "name", id + " " + st.name.substr(0, 2000));
+	auto const ti = st.torrent_file.lock();
+	bool const priv = ti && ti->priv();
+	// A private torrent's trackers hold a personal key, and it can't be found
+	// without them: no link.
+	std::string link;
+	if (!priv) {
+		lt::add_torrent_params p;
+		p.info_hashes = h.info_hashes();
+		p.name = st.name.substr(0, 300);
+		for (auto const& t : h.trackers()) if (p.trackers.size() < 20) p.trackers.push_back(t.url);
+		link = lt::make_magnet_uri(p);
+	}
+	if (link.size() > 8000) link = link.substr(0, link.find('&'));
+	std::string out = (priv ? "1\n" : "0\n") + one_line(link) + "\n";
+	std::vector<std::string> hosts;
+	for (auto const& t : h.trackers()) {
+		std::string const host = host_of(t.url);
+		if (std::find(hosts.begin(), hosts.end(), host) != hosts.end()) continue;
+		hosts.push_back(host);
+		out += host + "\n";
+		if (hosts.size() == 50) break;
+	}
+	std::vector<char> const blob(out.begin(), out.end());
+	emit(fn, ctx, "about", id, &blob);
+}
+
+void handle_alert(lt::alert* a, hr_event_fn fn, void* ctx)
+{
+	if (auto* la = lt::alert_cast<lt::listen_succeeded_alert>(a)) {
+		emit(fn, ctx, "listen_ok", std::string(sock_name(la->socket_type)) + " "
+			+ la->address.to_string() + " " + std::to_string(la->port));
+	}
+	else if (auto* lf = lt::alert_cast<lt::listen_failed_alert>(a)) {
+		emit(fn, ctx, "listen_fail", std::string(sock_name(lf->socket_type)) + " "
+			+ std::to_string(lf->port) + " " + lf->error.message());
+	}
+	else if (auto* ic = lt::alert_cast<lt::incoming_connection_alert>(a)) {
+		emit(fn, ctx, "incoming", sock_name(ic->socket_type));
+	}
+	else if (auto* pd = lt::alert_cast<lt::peer_disconnected_alert>(a)) {
+		// The reason only, never who it was.
+		emit(fn, ctx, "peer_end", std::string(lt::operation_name(pd->op)) + ": " + pd->error.message());
+	}
+	else if (auto* pb = lt::alert_cast<lt::peer_blocked_alert>(a)) {
+		// Why, and what kind of address. Never the address itself.
+		lt::address addr;
+		if (auto const* ep = std::get_if<0>(&pb->ep))
+			addr = static_cast<lt::tcp::endpoint const&>(*ep).address();
+		std::string kind = "public";
+		if (addr.is_v4()) {
+			auto const b = addr.to_v4().to_bytes();
+			if (b[0] == 10 || b[0] == 127 || (b[0] == 192 && b[1] == 168)
+				|| (b[0] == 172 && b[1] >= 16 && b[1] < 32)
+				|| (b[0] == 100 && b[1] >= 64 && b[1] < 128))
+				kind = "private";
+		}
+		emit(fn, ctx, "peer_end", "blocked: reason " + std::to_string(pb->reason) + ", " + kind + " address");
+	}
+	else if (auto* sr = lt::alert_cast<lt::save_resume_data_alert>(a)) {
+		std::vector<char> buf = lt::write_resume_data_buf(sr->params);
+		emit(fn, ctx, "resume", id_of(sr->handle), &buf);
+		if (sr->params.ti) {
+			// Only there when asked for: a magnet link turns into a .torrent.
+			try {
+				std::vector<char> t = lt::write_torrent_file_buf(sr->params, lt::write_flags::allow_missing_piece_layer);
+				emit(fn, ctx, "torrent_file", id_of(sr->handle), &t);
+			}
+			catch (std::exception const& ex) { emit(fn, ctx, "resume_fail", id_of(sr->handle) + " " + ex.what()); }
+		}
+	}
+	else if (auto* sf = lt::alert_cast<lt::save_resume_data_failed_alert>(a)) {
+		if (sf->error != lt::errors::resume_data_not_modified)
+			emit(fn, ctx, "resume_fail", id_of(sf->handle) + " " + sf->error.message());
+	}
+	else if (auto* tf = lt::alert_cast<lt::torrent_finished_alert>(a)) {
+		emit(fn, ctx, "finished", id_of(tf->handle));
+	}
+	else if (auto* te = lt::alert_cast<lt::torrent_error_alert>(a)) {
+		emit(fn, ctx, "torrent_error", id_of(te->handle) + " " + te->error.message());
+	}
+	else if (auto* fe = lt::alert_cast<lt::file_error_alert>(a)) {
+		emit(fn, ctx, "file_error", id_of(fe->handle) + " " + fe->error.message());
+	}
+	else if (auto* su = lt::alert_cast<lt::state_update_alert>(a)) {
+		for (auto const& st : su->status) emit(fn, ctx, "torrent", status_line(st));
+	}
+	else if (auto* md = lt::alert_cast<lt::metadata_received_alert>(a)) {
+		emit(fn, ctx, "metadata", id_of(md->handle));
+		emit_about(md->handle, fn, ctx);
+	}
+	else if (auto* rm = lt::alert_cast<lt::torrent_removed_alert>(a)) {
+		emit(fn, ctx, "removed", id_of(rm->info_hashes));
+	}
+	else if (auto* tr = lt::alert_cast<lt::tracker_reply_alert>(a)) {
+		emit(fn, ctx, "tracker_reply", id_of(tr->handle) + " " + std::to_string(tr->num_peers));
+	}
+	else if (auto* tq = lt::alert_cast<lt::tracker_error_alert>(a)) {
+		emit(fn, ctx, "tracker_error", id_of(tq->handle) + " " + tq->error.message());
+	}
+	else if (auto* dr = lt::alert_cast<lt::dht_reply_alert>(a)) {
+		emit(fn, ctx, "dht_reply", id_of(dr->handle) + " " + std::to_string(dr->num_peers));
+	}
+	else if (lt::alert_cast<lt::dht_bootstrap_alert>(a)) {
+		emit(fn, ctx, "dht_bootstrap", "");
+	}
+	else if (auto* ds = lt::alert_cast<lt::dht_stats_alert>(a)) {
+		int nodes = 0;
+		for (auto const& b : ds->routing_table) nodes += b.num_nodes;
+		emit(fn, ctx, "dht_nodes", std::to_string(nodes));
+	}
+	else if (auto* ta = lt::alert_cast<lt::add_torrent_alert>(a)) {
+		if (ta->error) emit(fn, ctx, "add_error", ta->error.message());
+		else emit_about(ta->handle, fn, ctx);
+	}
+	else if (auto* ss = lt::alert_cast<lt::session_stats_alert>(a)) {
+		// Everything since this worker started, in and out: all connections,
+		// the uTP ones of them, DHT, trackers, files only.
+		static int const want[] = {
+			lt::find_metric_idx("net.recv_bytes"), lt::find_metric_idx("net.sent_bytes"),
+			lt::find_metric_idx("net.recv_utp_bytes"), lt::find_metric_idx("net.sent_utp_bytes"),
+			lt::find_metric_idx("dht.dht_bytes_in"), lt::find_metric_idx("dht.dht_bytes_out"),
+			lt::find_metric_idx("net.recv_tracker_bytes"), lt::find_metric_idx("net.sent_tracker_bytes"),
+			lt::find_metric_idx("net.recv_payload_bytes"), lt::find_metric_idx("net.sent_payload_bytes")};
+		auto const c = ss->counters();
+		std::string t;
+		for (int const i : want) {
+			if (!t.empty()) t += ' ';
+			t += std::to_string(i < 0 || i >= static_cast<int>(c.size()) ? 0 : c[i]);
+		}
+		emit(fn, ctx, "traffic", t);
+	}
+}
+
+} // namespace
+
+extern "C" {
+
+hr_session* hr_session_new(const char* settings, char* err, size_t errlen)
+{
+	try {
+		lt::settings_pack pack;
+		std::string e;
+		if (!parse_settings(settings, pack, e)) { set_err(err, errlen, e); return nullptr; }
+		lt::session_params params(std::move(pack));
+		return new hr_session(std::move(params));
+	}
+	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
+	catch (...) { set_err(err, errlen, "unknown error"); }
+	return nullptr;
+}
+
+int hr_apply_settings(hr_session* s, const char* settings, char* err, size_t errlen)
+{
+	try {
+		lt::settings_pack pack;
+		std::string e;
+		if (!parse_settings(settings, pack, e)) { set_err(err, errlen, e); return -1; }
+		s->ses.apply_settings(std::move(pack));
+		return 0;
+	}
+	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
+	catch (...) { set_err(err, errlen, "unknown error"); }
+	return -1;
+}
+
+int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
+	const uint8_t* resume, size_t resume_len, const char* save_path,
+	unsigned flags, const uint8_t* prio, size_t prio_len,
+	char* id_out, char* err, size_t errlen)
+{
+	try {
+		lt::error_code ec;
+		lt::add_torrent_params t = lt::load_torrent_buffer(
+			{reinterpret_cast<char const*>(torrent), static_cast<std::ptrdiff_t>(len)}, ec, limits());
+		if (ec || !t.ti) { set_err(err, errlen, "bad torrent: " + ec.message()); return -1; }
+
+		lt::add_torrent_params p = t;
+		if (resume != nullptr && resume_len > 0) {
+			lt::error_code rec;
+			lt::add_torrent_params r = lt::read_resume_data(
+				{reinterpret_cast<char const*>(resume), static_cast<std::ptrdiff_t>(resume_len)}, rec, limits());
+			if (!rec && r.info_hashes == t.ti->info_hashes()) {
+				// Keep only the progress from the resume data. Where files go,
+				// which torrent it is, and whom to contact always come from us.
+				p = std::move(r);
+				p.ti = t.ti;
+				// E.g. "only share", which libtorrent sets after a disk problem and
+				// would keep for good.
+				p.flags = t.flags;
+				p.trackers = t.trackers;
+				p.tracker_tiers = t.tracker_tiers;
+				p.url_seeds = t.url_seeds;
+				p.dht_nodes = t.dht_nodes;
+				p.renamed_files.clear();
+				p.peers.clear();
+				p.banned_peers.clear();
+			}
+		}
+		p.save_path = save_path;
+		p.flags &= ~our_flags;
+		p.flags |= lt::torrent_flags::duplicate_is_error | flags_of(flags);
+		if (prio != nullptr) {
+			p.file_priorities.clear();
+			for (size_t i = 0; i < prio_len; ++i)
+				p.file_priorities.push_back(lt::download_priority_t(prio[i] > 7 ? 7 : prio[i]));
+		}
+
+		lt::torrent_handle h = s->ses.add_torrent(std::move(p), ec);
+		if (ec) { set_err(err, errlen, ec.message()); return -1; }
+		std::snprintf(id_out, 65, "%s", id_of(h).c_str());
+		return 0;
+	}
+	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
+	catch (...) { set_err(err, errlen, "unknown error"); }
+	return -1;
+}
+
+int hr_add_magnet(hr_session* s, const char* uri, const char* save_path, unsigned flags,
+	char* id_out, char* err, size_t errlen)
+{
+	try {
+		if (uri == nullptr || std::strlen(uri) > 64 * 1024) { set_err(err, errlen, "magnet link too long"); return -1; }
+		lt::error_code ec;
+		lt::add_torrent_params m = lt::parse_magnet_uri(uri, ec);
+		if (ec) { set_err(err, errlen, "bad magnet link: " + ec.message()); return -1; }
+		lt::add_torrent_params p;
+		p.info_hashes = m.info_hashes;
+		p.name = m.name;
+		p.trackers = m.trackers;
+		p.tracker_tiers = m.tracker_tiers;
+		p.url_seeds = m.url_seeds;
+		p.save_path = save_path;
+		p.flags &= ~our_flags;
+		p.flags |= lt::torrent_flags::duplicate_is_error | flags_of(flags);
+		lt::torrent_handle h = s->ses.add_torrent(std::move(p), ec);
+		if (ec) { set_err(err, errlen, ec.message()); return -1; }
+		std::snprintf(id_out, 65, "%s", id_of(h).c_str());
+		return 0;
+	}
+	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
+	catch (...) { set_err(err, errlen, "unknown error"); }
+	return -1;
+}
+
+int hr_block_special_addresses(hr_session* s, const char* test_exception)
+{
+	try {
+		lt::ip_filter f;
+		char const* ranges[][2] = {
+			{"0.0.0.0", "0.255.255.255"},       // "this network"
+			{"10.0.0.0", "10.255.255.255"},     // private
+			{"100.64.0.0", "100.127.255.255"},  // carrier-grade NAT
+			{"127.0.0.0", "127.255.255.255"},   // loopback
+			{"169.254.0.0", "169.254.255.255"}, // link-local
+			{"172.16.0.0", "172.31.255.255"},   // private
+			{"192.0.0.0", "192.0.0.255"},       // protocol assignments
+			{"192.168.0.0", "192.168.255.255"}, // private (home networks)
+			{"198.18.0.0", "198.19.255.255"},   // benchmarking
+			{"224.0.0.0", "255.255.255.255"},   // multicast, reserved, broadcast
+			{"::", "::1"},                      // unspecified, loopback
+			{"::ffff:0.0.0.0", "::ffff:255.255.255.255"}, // IPv4 in IPv6 clothing
+			{"fc00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}, // private
+			{"fe80::", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}, // link-local
+			{"ff00::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}, // multicast
+		};
+		for (auto const& r : ranges)
+			f.add_rule(lt::make_address(r[0]), lt::make_address(r[1]), lt::ip_filter::blocked);
+		if (test_exception != nullptr) {
+			auto const one = lt::make_address_v4(test_exception);
+			f.add_rule(one, one, 0);
+		}
+		s->ses.set_ip_filter(std::move(f));
+		return 0;
+	}
+	catch (...) { return -1; }
+}
+
+void hr_set_lookup(hr_lookup_fn fn)
+{
+	try { lt::aux::honryuu_set_lookup(fn); } catch (...) {}
+}
+
+void hr_finish_lookup(uint64_t token, const uint8_t* ipv4, size_t count)
+{
+	try {
+		std::vector<lt::address> ips;
+		for (size_t i = 0; i < count; ++i) {
+			lt::address_v4::bytes_type b;
+			std::memcpy(b.data(), ipv4 + i * 4, 4);
+			ips.push_back(lt::address_v4(b));
+		}
+		lt::aux::honryuu_finish_lookup(token, std::move(ips));
+	}
+	catch (...) {}
+}
+
+void hr_pause(hr_session* s)
+{
+	try { s->ses.pause(); } catch (...) {}
+}
+
+void hr_resume(hr_session* s)
+{
+	try { s->ses.resume(); } catch (...) {}
+}
+
+void hr_reannounce(hr_session* s)
+{
+	try {
+		for (auto const& h : s->ses.get_torrents()) {
+			h.force_reannounce(0, -1, lt::torrent_handle::ignore_min_interval);
+			h.force_dht_announce();
+		}
+	}
+	catch (...) {}
+}
+
+void hr_save_resume(hr_session* s, int only_if_needed)
+{
+	try {
+		lt::resume_data_flags_t flags = only_if_needed
+			? lt::torrent_handle::only_if_modified : lt::resume_data_flags_t{};
+		for (auto const& h : s->ses.get_torrents())
+			h.save_resume_data(flags);
+	}
+	catch (...) {}
+}
+
+void hr_report(hr_session* s)
+{
+	try {
+		s->ses.post_torrent_updates({});
+		s->ses.post_dht_stats();
+		s->ses.post_session_stats();
+	}
+	catch (...) {}
+}
+
+int hr_poll(hr_session* s, int wait_ms, hr_event_fn fn, void* ctx)
+{
+	try {
+		if (wait_ms > 0) s->ses.wait_for_alert(lt::milliseconds(wait_ms));
+		std::vector<lt::alert*> alerts;
+		s->ses.pop_alerts(&alerts);
+		for (lt::alert* a : alerts) handle_alert(a, fn, ctx);
+		return static_cast<int>(alerts.size());
+	}
+	catch (...) { return -1; }
+}
+
+int hr_remove_torrent(hr_session* s, const char* id)
+{
+	try {
+		lt::torrent_handle h = find(s, id);
+		if (h.is_valid()) { s->ses.remove_torrent(h); return 0; }
+	}
+	catch (...) {}
+	return -1;
+}
+
+int hr_inspect(const uint8_t* torrent, size_t len, hr_event_fn fn, void* ctx, char* err, size_t errlen)
+{
+	try {
+		lt::error_code ec;
+		lt::add_torrent_params t = lt::load_torrent_buffer(
+			{reinterpret_cast<char const*>(torrent), static_cast<std::ptrdiff_t>(len)}, ec, limits());
+		if (ec || !t.ti) { set_err(err, errlen, "bad torrent: " + ec.message()); return -1; }
+		auto const& fs = t.ti->layout();
+		std::string out = id_of(t.ti->info_hashes()) + "\n" + one_line(t.ti->name()) + "\n"
+			+ std::to_string(t.ti->total_size()) + "\n" + (t.ti->priv() ? "1" : "0") + "\n";
+		for (auto const i : fs.file_range()) {
+			// Filler files keep their place, so that the numbers stay right.
+			out += std::to_string(fs.pad_file_at(i) ? -1 : fs.file_size(i)) + " " + one_line(fs.file_path(i)) + "\n";
+		}
+		std::vector<char> blob(out.begin(), out.end());
+		emit(fn, ctx, "info", "", &blob);
+		return 0;
+	}
+	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
+	catch (...) { set_err(err, errlen, "unknown error"); }
+	return -1;
+}
+
+int hr_details(hr_session* s, const char* id, const char* what, hr_event_fn fn, void* ctx)
+{
+	try {
+		lt::torrent_handle h = find(s, id);
+		if (!h.is_valid()) return -1;
+		std::string const w = what;
+		std::string out;
+		if (w == "files") {
+			auto const ti = h.torrent_file();
+			if (ti) {
+				auto const& fs = ti->layout();
+				auto const done = h.file_progress(lt::torrent_handle::piece_granularity);
+				auto const prio = h.get_file_priorities();
+				for (auto const i : fs.file_range()) {
+					size_t const n = static_cast<size_t>(static_cast<int>(i));
+					out += std::to_string(fs.pad_file_at(i) ? -1 : fs.file_size(i))
+						+ " " + std::to_string(n < done.size() ? done[n] : 0)
+						+ " " + std::to_string(n < prio.size() ? static_cast<int>(static_cast<std::uint8_t>(prio[n])) : 4)
+						+ " " + one_line(fs.file_path(i)) + "\n";
+				}
+			}
+		}
+		else if (w == "trackers") {
+			for (auto const& t : h.trackers()) {
+				// The best of its connections counts: there's one per address and version.
+				std::string state = "waiting", msg;
+				int people = -1;
+				for (auto const& e : t.endpoints) {
+					for (auto const v : {lt::protocol_version::V1, lt::protocol_version::V2}) {
+						auto const& ih = e.info_hashes[v];
+						people = std::max(people, std::max(ih.scrape_complete, 0) + std::max(ih.scrape_incomplete, 0));
+						if (ih.updating) { if (state != "works") state = "asking"; }
+						else if (ih.last_error) {
+							if (state == "waiting") state = "fails";
+							if (msg.empty()) msg = ih.message.empty() ? ih.last_error.message() : ih.message;
+						}
+						else if (ih.start_sent) state = "works";
+					}
+				}
+				out += state + " " + std::to_string(people) + " " + host_of(t.url) + " "
+					+ (state == "works" ? "" : one_line(msg).substr(0, 300)) + "\n";
+			}
+		}
+		else if (w == "people") {
+			std::vector<lt::peer_info> all;
+			h.get_peer_info(all);
+			for (auto const& p : all) {
+				if (p.flags & (lt::peer_info::handshake | lt::peer_info::connecting)) continue;
+				std::string f;
+				f += (p.flags & lt::peer_info::outgoing_connection) ? 'o' : 'i';
+				f += (p.flags & (lt::peer_info::rc4_encrypted | lt::peer_info::plaintext_encrypted)) ? 'e' : '-';
+				f += (p.flags & lt::peer_info::utp_socket) ? 'u' : 't';
+				out += std::to_string(p.progress_ppm) + " " + std::to_string(p.payload_down_speed) + " "
+					+ std::to_string(p.payload_up_speed) + " " + f + " " + one_line(p.client).substr(0, 100) + "\n";
+			}
+		}
+		else return -1;
+		std::vector<char> blob(out.begin(), out.end());
+		emit(fn, ctx, w.c_str(), id, &blob);
+		return 0;
+	}
+	catch (...) {}
+	return -1;
+}
+
+int hr_command(hr_session* s, const char* id, const char* what, unsigned arg)
+{
+	try {
+		lt::torrent_handle h = find(s, id);
+		if (!h.is_valid()) return -1;
+		std::string const w = what;
+		if (w == "flags") {
+			// Back into the queue: libtorrent decides when it starts. One that
+			// already runs under the queue keeps running.
+			auto const want = flags_of(arg);
+			if ((want & lt::torrent_flags::auto_managed) && (h.flags() & lt::torrent_flags::auto_managed))
+				h.set_flags(want, lt::torrent_flags::sequential_download);
+			else
+				h.set_flags(want, our_flags);
+			if (!(arg & HR_PAUSED))
+			{
+				// After a disk problem libtorrent only shares; "Start" tries again.
+				h.unset_flags(lt::torrent_flags::upload_mode);
+				h.clear_error();
+			}
+		}
+		else if (w == "recheck") h.force_recheck();
+		else if (w == "top") h.queue_position_top();
+		else if (w == "up") h.queue_position_up();
+		else if (w == "down") h.queue_position_down();
+		else if (w == "bottom") h.queue_position_bottom();
+		else if (w == "ask") { h.force_reannounce(); h.force_dht_announce(); }
+		else if (w == "torrent") h.save_resume_data(lt::torrent_handle::save_info_dict);
+		else return -1;
+		return 0;
+	}
+	catch (...) {}
+	return -1;
+}
+
+int hr_set_priorities(hr_session* s, const char* id, const uint8_t* prio, size_t len)
+{
+	try {
+		lt::torrent_handle h = find(s, id);
+		if (!h.is_valid()) return -1;
+		std::vector<lt::download_priority_t> v;
+		for (size_t i = 0; i < len; ++i) v.push_back(lt::download_priority_t(prio[i] > 7 ? 7 : prio[i]));
+		h.prioritize_files(v);
+		return 0;
+	}
+	catch (...) {}
+	return -1;
+}
+
+int hr_connect_peer(hr_session* s, const char* id, const char* ip, int port)
+{
+	try {
+		lt::error_code ec;
+		lt::address addr = lt::make_address(ip, ec);
+		if (ec) return -1;
+		for (auto const& h : s->ses.get_torrents()) {
+			if (id_of(h) == id) {
+				h.connect_peer(lt::tcp::endpoint(addr, static_cast<unsigned short>(port)));
+				return 0;
+			}
+		}
+	}
+	catch (...) {}
+	return -1;
+}
+
+void hr_session_free(hr_session* s)
+{
+	try { delete s; } catch (...) {}
+}
+
+int hr_make_torrent(const char* path, int piece_size, uint8_t** out, size_t* out_len,
+	char* err, size_t errlen)
+{
+	try {
+		std::string p = path;
+		while (!p.empty() && (p.back() == '\\' || p.back() == '/')) p.pop_back();
+		auto slash = p.find_last_of("\\/");
+		std::string parent = slash == std::string::npos ? "." : p.substr(0, slash);
+		lt::create_torrent t(lt::list_files(p), piece_size);
+		lt::set_piece_hashes(t, parent);
+		t.set_creator("");
+		std::vector<char> buf = t.generate_buf();
+		auto* mem = static_cast<uint8_t*>(std::malloc(buf.size()));
+		if (mem == nullptr) { set_err(err, errlen, "out of memory"); return -1; }
+		std::memcpy(mem, buf.data(), buf.size());
+		*out = mem;
+		*out_len = buf.size();
+		return 0;
+	}
+	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
+	catch (...) { set_err(err, errlen, "unknown error"); }
+	return -1;
+}
+
+void hr_free_buf(uint8_t* p)
+{
+	std::free(p);
+}
+
+} // extern "C"

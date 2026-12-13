@@ -1,0 +1,317 @@
+//! The Rust side of the wall around libtorrent (engine/wall.h).
+
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+#[repr(C)]
+pub struct RawSession {
+    _private: [u8; 0],
+}
+
+type EventFn = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *const u8, usize);
+
+extern "C" {
+    fn hr_session_new(settings: *const c_char, err: *mut c_char, errlen: usize) -> *mut RawSession;
+    fn hr_apply_settings(s: *mut RawSession, settings: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn hr_add_torrent(
+        s: *mut RawSession,
+        torrent: *const u8,
+        len: usize,
+        resume: *const u8,
+        resume_len: usize,
+        save_path: *const c_char,
+        flags: u32,
+        prio: *const u8,
+        prio_len: usize,
+        id_out: *mut c_char,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn hr_add_magnet(s: *mut RawSession, uri: *const c_char, save_path: *const c_char, flags: u32, id_out: *mut c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn hr_inspect(torrent: *const u8, len: usize, f: EventFn, ctx: *mut c_void, err: *mut c_char, errlen: usize) -> c_int;
+    fn hr_details(s: *mut RawSession, id: *const c_char, what: *const c_char, f: EventFn, ctx: *mut c_void) -> c_int;
+    fn hr_command(s: *mut RawSession, id: *const c_char, what: *const c_char, arg: u32) -> c_int;
+    fn hr_set_priorities(s: *mut RawSession, id: *const c_char, prio: *const u8, len: usize) -> c_int;
+    fn hr_block_special_addresses(s: *mut RawSession, test_exception: *const c_char) -> c_int;
+    fn hr_set_lookup(f: unsafe extern "C" fn(u64, *const c_char));
+    fn hr_finish_lookup(token: u64, ipv4: *const u8, count: usize);
+    fn hr_pause(s: *mut RawSession);
+    fn hr_resume(s: *mut RawSession);
+    fn hr_reannounce(s: *mut RawSession);
+    fn hr_save_resume(s: *mut RawSession, only_if_needed: c_int);
+    fn hr_report(s: *mut RawSession);
+    fn hr_poll(s: *mut RawSession, wait_ms: c_int, f: EventFn, ctx: *mut c_void) -> c_int;
+    fn hr_remove_torrent(s: *mut RawSession, id: *const c_char) -> c_int;
+    fn hr_connect_peer(s: *mut RawSession, id: *const c_char, ip: *const c_char, port: c_int) -> c_int;
+    fn hr_session_free(s: *mut RawSession);
+    fn hr_make_torrent(path: *const c_char, piece_size: c_int, out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, errlen: usize) -> c_int;
+    fn hr_free_buf(p: *mut u8);
+}
+
+/// One event from libtorrent: a kind, a line of text, maybe some bytes.
+pub struct Event {
+    pub kind: String,
+    pub text: String,
+    pub blob: Option<Vec<u8>>,
+}
+
+unsafe extern "C" fn collect(ctx: *mut c_void, kind: *const c_char, text: *const c_char, blob: *const u8, len: usize) {
+    let out = &mut *(ctx as *mut Vec<Event>);
+    out.push(Event {
+        kind: CStr::from_ptr(kind).to_string_lossy().into_owned(),
+        text: CStr::from_ptr(text).to_string_lossy().into_owned(),
+        blob: if blob.is_null() { None } else { Some(std::slice::from_raw_parts(blob, len).to_vec()) },
+    });
+}
+
+/// Where and how names are looked up: always through the VPN's own server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NameServer {
+    pub server: std::net::Ipv4Addr,
+    pub local: std::net::Ipv4Addr,
+    pub if_index: u32,
+}
+
+static NAME_SERVER: std::sync::Mutex<Option<NameServer>> = std::sync::Mutex::new(None);
+static LOOKUPS: std::sync::OnceLock<std::sync::mpsc::SyncSender<(u64, String)>> = std::sync::OnceLock::new();
+
+/// None = every lookup fails (the VPN is away).
+pub fn set_name_server(n: Option<NameServer>) {
+    *NAME_SERVER.lock().unwrap_or_else(|e| e.into_inner()) = n;
+}
+
+fn finish_lookup(token: u64, ips: &[std::net::Ipv4Addr]) {
+    let b: Vec<u8> = ips.iter().take(16).flat_map(|i| i.octets()).collect();
+    unsafe { hr_finish_lookup(token, b.as_ptr(), b.len() / 4) }
+}
+
+unsafe extern "C" fn lookup(token: u64, host: *const c_char) {
+    let host = CStr::from_ptr(host).to_string_lossy().into_owned();
+    // A full queue (somebody floods us with names) means "not found".
+    let queued = LOOKUPS.get().map(|q| q.try_send((token, host)).is_ok()).unwrap_or(false);
+    if !queued {
+        finish_lookup(token, &[]);
+    }
+}
+
+/// Keeps name questions to the VPN's gateway at a polite pace, because the same
+/// gateway also gives us our port. This alone does NOT stop it from going quiet
+/// when 400 torrents start at once (seen 2026-12-12, cause not known yet).
+struct Pace {
+    free: f64,
+    last: std::time::Instant,
+}
+
+impl Pace {
+    const BURST: f64 = 20.0;
+    const PER_SECOND: f64 = 5.0;
+
+    fn new(now: std::time::Instant) -> Pace {
+        Pace { free: Self::BURST, last: now }
+    }
+
+    /// How long this question has to wait. Its place is taken at once.
+    fn wait(&mut self, now: std::time::Instant) -> std::time::Duration {
+        self.free = (self.free + now.saturating_duration_since(self.last).as_secs_f64() * Self::PER_SECOND).min(Self::BURST) - 1.0;
+        self.last = now;
+        std::time::Duration::from_secs_f64((-self.free).max(0.0) / Self::PER_SECOND)
+    }
+}
+
+/// Gives libtorrent our own name lookups. Without this every lookup fails.
+pub fn start_lookups() {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, String)>(256);
+    if LOOKUPS.set(tx).is_err() {
+        return;
+    }
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    let pace = std::sync::Arc::new(std::sync::Mutex::new(Pace::new(std::time::Instant::now())));
+    for _ in 0..4 {
+        let rx = rx.clone();
+        let pace = pace.clone();
+        std::thread::spawn(move || loop {
+            let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            let Ok((token, host)) = next else { return };
+            if !crate::dns::valid_name(&host) {
+                finish_lookup(token, &[]);
+                continue;
+            }
+            let wait = pace.lock().unwrap_or_else(|e| e.into_inner()).wait(std::time::Instant::now());
+            std::thread::sleep(wait);
+            let ns = *NAME_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+            let ips = ns.and_then(|n| crate::dns::resolve(&host, n.server, n.local, n.if_index).ok()).unwrap_or_default();
+            finish_lookup(token, &ips);
+        });
+    }
+    unsafe { hr_set_lookup(lookup) }
+}
+
+fn cstr(s: &str) -> Result<CString, String> {
+    CString::new(s).map_err(|_| "text contains a zero byte".to_string())
+}
+
+fn err_text(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+pub struct Session(*mut RawSession);
+
+// libtorrent's session object is safe to use from any one thread at a time.
+unsafe impl Send for Session {}
+
+impl Session {
+    pub fn new(settings: &str) -> Result<Session, String> {
+        let c = cstr(settings)?;
+        let mut err = [0u8; 512];
+        let p = unsafe { hr_session_new(c.as_ptr(), err.as_mut_ptr() as _, err.len()) };
+        if p.is_null() {
+            Err(err_text(&err))
+        } else {
+            Ok(Session(p))
+        }
+    }
+
+    pub fn apply(&self, settings: &str) -> Result<(), String> {
+        let c = cstr(settings)?;
+        let mut err = [0u8; 512];
+        if unsafe { hr_apply_settings(self.0, c.as_ptr(), err.as_mut_ptr() as _, err.len()) } == 0 {
+            Ok(())
+        } else {
+            Err(err_text(&err))
+        }
+    }
+
+    pub fn add(&self, torrent: &[u8], resume: Option<&[u8]>, save_path: &str, flags: u32, prio: &[u8]) -> Result<String, String> {
+        let sp = cstr(save_path)?;
+        let mut id = [0u8; 80];
+        let mut err = [0u8; 512];
+        let (rp, rl) = resume.map_or((std::ptr::null(), 0), |r| (r.as_ptr(), r.len()));
+        let pp = if prio.is_empty() { std::ptr::null() } else { prio.as_ptr() };
+        let r = unsafe {
+            hr_add_torrent(
+                self.0, torrent.as_ptr(), torrent.len(), rp, rl, sp.as_ptr(), flags, pp, prio.len(),
+                id.as_mut_ptr() as _, err.as_mut_ptr() as _, err.len(),
+            )
+        };
+        if r == 0 { Ok(err_text(&id)) } else { Err(err_text(&err)) }
+    }
+
+    pub fn add_magnet(&self, uri: &str, save_path: &str, flags: u32) -> Result<String, String> {
+        let (u, sp) = (cstr(uri)?, cstr(save_path)?);
+        let mut id = [0u8; 80];
+        let mut err = [0u8; 512];
+        let r = unsafe { hr_add_magnet(self.0, u.as_ptr(), sp.as_ptr(), flags, id.as_mut_ptr() as _, err.as_mut_ptr() as _, err.len()) };
+        if r == 0 { Ok(err_text(&id)) } else { Err(err_text(&err)) }
+    }
+
+    /// "files", "trackers" or "people" of one torrent.
+    pub fn details(&self, id: &str, what: &str) -> Vec<Event> {
+        let mut v: Vec<Event> = Vec::new();
+        if let (Ok(i), Ok(w)) = (cstr(id), cstr(what)) {
+            unsafe { hr_details(self.0, i.as_ptr(), w.as_ptr(), collect, &mut v as *mut _ as *mut c_void) };
+        }
+        v
+    }
+
+    pub fn command(&self, id: &str, what: &str, arg: u32) -> bool {
+        let (Ok(i), Ok(w)) = (cstr(id), cstr(what)) else { return false };
+        unsafe { hr_command(self.0, i.as_ptr(), w.as_ptr(), arg) == 0 }
+    }
+
+    pub fn set_priorities(&self, id: &str, prio: &[u8]) -> bool {
+        let Ok(i) = cstr(id) else { return false };
+        unsafe { hr_set_priorities(self.0, i.as_ptr(), prio.as_ptr(), prio.len()) == 0 }
+    }
+
+    /// `test_exception`: one address that stays allowed, for test runs only.
+    pub fn block_special_addresses(&self, test_exception: Option<std::net::Ipv4Addr>) -> bool {
+        let c = test_exception.and_then(|a| CString::new(a.to_string()).ok());
+        unsafe { hr_block_special_addresses(self.0, c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null())) == 0 }
+    }
+    pub fn pause(&self) {
+        unsafe { hr_pause(self.0) }
+    }
+    pub fn resume(&self) {
+        unsafe { hr_resume(self.0) }
+    }
+    pub fn reannounce(&self) {
+        unsafe { hr_reannounce(self.0) }
+    }
+    pub fn save_resume(&self, only_if_needed: bool) {
+        unsafe { hr_save_resume(self.0, only_if_needed as c_int) }
+    }
+
+    /// The news arrives with the next polls.
+    pub fn report(&self) {
+        unsafe { hr_report(self.0) }
+    }
+
+    pub fn poll(&self, wait_ms: i32) -> Vec<Event> {
+        let mut v: Vec<Event> = Vec::new();
+        unsafe { hr_poll(self.0, wait_ms, collect, &mut v as *mut _ as *mut c_void) };
+        v
+    }
+
+    pub fn remove(&self, id: &str) -> bool {
+        let Ok(i) = cstr(id) else { return false };
+        unsafe { hr_remove_torrent(self.0, i.as_ptr()) == 0 }
+    }
+
+    pub fn connect_peer(&self, id: &str, ip: &str, port: u16) -> bool {
+        let (Ok(i), Ok(a)) = (cstr(id), cstr(ip)) else { return false };
+        unsafe { hr_connect_peer(self.0, i.as_ptr(), a.as_ptr(), port as c_int) == 0 }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe { hr_session_free(self.0) }
+    }
+}
+
+/// Looks into a .torrent without adding it.
+pub fn inspect(torrent: &[u8]) -> Result<Vec<u8>, String> {
+    let mut v: Vec<Event> = Vec::new();
+    let mut err = [0u8; 512];
+    let r = unsafe { hr_inspect(torrent.as_ptr(), torrent.len(), collect, &mut v as *mut _ as *mut c_void, err.as_mut_ptr() as _, err.len()) };
+    if r != 0 {
+        return Err(err_text(&err));
+    }
+    v.pop().and_then(|e| e.blob).ok_or_else(|| "nothing inside".into())
+}
+
+/// Makes a .torrent file's bytes for a file or folder (no trackers).
+pub fn make_torrent(path: &str, piece_size: i32) -> Result<Vec<u8>, String> {
+    let p = cstr(path)?;
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let mut len: usize = 0;
+    let mut err = [0u8; 512];
+    let r = unsafe { hr_make_torrent(p.as_ptr(), piece_size, &mut out, &mut len, err.as_mut_ptr() as _, err.len()) };
+    if r != 0 {
+        return Err(err_text(&err));
+    }
+    let v = unsafe { std::slice::from_raw_parts(out, len).to_vec() };
+    unsafe { hr_free_buf(out) };
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pace;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn names_are_asked_at_a_polite_pace() {
+        let t = Instant::now();
+        let mut p = Pace::new(t);
+        for _ in 0..20 {
+            assert_eq!(p.wait(t), Duration::ZERO);
+        }
+        assert_eq!(p.wait(t), Duration::from_millis(200));
+        assert_eq!(p.wait(t), Duration::from_millis(400));
+        // After a quiet while the first ones are free again, but never more than the burst.
+        let later = t + Duration::from_secs(3600);
+        let free = (0..100).filter(|_| p.wait(later).is_zero()).count();
+        assert_eq!(free, 20);
+    }
+}
