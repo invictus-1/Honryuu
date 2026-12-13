@@ -23,7 +23,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 # Without "engine": no libtorrent in the window. It only talks to the supervisor.
 honryuu = { path = "..", default-features = false }
-tauri = { version = "2", features = ["custom-protocol"] }
+tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"

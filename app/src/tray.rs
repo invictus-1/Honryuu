@@ -1,0 +1,235 @@
+//! The small icon next to the clock, and Honryuu without its window.
+//!
+//! Out of sight the window is only hidden: the downloads don't notice. The icon is grey while
+//! nothing can flow. Pointing at it tells the speed, never a name.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use honryuu::problem_list::Problem;
+use honryuu::problems::{note, Detail};
+use honryuu::view::View;
+use tauri::image::Image;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, Wry};
+
+use super::{lock, App};
+
+const ID: &str = "clock";
+/// The window is closed, or was never opened: started with Windows.
+static AWAY: AtomicBool = AtomicBool::new(false);
+/// The page was asked what closing means, and hasn't said yet that it heard.
+static UNHEARD: AtomicBool = AtomicBool::new(false);
+
+pub fn is_away() -> bool {
+    AWAY.load(Ordering::SeqCst)
+}
+
+/// Nothing is drawn while nobody can see it.
+fn draws(app: &AppHandle, on: bool) {
+    if let Some(w) = app.get_webview_window("main") {
+        let page: &tauri::Webview = w.as_ref();
+        let _ = if on { page.show() } else { page.hide() };
+    }
+}
+
+pub fn go_away(app: &AppHandle) {
+    AWAY.store(true, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    draws(app, false);
+}
+
+pub fn come_back(app: &AppHandle) {
+    if app.try_state::<App>().is_none_or(|a| a.closing.load(Ordering::SeqCst)) {
+        return;
+    }
+    AWAY.store(false, Ordering::SeqCst);
+    draws(app, true);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = (w.show(), w.unminimize(), w.set_focus());
+    }
+}
+
+/// Saves and ends. Gone from sight at once; saving takes a moment longer.
+pub fn quit(app: &AppHandle) {
+    if app.state::<App>().closing.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        app.remove_tray_by_id(ID);
+        app.state::<App>().stop(Duration::from_secs(25), false);
+        app.exit(0);
+    });
+}
+
+/// The X, Alt+F4, or "Close window" in the taskbar.
+pub fn close(app: &AppHandle) {
+    // Before the first settings there's nothing to keep running.
+    match app.state::<App>().config().map(|c| c.on_close) {
+        Some(1) => go_away(app),
+        None | Some(2) => quit(app),
+        Some(_) => {
+            come_back(app);
+            UNHEARD.store(true, Ordering::SeqCst);
+            let _ = app.emit("closing", ());
+            let app = app.clone();
+            std::thread::spawn(move || {
+                // A page that stopped working must not keep the window open for ever.
+                std::thread::sleep(Duration::from_secs(5));
+                if UNHEARD.swap(false, Ordering::SeqCst) {
+                    quit(&app);
+                }
+            });
+        }
+    }
+}
+
+pub fn heard() {
+    UNHEARD.store(false, Ordering::SeqCst);
+}
+
+// ---------- the icon ----------
+
+fn picture(grey: bool) -> Image<'static> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const SM_CXSMICON: i32 = 49;
+    let i = match unsafe { GetSystemMetrics(SM_CXSMICON) } {
+        ..=16 => tauri::include_image!("icons/tray-16.png"),
+        17..=24 => tauri::include_image!("icons/tray-24.png"),
+        _ => tauri::include_image!("icons/tray-32.png"),
+    };
+    if !grey {
+        return i;
+    }
+    let mut p = i.rgba().to_vec();
+    for c in p.chunks_exact_mut(4) {
+        let l = ((c[0] as u32 * 30 + c[1] as u32 * 59 + c[2] as u32 * 11) / 100) as u8;
+        c[..3].fill(l);
+    }
+    Image::new_owned(p, i.width(), i.height())
+}
+
+fn speed(b: i64) -> String {
+    let b = b.max(0) as f64;
+    match b {
+        ..1e6 => format!("{:.0} kB/s", b / 1e3),
+        ..1e7 => format!("{:.1} MB/s", b / 1e6),
+        _ => format!("{:.0} MB/s", b / 1e6),
+    }
+}
+
+/// What it says, and whether it's grey.
+fn says(v: &View) -> (String, bool) {
+    let what = match v.light.state {
+        "up" | "silent" => {
+            let (down, up) = v.rows.values().fold((0, 0), |(d, u), r| (d + r.down, u + r.up));
+            return (format!("Honryuu\n↓ {}   ↑ {}", speed(down), speed(up)), false);
+        }
+        "connecting" => "Connecting…",
+        "no-vpn" => "No VPN, everything stands still",
+        "failed" => "Can't get through, trying again",
+        "broken" => "Can't start. Open it to see why",
+        _ => "Starting…",
+    };
+    (format!("Honryuu\n{what}"), true)
+}
+
+/// The same as the turtle in the window.
+fn turtle(app: &AppHandle) {
+    let state = app.state::<App>();
+    let Some(mut c) = state.config() else { return };
+    if lock(&state.view).light.slow && !c.slow_on {
+        return; // the clock switched it on
+    }
+    c.slow_on = !c.slow_on;
+    let _ = state.keep(c);
+}
+
+fn put_up(app: &AppHandle, menu: &Menu<Wry>, (tip, grey): &(String, bool)) -> tauri::Result<()> {
+    TrayIconBuilder::with_id(ID)
+        .icon(picture(*grey))
+        .tooltip(tip)
+        .menu(menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|t, e| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                come_back(t.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+/// Puts the icon there and keeps it right. Without one, starting Honryuu again brings the window back.
+pub fn start(app: &AppHandle) -> tauri::Result<()> {
+    let slow = CheckMenuItem::with_id(app, "slow", "Slower speed", true, false, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &MenuItem::with_id(app, "open", "Open Honryuu", true, None::<&str>)?,
+            &slow,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "quit", "Close Honryuu completely", true, None::<&str>)?,
+        ],
+    )?;
+    app.on_menu_event(|app, e| match e.id().as_ref() {
+        "open" => come_back(app),
+        "slow" => turtle(app),
+        "quit" => quit(app),
+        _ => {}
+    });
+    let mut shown = says(&lock(&app.state::<App>().view));
+    put_up(app, &menu, &shown)?;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut told = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let state = app.state::<App>();
+            if state.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            let (now, is_slow) = {
+                let v = lock(&state.view);
+                (says(&v), v.light.slow)
+            };
+            // A click ticks it by itself, also when nothing changed.
+            if slow.is_checked().is_ok_and(|c| c != is_slow) {
+                let _ = slow.set_checked(is_slow);
+            }
+            if now == shown {
+                continue;
+            }
+            let fits = app.tray_by_id(ID).is_some_and(|t| t.set_tooltip(Some(&now.0)).is_ok() && (now.1 == shown.1 || t.set_icon(Some(picture(now.1))).is_ok()));
+            // Windows doesn't know the icon: right after signing in, the taskbar may not have been there yet.
+            if fits {
+                shown = now;
+            } else if !state.closing.load(Ordering::SeqCst) {
+                app.remove_tray_by_id(ID);
+                if put_up(&app, &menu, &now).is_err() && !told {
+                    told = true;
+                    note(Problem::ClockIcon, Detail::None);
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn speeds_in_few_words() {
+        assert_eq!([-5, 0, 88_400, 3_240_000, 15_700_000].map(super::speed), ["0 kB/s", "0 kB/s", "88 kB/s", "3.2 MB/s", "16 MB/s"]);
+    }
+}

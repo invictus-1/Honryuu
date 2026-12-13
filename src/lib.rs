@@ -21,6 +21,7 @@ pub mod rand;
 pub mod records;
 pub mod sandbox;
 pub mod sockets;
+pub mod startup;
 pub mod store;
 pub mod supervisor;
 pub mod view;

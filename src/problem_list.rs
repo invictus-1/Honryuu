@@ -14,7 +14,7 @@ pub const APP: &str = "Honryuu";
 /// with the folders in `SOURCES`.
 pub const FILES: &[&str] = &[
     "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "opens.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
-    "records.rs", "sandbox.rs", "sockets.rs", "store.rs", "supervisor.rs", "view.rs", "wall.rs", "worker.rs",
+    "records.rs", "sandbox.rs", "sockets.rs", "startup.rs", "store.rs", "supervisor.rs", "tray.rs", "view.rs", "wall.rs", "worker.rs",
 ];
 #[cfg(test)]
 pub const SOURCES: &[&str] = &["src", "app/src"];
@@ -54,5 +54,7 @@ crate::problems! {
     SettingsSave = 53, "Saving the settings", "They couldn't be saved.", "Check that the disk isn't full.";
     BookKey = 55, "Opening the statistics and the history", "The key that protects them couldn't be saved, so new ones won't be kept.", "Check that the disk isn't full, then close Honryuu and open it again.";
     OpenWith = 56, "Opening torrent files and magnet links", "Windows didn't accept the change.", "Try it again in the settings. If that doesn't help, restart the PC first.";
+    StartWith = 57, "Starting with Windows", "Windows didn't accept the change.", "Try it again in the settings. If that doesn't help, restart the PC first.";
+    ClockIcon = 58, "The icon next to the clock", "It couldn't be shown.", "Downloads aren't affected. Starting Honryuu again brings the window back.";
     OldLogs = 54, "Cleaning up", "Log files of an older version couldn't be deleted.", "Close Honryuu and open it again. They hold more than they should.";
 }

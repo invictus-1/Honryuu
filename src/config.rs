@@ -39,6 +39,8 @@ pub struct Config {
     /// When to stop sharing: percent of the size, and minutes. 0 = never.
     pub stop_percent: u32,
     pub stop_minutes: u32,
+    /// What closing the window does: 0 = ask, 1 = keep running next to the clock, 2 = end.
+    pub on_close: u32,
     /// Remember every torrent that was ever in the list (encrypted).
     pub history: bool,
 }
@@ -67,13 +69,14 @@ impl Default for Config {
             active_seeds: 10,
             stop_percent: 0,
             stop_minutes: 0,
+            on_close: 0,
             history: true,
         }
     }
 }
 
-pub const NUMBERS: [&str; 11] = [
-    "down_limit", "up_limit", "slow_down", "slow_up", "slow_from", "slow_to", "slow_days", "active_downloads", "active_seeds", "stop_percent", "stop_minutes",
+pub const NUMBERS: [&str; 12] = [
+    "down_limit", "up_limit", "slow_down", "slow_up", "slow_from", "slow_to", "slow_days", "active_downloads", "active_seeds", "stop_percent", "stop_minutes", "on_close",
 ];
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -99,6 +102,7 @@ impl Config {
             "active_seeds" => &mut self.active_seeds,
             "stop_percent" => &mut self.stop_percent,
             "stop_minutes" => &mut self.stop_minutes,
+            "on_close" => &mut self.on_close,
             _ => return None,
         })
     }

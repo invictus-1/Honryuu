@@ -6,6 +6,7 @@
 #![cfg_attr(not(feature = "testing"), windows_subsystem = "windows")]
 
 mod move_in;
+mod tray;
 
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
@@ -22,6 +23,7 @@ use honryuu::opens::{self, is_torrent, Opened};
 use honryuu::problem_list::Problem;
 use honryuu::problems::{self, note, Detail};
 use honryuu::records::{Book, Records};
+use honryuu::startup;
 use honryuu::store;
 use honryuu::supervisor::{book_not_saved, grant_box, tell, Supervisor, NOT_YET};
 use honryuu::view::{Act, Command, FileRow, Info, Leaving, Light, Shared, Source};
@@ -140,6 +142,13 @@ impl App {
         Config::load(&self.home).ok()
     }
 
+    /// Settings that work at once. The supervisor saves them too. Without one, only we do.
+    fn keep(&self, c: Config) -> Res<()> {
+        save(&c, &self.home)?;
+        let _ = self.send(Command::Settings(Box::new(c)));
+        Ok(())
+    }
+
     /// Looks into a .torrent file: what's in it, or why it can't be used.
     fn look(&self, path: &Path, noted: &mut Noted) -> Value {
         let mut once = |p: Problem, d: Detail| {
@@ -246,6 +255,9 @@ fn boot(app: State<App>) -> Value {
 
 #[tauri::command]
 fn show(window: tauri::WebviewWindow) {
+    if tray::is_away() {
+        return;
+    }
     let _ = window.show();
     let _ = window.set_focus();
 }
@@ -614,10 +626,58 @@ fn set(app: State<App>, name: String, value: Value) -> Res<()> {
         app.start();
         return Ok(());
     }
-    // The supervisor saves it. Without one, we do.
-    save(&c, &app.home)?;
-    let _ = app.send(Command::Settings(Box::new(c)));
+    app.keep(c)
+}
+
+// ---------- closing, and starting with Windows ----------
+
+/// The page heard that somebody wants to close it, and asks them what they mean.
+#[tauri::command]
+fn heard() {
+    tray::heard();
+}
+
+/// The answer, remembered for the next time.
+#[tauri::command(async)]
+fn close_how(handle: AppHandle, app: State<App>, keep: bool) -> Res<()> {
+    let mut c = app.config().ok_or("No settings yet.")?;
+    c.on_close = if keep { 1 } else { 2 };
+    let r = app.keep(c);
+    if keep {
+        r?;
+        tray::go_away(&handle);
+    } else {
+        tray::quit(&handle);
+    }
     Ok(())
+}
+
+#[tauri::command(async)]
+fn startup_state(app: State<App>) -> Value {
+    if app.separate {
+        return json!({ "can": false });
+    }
+    let s = startup::Entry::default().state();
+    json!({ "can": true, "on": s.on, "blocked": s.blocked })
+}
+
+#[tauri::command(async)]
+fn startup_set(app: State<App>, on: bool) -> Res<()> {
+    if app.separate {
+        return Err("Only the normal Honryuu can do that.".into());
+    }
+    let e = startup::Entry::default();
+    let r = if on { std::env::current_exe().and_then(|exe| e.add(&exe)) } else { e.remove() };
+    r.map_err(|e| {
+        note(Problem::StartWith, &e);
+        "Windows didn't accept the change. Try again.".into()
+    })
+}
+
+/// Windows' own list. What's switched off there, only the user switches on again.
+#[tauri::command(async)]
+fn startup_choose() -> Res<()> {
+    startup::show_settings().then_some(()).ok_or_else(|| "Windows' settings didn't open. Open them yourself: Apps, Startup.".into())
 }
 
 // ---------- what went wrong ----------
@@ -736,7 +796,7 @@ fn leave() {
 fn main() {
     // `args()` would give up on a file name that isn't proper Unicode.
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    let own_home = opened_with(&args).home;
+    let opens::Start { home: own_home, quiet, .. } = opened_with(&args);
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
     let _ = std::fs::create_dir_all(&home);
@@ -754,11 +814,12 @@ fn main() {
             if app.try_state::<App>().is_some_and(|a| a.closing.load(Ordering::SeqCst)) {
                 return;
             }
-            opened_with(args.get(1..).unwrap_or_default());
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = (w.show(), w.unminimize(), w.set_focus());
-                let _ = w.emit("opened", ());
+            // Windows starts us, and somebody was faster.
+            if opened_with(args.get(1..).unwrap_or_default()).quiet {
+                return;
             }
+            tray::come_back(app);
+            let _ = app.emit("opened", ());
         }));
     }
     if !alone {
@@ -769,7 +830,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(feature = "testing")]
             look_at,
-            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
+            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end
         ])
         .setup(move |app| {
@@ -812,6 +873,12 @@ fn main() {
                             note(Problem::OpenWith, &e);
                         }
                     }
+                    let s = startup::Entry::default();
+                    if s.is_old(&exe) {
+                        if let Err(e) = s.add(&exe) {
+                            note(Problem::StartWith, &e);
+                        }
+                    }
                 }
             }
             // The page is inside the program. Its browser part gets no way to
@@ -840,29 +907,25 @@ fn main() {
             let state = app.state::<App>();
             if state.config().is_some() {
                 state.start();
+                if quiet {
+                    tray::go_away(app.handle());
+                }
+            }
+            if tray::start(app.handle()).is_err() {
+                note(Problem::ClockIcon, Detail::None);
             }
             Ok(())
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                let app = window.state::<App>();
                 api.prevent_close();
-                if app.closing.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                // Gone from sight at once; saving takes a moment longer.
-                let _ = window.hide();
-                let handle = window.app_handle().clone();
-                std::thread::spawn(move || {
-                    handle.state::<App>().stop(Duration::from_secs(25), false);
-                    handle.exit(0);
-                });
+                tray::close(window.app_handle());
             }
-            // Minimized, nothing has to be drawn.
+            // Minimized or closed, nothing has to be drawn.
             WindowEvent::Resized(_) => {
                 if let Some(w) = window.app_handle().get_webview_window(window.label()) {
                     let page: &tauri::Webview = w.as_ref();
-                    let _ = if window.is_minimized().unwrap_or(false) { page.hide() } else { page.show() };
+                    let _ = if tray::is_away() || window.is_minimized().unwrap_or(false) { page.hide() } else { page.show() };
                 }
             }
             WindowEvent::DragDrop(e) => match e {

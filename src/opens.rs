@@ -24,6 +24,8 @@ const TORRENT: &str = "Honryuu.Torrent";
 const MAGNET: &str = "Honryuu.Magnet";
 const OPEN_TORRENT: &str = "--open-torrent";
 const OPEN_MAGNET: &str = "--open-magnet";
+/// Started together with Windows: without opening the window.
+pub const QUIET: &str = "--quiet";
 /// The longest link we take. Windows itself stops at half of that.
 pub const LONGEST: usize = 64 * 1024;
 
@@ -40,6 +42,7 @@ pub struct Start {
     /// `--home <folder>`: a separate copy with its own data, for tests.
     pub home: Option<PathBuf>,
     pub opened: Vec<Opened>,
+    pub quiet: bool,
 }
 
 /// `args` without the program's own name.
@@ -55,7 +58,7 @@ pub fn read(args: &[String]) -> Start {
         // a link has no business here, and neither has a folder somewhere in the network.
         files => files.iter().take(200).map(PathBuf::from).filter(|f| on_a_drive(f) && is_torrent(f)).map(Opened::File).collect(),
     };
-    Start { home, opened }
+    Start { home, opened, quiet: rest == [QUIET] }
 }
 
 pub fn is_torrent(p: &Path) -> bool {
@@ -198,25 +201,25 @@ fn checked(r: u32) -> io::Result<()> {
     if r == 0 || r == GONE { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
 }
 
-fn set(key: &str, name: &str, value: &str) -> io::Result<()> {
+pub(crate) fn set(key: &str, name: &str, value: &str) -> io::Result<()> {
     let v = wide(value);
     let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), REG_SZ, v.as_ptr().cast(), v.len() as u32 * 2) };
     if r == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
 }
 
-fn get(root: HKEY, key: &str, name: &str) -> Option<String> {
+pub(crate) fn get(root: HKEY, key: &str, name: &str) -> Option<String> {
     let mut v = vec![0u16; 2048];
     let mut n = v.len() as u32 * 2;
     let r = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, null_mut(), v.as_mut_ptr().cast(), &mut n) };
     (r == 0).then(|| unsafe { from_wide(v.as_ptr()) })
 }
 
-fn unset(key: &str, name: &str) -> io::Result<()> {
+pub(crate) fn unset(key: &str, name: &str) -> io::Result<()> {
     checked(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr()) })
 }
 
 /// Only ever called with the keys above, which are all our own.
-fn drop_tree(key: &str) -> io::Result<()> {
+pub(crate) fn drop_tree(key: &str) -> io::Result<()> {
     checked(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(key).as_ptr()) })
 }
 
@@ -242,6 +245,8 @@ mod tests {
         assert_eq!(start(&["--open-magnet", "magnet:?xt=urn:btih:abc&dn=a|b"]).opened, link("magnet:?xt=urn:btih:abc&dn=a|b"));
         assert_eq!(start(&["--open-magnet", " MAGNET:?xt=1&dn=some name "]).opened, link("MAGNET:?xt=1&dn=some%20name"));
         assert_eq!(start(&["C:\\a.torrent", "D:\\b.TORRENT", "C:\\c.exe"]).opened, [file("C:\\a.torrent"), file("D:\\b.TORRENT")].concat());
+        assert_eq!(start(&["--quiet"]), Start { quiet: true, ..Start::default() });
+        assert!(start(&["--home", "C:\\h", "--quiet"]).quiet && !start(&["--open-magnet", "magnet:?x", "--quiet"]).quiet && !start(&["--quiet", "C:\\a.torrent"]).quiet);
         let s = start(&["--home", "C:\\h", "--open-magnet", "magnet:?x"]);
         assert_eq!((s.home, s.opened), (Some("C:\\h".into()), link("magnet:?x")));
     }
@@ -250,7 +255,7 @@ mod tests {
     #[test]
     fn a_link_cant_bring_options_along() {
         let s = start(&["--open-magnet", "magnet:?x", "--home", "\\\\evil\\share", "--open-torrent", "\\\\evil\\share\\a.torrent"]);
-        assert_eq!(s, Start { home: None, opened: link("magnet:?x") });
+        assert_eq!(s, Start { opened: link("magnet:?x"), ..Start::default() });
         for bad in ["", "--home", "http://x", "magnet:", "magnet:x?", "magnét:?x", "magnet:?a\nb", "magnet:?a\0b", "\\\\evil\\a.torrent", &format!("magnet:?{}", "a".repeat(LONGEST))] {
             assert_eq!(start(&["--open-magnet", bad, "C:\\x"]), Start::default(), "{bad:.40}");
         }

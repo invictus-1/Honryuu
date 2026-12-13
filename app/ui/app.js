@@ -820,9 +820,27 @@ function opening(o) {
   draw();
   return all;
 }
+/** Started by Windows, and what to do if Windows was told not to. */
+function starting(s) {
+  const b = h("button.switch", { role: "switch", "aria-label": "Start with Windows" });
+  const all = h("div", {}, set("Start with Windows", "Quietly, as the small icon next to the clock. It waits until your VPN is on.", b),
+    set("", "Honryuu is switched off in Windows' own list, so it doesn't start. Only you can switch it on there.", h("button.plain", { onclick: () => invoke("startup_choose").catch(bad) }, "Open the list")));
+  const draw = () => { b.setAttribute("aria-checked", s.on); all.lastChild.hidden = !s.blocked; };
+  const look = async () => { try { s = await invoke("startup_state"); draw(); } catch (e) { bad(e); } };
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await invoke("startup_set", { on: !s.on }); } catch (e) { bad(e); }
+    b.disabled = false;
+    await look();
+  });
+  const back = () => { if (all.isConnected) look(); else removeEventListener("focus", back); };
+  addEventListener("focus", back);
+  draw();
+  return all;
+}
 async function settings() {
-  let c, o;
-  try { [c, o] = await Promise.all([invoke("settings"), invoke("opens_state")]); } catch (e) { bad(e); return; }
+  let c, o, s;
+  try { [c, o, s] = await Promise.all([invoke("settings"), invoke("opens_state"), invoke("startup_state")]); } catch (e) { bad(e); return; }
   const plan = h("div", {}, set("From", null, clock(c, "slow_from"), "to", clock(c, "slow_to")), set("On these days", null, h("div.days", {}, [1, 2, 3, 4, 5, 6, 0].map(d => {
     const name = new Date(2024, 8, 1 + d).toLocaleDateString([], { weekday: "long" }), b = h("button", { "aria-label": name, title: name, "aria-pressed": String(!!(c.slow_days >> d & 1)) }, name.slice(0, 2));
     b.addEventListener("click", () => {
@@ -835,6 +853,11 @@ async function settings() {
   const port = h("div", {}, set("Port", "The one your VPN gave you. 0 means none.", field(c, "manual_port", { max: 65535 })));
   const see = () => { plan.hidden = !c.slow_plan; port.hidden = c.natpmp; };
   see();
+  const stays = h("button.switch", { role: "switch", "aria-label": "Keep running when the window is closed", "aria-checked": String(c.on_close === 1), onclick: () => {
+    c.on_close = c.on_close === 1 ? 2 : 1;
+    stays.setAttribute("aria-checked", c.on_close === 1);
+    invoke("set", { name: "on_close", value: c.on_close }).catch(bad);
+  } });
   box(close => [
     h("h2", {}, "Settings"),
     h("div.inside.sets", {},
@@ -853,6 +876,9 @@ async function settings() {
       set("Sharing at the same time", null, field(c, "active_seeds", { max: 200 })),
       set("Stop sharing after", "Of the torrent's own size. 100% gives back as much as you took, 0 never stops.", field(c, "stop_percent", { max: 1000000 }), "%"),
       set("Or after", "0 never stops.", field(c, "stop_minutes", { max: 100000, times: 60 }), "hours"),
+      h("h3", {}, "Closing and starting"),
+      set("Keep running when the window is closed", "It stays as a small icon next to the clock. Click it to open the window, right-click it to close Honryuu completely.", stays),
+      s.can && starting(s),
       o.can && h("h3", {}, "Opening"),
       o.can && opening(o),
       h("h3", {}, "From another app"),
@@ -868,6 +894,24 @@ async function settings() {
     h("footer", {}, h("span.left"), h("button.go", { onclick: close }, "Done")),
   ], { wide: true });
 }
+
+// ---------- closing ----------
+
+/** The first time the window is closed. Afterwards it does what was chosen here. */
+let leaving = false;
+function closing() {
+  invoke("heard").catch(() => {});
+  if (leaving) return;
+  leaving = true;
+  const how = (close, keep) => () => { close(); invoke("close_how", { keep }).catch(bad); };
+  box(close => [
+    h("h2", {}, "Keep Honryuu running?"),
+    h("p", {}, "Your torrents only go on while Honryuu runs. It can stay out of the way, as a small icon next to the clock."),
+    h("div.inside", {}, h("span.hint", {}, "Windows may hide the icon behind the little arrow there. You can change your mind in the settings.")),
+    h("footer", {}, h("span.left"), h("button.plain", { onclick: how(close, false) }, "Close completely"), h("button.go", { onclick: how(close, true) }, "Keep running")),
+  ], { onclose: () => { leaving = false; } });
+}
+
 // ---------- which water ----------
 
 function wear(w) {
@@ -1030,6 +1074,7 @@ listen("hover", ev => {
   text($("o-text"), n > 0 ? `Let go to add ${count(n, "torrent", "torrents")}` : "That isn't a torrent file");
 });
 listen("opened", opened);
+listen("closing", closing);
 listen("looked", ev => { $("over").hidden = true; looked(ev.payload); });
 
 (async () => {
