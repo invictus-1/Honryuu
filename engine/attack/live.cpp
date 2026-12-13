@@ -80,7 +80,7 @@ int main(int argc, char** argv)
 			std::string b((std::istreambuf_iterator<char>(f)), {});
 			char id[65] = ""; err[0] = 0;
 			int const r = ext == ".torrent"
-				? hr_add_torrent(s, reinterpret_cast<uint8_t const*>(b.data()), b.size(), nullptr, 0, save.c_str(), HR_FORCED, nullptr, 0, id, err, sizeof err)
+				? hr_add_torrent(s, reinterpret_cast<uint8_t const*>(b.data()), b.size(), nullptr, 0, save.c_str(), HR_FORCED, nullptr, 0, nullptr, id, err, sizeof err)
 				: hr_add_magnet(s, b.c_str(), save.c_str(), HR_FORCED, id, err, sizeof err);
 			if (ext == ".torrent") hr_inspect(reinterpret_cast<uint8_t const*>(b.data()), b.size(), event, nullptr, err, sizeof err);
 			if (r == 0) ids.push_back(id);

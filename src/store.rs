@@ -20,6 +20,8 @@ pub struct Prefs {
     /// Unix seconds.
     pub added: u64,
     pub finished: u64,
+    /// When somebody made the torrent. Only known for ones that moved in.
+    pub created: u64,
     pub folder: PathBuf,
     pub paused: bool,
     pub forced: bool,
@@ -29,6 +31,10 @@ pub struct Prefs {
     /// One digit per file, 0 = don't download. Empty = everything.
     pub prio: Vec<u8>,
     pub labels: Vec<String>,
+    /// Down and up, as another app had counted them when it moved in.
+    pub had: (u64, u64),
+    /// Another name for the list than its own.
+    pub name: String,
 }
 
 impl Prefs {
@@ -44,11 +50,14 @@ impl Prefs {
             match k {
                 "added" => p.added = v.parse().unwrap_or(0),
                 "finished" => p.finished = v.parse().unwrap_or(0),
+                "created" => p.created = v.parse().unwrap_or(0),
                 "folder" => p.folder = v.into(),
                 "paused" => p.paused = v == "1",
                 "forced" => p.forced = v == "1",
                 "in_order" => p.in_order = v == "1",
                 "enough" => p.enough = v == "1",
+                "had" => p.had = v.split_once('\t').map_or((0, 0), |(d, u)| (d.parse().unwrap_or(0), u.parse().unwrap_or(0))),
+                "name" => p.name = v.into(),
                 "labels" => p.labels = v.split('\t').filter(|l| !l.is_empty()).map(String::from).collect(),
                 "prio" => p.prio = v.bytes().filter(|b| (b'0'..=b'7').contains(b)).map(|b| b - b'0').collect(),
                 _ => {}
@@ -59,16 +68,20 @@ impl Prefs {
 
     fn text(&self) -> Vec<u8> {
         format!(
-            "added={}\nfinished={}\nfolder={}\npaused={}\nforced={}\nin_order={}\nenough={}\nprio={}\nlabels={}\n",
+            "added={}\nfinished={}\ncreated={}\nhad={}\t{}\nfolder={}\npaused={}\nforced={}\nin_order={}\nenough={}\nprio={}\nlabels={}\nname={}\n",
             self.added,
             self.finished,
+            self.created,
+            self.had.0,
+            self.had.1,
             self.folder.display(),
             self.paused as u8,
             self.forced as u8,
             self.in_order as u8,
             self.enough as u8,
             self.prio.iter().map(|p| (b'0' + p.min(&7)) as char).collect::<String>(),
-            self.labels.join("\t")
+            self.labels.join("\t"),
+            self.name
         )
         .into_bytes()
     }
@@ -222,7 +235,7 @@ pub fn to_remove(folder: &Path, files: &[FileRow]) -> Vec<PathBuf> {
     files.iter().filter(|f| f.done > 0 || f.prio > 0).filter_map(|f| inside(folder, &f.path)).filter(|p| p.is_file()).collect()
 }
 
-fn only_ours(dir: &Path, known: &HashSet<String>, depth: u32) -> bool {
+pub fn only_ours(dir: &Path, known: &HashSet<String>, depth: u32) -> bool {
     let Ok(mut rd) = fs::read_dir(dir) else { return false };
     depth < 64
         && rd.all(|e| {
@@ -268,36 +281,102 @@ pub fn tidy(folder: &Path) -> PathBuf {
     folder.components().collect()
 }
 
+/// A path to another computer, or a drive letter that stands for a folder on another computer. Windows knows
+/// this without asking the network.
+pub fn on_the_network(folder: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const REMOTE: u32 = 4;
+    folder.starts_with("\\\\") || folder.get(..2).is_some_and(|d| d.ends_with(':') && unsafe { GetDriveTypeW(wide(&format!("{d}\\")).as_ptr()) } == REMOTE)
+}
+
+/// Why the box may not get into a whole folder.
+#[derive(Debug, PartialEq)]
+pub enum NotOk {
+    Network,
+    System,
+    Drive,
+    /// "Downloads" and the like: other things are in it too.
+    Shared,
+}
+
+/// Documents, Downloads and so on, in small letters.
+fn known_folders() -> &'static [String] {
+    use windows_sys::Win32::UI::Shell::*;
+    static ALL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    type F = unsafe extern "system" fn(*const windows_sys::core::GUID, u32, *mut std::ffi::c_void, *mut *mut u16) -> i32;
+    ALL.get_or_init(|| {
+        // Loaded late, see recycle().
+        let f = unsafe { GetProcAddress(LoadLibraryW(wide("shell32.dll").as_ptr()), c"SHGetKnownFolderPath".as_ptr() as _) };
+        let Some(f) = f else { return Vec::new() };
+        let f: F = unsafe { std::mem::transmute(f) };
+        let ids = [
+            FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Videos, FOLDERID_Music, FOLDERID_SkyDrive,
+            FOLDERID_Profile, FOLDERID_Public, FOLDERID_PublicDesktop, FOLDERID_PublicDocuments, FOLDERID_PublicDownloads, FOLDERID_PublicPictures,
+            FOLDERID_PublicVideos, FOLDERID_PublicMusic, FOLDERID_SavedGames, FOLDERID_Favorites, FOLDERID_Contacts,
+        ];
+        ids.iter()
+            .filter_map(|id| unsafe {
+                let mut p = std::ptr::null_mut();
+                // Only looks it up, makes nothing.
+                let ok = f(id, KF_FLAG_DONT_VERIFY as u32, std::ptr::null_mut(), &mut p) >= 0 && !p.is_null();
+                // The few letters stay in memory: this only happens once.
+                let path = ok.then(|| {
+                    let n = (0..32_768).take_while(|i| *p.add(*i) != 0).count();
+                    String::from_utf16_lossy(std::slice::from_raw_parts(p, n)).trim_end_matches('\\').to_lowercase()
+                });
+                path.filter(|p| p.len() > 3)
+            })
+            .collect()
+    })
+}
+
 /// The box gets the right to write into the download folder, so it must not be
 /// a place where other things live.
-pub fn folder_ok(folder: &Path) -> Result<(), String> {
+pub fn folder_check(folder: &Path) -> Result<(), NotOk> {
     let low = |p: &str| p.trim_end_matches('\\').to_lowercase();
     let me = low(&folder.to_string_lossy());
-    if me.starts_with("\\\\") {
-        return Err("Folders on the network aren't possible: the download part can't reach your home network.".into());
+    if on_the_network(&me) {
+        return Err(NotOk::Network);
     }
     if !folder.is_absolute() || folder.components().count() < 3 || folder.components().any(|c| c == Component::ParentDir) {
-        return Err("Choose a folder, not a whole drive.".into());
+        return Err(NotOk::Drive);
     }
     let env = |n: &str| std::env::var(n).map(|v| low(&v)).unwrap_or_default();
     for n in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA"] {
         let base = env(n);
-        if !base.is_empty() && (me == base || me.starts_with(&format!("{base}\\"))) {
-            return Err("That folder belongs to Windows or your programs. Choose another one.".into());
+        if !base.is_empty() && (me == base || me.starts_with(&format!("{base}\\")) || base.starts_with(&format!("{me}\\"))) {
+            return Err(NotOk::System);
         }
     }
-    let home = env("USERPROFILE");
-    if !home.is_empty() {
+    // Where they really are: "Documents" can also be on another drive.
+    if known_folders().iter().any(|k| *k == me || k.starts_with(&format!("{me}\\"))) {
+        return Err(NotOk::Shared);
+    }
+    // Tests can't use the real "Downloads", so they have a made-up one too.
+    let made_up = if cfg!(feature = "testing") { env("HONRYUU_PROFILE") } else { String::new() };
+    for home in [env("USERPROFILE"), made_up].into_iter().filter(|h| !h.is_empty()) {
         let shared = ["desktop", "documents", "downloads", "pictures", "videos", "music", "onedrive"];
         // Also when they moved into OneDrive: OneDrive\Documents and so on.
         let own = me
             .strip_prefix(&format!("{home}\\"))
             .is_some_and(|rest| shared.contains(&rest) || rest.strip_prefix("onedrive\\").is_some_and(|r| shared.contains(&r)));
         if own || me == home || home.starts_with(&format!("{me}\\")) {
-            return Err("Choose or make a folder of its own in there, for example \"Honryuu\". The download part may write into it, so nothing else should be in it.".into());
+            return Err(NotOk::Shared);
         }
     }
     Ok(())
+}
+
+pub fn folder_ok(folder: &Path) -> Result<(), String> {
+    folder_check(folder).map_err(|e| {
+        match e {
+            NotOk::Network => "Folders on the network aren't possible: the download part can't reach your home network.",
+            NotOk::Drive => "Choose a folder, not a whole drive.",
+            NotOk::System => "That folder belongs to Windows or your programs. Choose another one.",
+            NotOk::Shared => "Choose or make a folder of its own in there, for example \"Honryuu\". The download part may write into it, so nothing else should be in it.",
+        }
+        .into()
+    })
 }
 
 #[cfg(test)]
@@ -313,7 +392,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("honryuu-prefs-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let t = dir.join("x.torrent");
-        let p = Prefs { added: 5, finished: 9, folder: "C:\\水\\a b".into(), paused: true, forced: true, in_order: true, enough: true, prio: vec![4, 0, 7], labels: vec!["a b".into(), "水".into()] };
+        let p = Prefs { added: 5, finished: 9, created: 3, had: (4, 1 << 50), folder: "C:\\水\\a b".into(), paused: true, forced: true, in_order: true, enough: true, prio: vec![4, 0, 7], labels: vec!["a b".into(), "水".into()], name: "a=b 水".into() };
         assert!(p.save(&t));
         assert_eq!(Prefs::load(&t).unwrap(), p);
         assert_eq!(p.flags(), 5);
@@ -372,12 +451,16 @@ mod tests {
         let home = std::env::var("USERPROFILE").unwrap();
         for bad in [
             "C:\\", "C:", "x", "C:\\Windows\\x", "C:\\Program Files\\y", "\\\\server\\share\\x", "C:\\Users", "D:\\a\\..\\..\\Windows", &home,
-            &format!("{home}\\Documents"), &format!("{home}\\Desktop\\"), &format!("{home}\\OneDrive\\Pictures"), &format!("{home}\\AppData\\Local\\z"),
+            &format!("{home}\\Documents"), &format!("{home}\\Desktop\\"), &format!("{home}\\OneDrive\\Pictures"), &format!("{home}\\AppData\\Local\\z"), &format!("{home}\\AppData"),
         ] {
             assert!(folder_ok(Path::new(bad)).is_err(), "{bad}");
         }
         assert_eq!(tidy(Path::new("C:\\\\a\\\\b/c\\")), Path::new("C:\\a\\b\\c"));
         assert_eq!(tidy(Path::new("C:\\\\a\\\\b/c\\")).to_string_lossy(), "C:\\a\\b\\c");
+        assert!(known_folders().len() > 5);
+        for known in known_folders() {
+            assert!(folder_ok(Path::new(known)).is_err(), "{known}");
+        }
         for fine in [&format!("{home}\\Downloads\\Honryuu"), "D:\\Torrents", "D:\\a\\b"] {
             assert!(folder_ok(Path::new(fine)).is_ok(), "{fine}");
         }

@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod dns;
 pub mod hex;
 pub mod log;
+pub mod moving;
 pub mod natpmp;
 pub mod power;
 pub mod problem_list;
@@ -26,6 +27,11 @@ pub mod view;
 pub mod wall;
 #[cfg(feature = "engine")]
 pub mod worker;
+
+/// Seconds since 1970.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
 
 /// Turns a Rust string into a null-terminated UTF-16 string for Windows.
 pub fn wide(s: &str) -> Vec<u16> {

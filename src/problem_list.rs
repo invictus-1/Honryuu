@@ -13,7 +13,7 @@ pub const APP: &str = "Honryuu";
 /// The app's own source files, the only names an entry may give as its place. A test compares them
 /// with the folders in `SOURCES`.
 pub const FILES: &[&str] = &[
-    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "natpmp.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
+    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
     "records.rs", "sandbox.rs", "sockets.rs", "store.rs", "supervisor.rs", "view.rs", "wall.rs", "worker.rs",
 ];
 #[cfg(test)]
@@ -26,6 +26,7 @@ crate::problems! {
     PageMenu = 4, "Honryuu's window, the menu or the table", "Part of the window stopped working.", "Close Honryuu and open it again.";
     PageBook = 5, "Honryuu's window, the statistics or the history", "Part of the window stopped working.", "Close Honryuu and open it again.";
     PageRiver = 6, "Honryuu's window, the river", "The moving picture stopped working.", "Downloads aren't affected. Close Honryuu and open it again.";
+    PageMoving = 7, "Honryuu's window, moving in from qBittorrent", "Part of the window stopped working.", "Close Honryuu and open it again. qBittorrent's own files aren't affected.";
 
     EngineMissing = 10, "Starting the download part", "One of Honryuu's own files is missing.", "An antivirus may have moved it. Installing Honryuu again brings it back.";
     EngineStart = 11, "Starting the download part", "It couldn't be started.", "Honryuu tries again by itself. If it stays, restart the PC, then install Honryuu again.";
@@ -41,6 +42,7 @@ crate::problems! {
     TorrentOpen = 30, "Adding a torrent", "The file couldn't be read.", "Check that it's still there and that its drive is connected.";
     TorrentDamaged = 31, "Adding a torrent", "The file is damaged, or isn't really a torrent.", "Get the file again.";
     TorrentRestore = 32, "Loading the list", "Something in the list couldn't be loaded.", "If a torrent is missing from your list, add it again.";
+    MoveIn = 33, "Moving in from qBittorrent", "Something couldn't be brought over.", "Nothing is lost: it's still in qBittorrent. Try it again, or add it by hand.";
 
     Folder = 40, "The download folder", "The folder can't be used.", "Check that its drive is connected, or choose another folder in the settings.";
     DownloadWrite = 41, "Saving a download", "A file couldn't be read or written.", "Check that the disk isn't full and that no other program is using the file.";

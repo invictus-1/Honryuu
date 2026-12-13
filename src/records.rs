@@ -49,6 +49,9 @@ pub struct Records {
     pub traffic: BTreeMap<(u64, u16), Traffic>,
     pub vpns: Vec<String>,
     pub history: BTreeMap<String, Entry>,
+    /// Down, up and since when we know it: what the app they came from had
+    /// counted in all. Only a sum, so it isn't in any hour.
+    pub before: [u64; 3],
     changed: bool,
     /// Something to tell the user once.
     pub problem: Option<&'static str>,
@@ -60,7 +63,7 @@ pub fn now() -> u64 {
 
 impl Records {
     pub fn open(home: &Path) -> Records {
-        let mut r = Records { home: home.into(), key: None, traffic: BTreeMap::new(), vpns: vec![], history: BTreeMap::new(), changed: false, problem: None };
+        let mut r = Records { home: home.into(), key: None, traffic: BTreeMap::new(), vpns: vec![], history: BTreeMap::new(), before: [0; 3], changed: false, problem: None };
         let (key_file, file) = (r.key_file(), r.file());
         let locked = fs::read(&key_file).ok();
         r.key = locked.as_deref().and_then(Key::unlock);
@@ -138,15 +141,23 @@ impl Records {
         self.changed = true;
     }
 
-    /// `id` is in the list now.
-    pub fn here(&mut self, id: &str, added: u64, name: &str) {
+    /// Its counters only ever grow, so moving in twice doesn't count twice.
+    pub fn counted_before(&mut self, down: u64, up: u64) {
+        let b = self.before;
+        self.before = [b[0].max(down), b[1].max(up), now()];
+        self.changed = true;
+    }
+
+    /// `id` is in the list now. `had`: what its own counters start with, if
+    /// another app had it before.
+    pub fn here(&mut self, id: &str, added: u64, name: &str, had: (u64, u64)) {
         if self.history.len() >= MOST_ENTRIES && !self.history.contains_key(id) {
             return;
         }
         let e = self.history.entry(id.to_string()).or_default();
         if e.removed > 0 {
             // Back again: it counts from zero, we go on from before.
-            (e.down_before, e.up_before) = (e.down, e.up);
+            (e.down_before, e.up_before) = (e.down.saturating_sub(had.0), e.up.saturating_sub(had.1));
             e.removed = 0;
             e.added = added;
             self.changed = true;
@@ -210,6 +221,7 @@ impl Records {
     pub fn forget_traffic(&mut self) {
         self.traffic.clear();
         self.vpns.clear();
+        self.before = [0; 3];
         self.changed = true;
     }
 
@@ -262,6 +274,9 @@ impl Records {
             }
             s.push('\n');
         }
+        if self.before != [0; 3] {
+            let _ = writeln!(s, "b\t{}\t{}\t{}", self.before[0], self.before[1], self.before[2]);
+        }
         for (id, e) in &self.history {
             let _ = writeln!(
                 s,
@@ -281,6 +296,7 @@ impl Records {
                 "t" if f.len() == 3 + KINDS => {
                     self.traffic.insert((n(1), n(2) as u16), std::array::from_fn(|i| n(3 + i)));
                 }
+                "b" if f.len() == 4 => self.before = [n(1), n(2), n(3)],
                 "h" if f.len() == 13 => {
                     self.history.insert(
                         f[1].into(),
@@ -320,7 +336,7 @@ mod tests {
         let d = home("kept");
         let mut r = Records::open(&d);
         assert!(r.problem.is_none());
-        r.here("aa", 5, "A secret name\twith\na trap 水");
+        r.here("aa", 5, "A secret name\twith\na trap 水", (0, 0));
         r.about("aa", false, "magnet:?xt=urn:btih:aa&dn=secretname");
         r.progress("aa", 100, 50, 7, 9);
         r.add_traffic("My VPN", 1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
@@ -355,10 +371,10 @@ mod tests {
     fn added_again_goes_on_counting() {
         let d = home("again");
         let mut r = Records::open(&d);
-        r.here("a", 1, "x");
+        r.here("a", 1, "x", (0, 0));
         r.progress("a", 10, 10, 30, 2);
         r.removed("a");
-        r.here("a", 8, "x");
+        r.here("a", 8, "x", (0, 0));
         r.progress("a", 10, 4, 1, 0);
         let e = &r.history["a"];
         assert_eq!((e.down, e.up, e.finished, e.removed, e.added), (14, 31, 2, 0, 8));
@@ -367,6 +383,35 @@ mod tests {
         assert!(r.history["a"].link.is_empty());
         r.forget(&["a".into()]);
         assert!(r.history.is_empty());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn moved_in_twice_counts_once() {
+        let d = home("twice");
+        let mut r = Records::open(&d);
+        r.here("a", 1, "x", (1000, 10_000));
+        r.progress("a", 10, 1000, 12_000, 2);
+        r.removed("a");
+        // The other app knows nothing of the 2000 from here.
+        r.here("a", 1, "x", (1000, 10_000));
+        r.progress("a", 10, 1000, 10_005, 2);
+        assert_eq!((r.history["a"].down, r.history["a"].up), (1000, 12_005));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn totals_of_before_count_once() {
+        let d = home("before");
+        let mut r = Records::open(&d);
+        r.counted_before(1 << 50, 7);
+        r.counted_before(5, 9);
+        assert!(r.save());
+        let mut r = Records::open(&d);
+        assert_eq!(r.before[..2], [1 << 50, 9]);
+        assert!(r.before[2] > 0 && r.traffic.is_empty());
+        r.forget_traffic();
+        assert!(r.save() && Records::open(&d).before == [0; 3]);
         fs::remove_dir_all(d).unwrap();
     }
 

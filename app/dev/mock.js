@@ -9,7 +9,7 @@
     const size = [276e6, 790e6, 5.2e9, 12.4e9, 6.1e9, 1.3e9][i % 6], state = states[i % states.length], full = state === "sharing" || state === "done";
     const part = full ? 1 : state === "asking" ? 0 : ((i * 37) % 89 + 5) / 100, runs = state === "downloading";
     return [String(i).padStart(40, "0"), names[i % names.length] + (i >= names.length ? ` ${i}` : ""), state, state === "error" ? "The disk is full" : "", full ? 1e6 : Math.round(part * 1e6), state === "paused" || state === "queued" ? 0 : i % 23 + 1, i % 7, i % 23 + 60,
-      runs ? (i % 5 + .3) * 1.7e6 : 0, runs ? 9e4 : state === "sharing" ? 4e5 : 0, size * part, size, full ? size * .6 : 3e6, full ? -1 : i, 1765500000 - i * 9000, i % 5 === 0, false, state !== "asking", [["Films"], ["Linux"], ["Films", "For Sunday"], [], ["Linux"], ["音楽"]][i % 6], i % 7 === 3 ? [] : ["tracker.example.org", `t${i % 12}.example.net`].slice(i % 2), i % 4 > 0, i % 9 === 0, full ? 1765500000 - i * 8000 : 0];
+      runs ? (i % 5 + .3) * 1.7e6 : 0, runs ? 9e4 : state === "sharing" ? 4e5 : 0, size * part, size, full ? size * .6 : 3e6, full ? -1 : i, 1765500000 - i * 9000, i % 5 === 0, false, state !== "asking", [["Films"], ["Linux"], ["Films", "For Sunday"], [], ["Linux"], ["音楽"]][i % 6], i % 7 === 3 ? [] : ["tracker.example.org", `t${i % 12}.example.net`].slice(i % 2), i % 4 > 0, i % 9 === 0, full ? 1765500000 - i * 8000 : 0, i % 2 ? 1533700000 + i * 5e6 : 0, full ? (i % 3 ? i * 9e6 + 4000 : i * 4e5 - Date.now() / 1000) : 0];
   };
   let all = Array.from({ length: n }, (_, i) => row(i)), rev = 0, first = ask.has("first"), gone = [], notices = [];
   const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, history: true };
@@ -28,6 +28,7 @@
     { when: "2026-12-12 16:40", version: "0.1.0", place: "While downloading or sharing", what: "The download part stopped by itself.", fix: "Honryuu starts it again. If it keeps happening, copy the report and send it to whoever helps you with Honryuu.", code: 13, detail: "Windows error -1073740791", spot: "supervisor.rs 1520", times: 1 },
     { when: "2026-12-11 09:05", version: "0.1.0", place: "Saving a download", what: "A file couldn't be read or written.", fix: "Check that the disk isn't full and that no other program is using the file.", code: 41, detail: "", spot: "supervisor.rs 1210", times: 3 },
   ], report: "Honryuu 0.1.0, Windows 10.0.26300\n\n2026-12-12 16:40  Honryuu 0.1.0\nWhile downloading or sharing: The download part stopped by itself.\ncode 13, Windows error -1073740791, supervisor.rs 1520\n\n2026-12-11 09:05  Honryuu 0.1.0\nSaving a download: A file couldn't be read or written.\ncode 41, supervisor.rs 1210, 3 times\n" };
+  let steps = { at: 0, all: 1 };
   const answers = {
     problem_log: () => log, clear_problems: () => { if (ask.has("stuck")) return false; log.list = []; return true; }, record_problems: ({ on }) => { if (ask.has("stuck")) return false; log.on = on; log.list = []; return true; },
     page_problem: a => { (window.noted ||= []).push(a); },
@@ -42,12 +43,22 @@
     pick_torrents: () => ask.has("many") ? [0, 1, 2].map(i => ({ token: i, id: "n" + i, name: names[i], size: 5e8, files: files(i + 1), there: false })) : [{ token: 1, id: "new", name: "Some Series, Season 1", size: 2e9, files: files(24), there: false }],
     add: () => { all.unshift(Object.assign(row(0), { 0: String(Math.random()), 1: "Some Series, Season 1", 4: 0, 10: 0, 14: 1765600000 })); }, add_magnet: ({ link }) => { if (link.length < 30) throw "That magnet link doesn't work."; },
     label: ({ ids, label, on }) => { for (const r of all) if (ids.includes(r[0])) { r[18] = r[18].filter(l => l !== label); if (on) r[18] = [...r[18], label].sort(); } rev = 0; },
-    stats: () => ({ vpns: ["ProtonVPN", "Work VPN"], traffic }), history: () => past, add_again: ({ id }) => { past.find(p => p[0] === id)[7] = 0; },
+    stats: () => ({ vpns: ["ProtonVPN", "Work VPN"], traffic, before: ask.has("before") ? [38.4e12, 171.25e12, 1] : [0, 0, 0] }), history: () => past, add_again: ({ id }) => { past.find(p => p[0] === id)[7] = 0; },
     forget_history: ({ ids }) => { past = past.filter(p => ids.length ? !ids.includes(p[0]) : p[7] === 0); }, forget_stats: () => { traffic.length = 0; },
     forget() {}, show() {}, show_files() {}, priorities() {},
     act: ({ ids, what }) => { for (const r of all) if (ids.includes(r[0])) { if (what === "pause") { r[2] = "paused"; r[8] = r[9] = 0; } if (what === "resume") { r[2] = "downloading"; r[8] = 2e6; r[5] = 9; } } },
     remove: ({ ids }) => { gone.push(...ids); all = all.filter(r => !ids.includes(r[0])); },
     details: ({ what }) => what === "files" ? files(40) : what === "trackers" ? [["works", 88, "tracker.example.org", ""], ["fails", 0, "old.example.net", "timed out"], ["waiting", 0, "third.example.com", ""]] : Array.from({ length: 12 }, (_, i) => [i * 9e4, i * 8e4, i % 3 * 2e4, i % 2 === 0, i % 3 > 0, ["qBittorrent 5.1", "Transmission 4", ""][i % 3]]),
+    // ?old=open, nothing, database: what qBittorrent looks like. ?evil: some that can't come.
+    move_step: () => { steps.at = Math.min(steps.all, steps.at + steps.all / 12); return [Math.floor(steps.at), steps.all]; }, move_end() {},
+    move_look: async () => {
+      const state = ask.get("old") || "list", k = Number(ask.get("k") ?? 34);
+      steps = { at: 0, all: k * 2 };
+      await new Promise(ok => setTimeout(ok, state === "list" ? 2500 : 200));
+      if (state !== "list") return { state, say: "qBittorrent is still running. Close it first, also down by the clock." };
+      return { state, totals: [38.4e12, 171.25e12], list: Array.from({ length: k }, (_, i) => ({ n: i, name: names[i % names.length] + (i > 13 ? ` ${i}` : ""), folder: ["D:\\Torrents", "D:\\Torrents\\Films", "E:\\Linux"][i % 3], labels: [["Films"], ["Linux", "Keep"], []][i % 3], paused: i % 8 === 2, ppm: i % 5 === 1 ? i * 23456 + 4000 : 1e6, size: (i % 9 + 1) * 7e8, private: i === 5 || i === 21, there: i === 8, missing: i === 11, magnet: i === 16 && !(i % 2), no: i === 30 ? "Its folder isn't there. Is the drive connected?" : i === 33 ? "Its files in qBittorrent can't be read." : undefined })) };
+    },
+    move_bring: async ({ picked }) => { steps = { at: 0, all: picked.length }; await new Promise(ok => setTimeout(ok, 3000)); return picked.map(n => [n, ask.has("evil") && n % 10 === 3 ? "Windows didn't allow Honryuu to use its folder." : null]); },
     settings: () => ({ ...conf }), set: ({ name, value }) => { conf[name] = value; },
   };
   window.__TAURI__ = {

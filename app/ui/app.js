@@ -41,6 +41,15 @@ function bytes(n) {
   return `${v >= 100 || i === 0 ? Math.round(v) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${u[i]}`;
 }
 const speed = n => bytes(n) + "/s";
+/** For times that can be years: "3 years 41 days". */
+function longTime(s) {
+  const n = (x, one) => `${x.toLocaleString()} ${one}${x === 1 ? "" : "s"}`, d = Math.floor(s / 86400), y = Math.floor(d / 365);
+  if (!(s >= 60)) return "–";
+  if (y) return n(y, "year") + (d % 365 ? ` ${n(d % 365, "day")}` : "");
+  const hours = Math.floor(s / 3600);
+  if (d) return n(d, "day") + (hours % 24 ? ` ${n(hours % 24, "hour")}` : "");
+  return hours ? n(hours, "hour") : n(Math.floor(s / 60), "minute");
+}
 function duration(s) {
   if (!Number.isFinite(s) || s > 8640000) return "";
   if (s < 60) return "under a minute";
@@ -56,7 +65,7 @@ const percent = ppm => ppm >= 1e6 ? "100" : (Math.min(999, Math.floor(ppm / 1000
 
 // ---------- state ----------
 
-const FIELDS = ["id", "name", "state", "error", "ppm", "people", "seeds", "known", "down", "up", "done", "size", "uploaded", "place", "added", "inOrder", "forced", "hasFiles", "labels", "hosts", "trackerOk", "private", "finished"];
+const FIELDS = ["id", "name", "state", "error", "ppm", "people", "seeds", "known", "down", "up", "done", "size", "uploaded", "place", "added", "inOrder", "forced", "hasFiles", "labels", "hosts", "trackerOk", "private", "finished", "created", "sharedFor"];
 const rows = new Map();
 let shown = [];
 let picked = new Set(), anchor = null, cursor = null;
@@ -188,6 +197,7 @@ function arrange() {
   $("empty").hidden = !none;
   if (none) {
     text($("e-title"), !rows.size ? "The river is clear" : q.length ? "Nothing found" : "Nothing here right now");
+    $("e-move").hidden = rows.size > 0;
     text($("e-text"), !rows.size ? "Drop a torrent file anywhere on this window, or paste a magnet link with Ctrl+V." : q.length ? "No torrent has that in its name." : "");
   }
   redraw();
@@ -559,7 +569,7 @@ function openPage() {
 }
 function buildAbout() {
   const id = sideId, dl = h("dl"), v = {};
-  for (const [k, n] of [["state", "State"], ["done", "Downloaded"], ["left", "Time left"], ["shared", "Shared"], ["people", "Connected"], ["known", "Seen so far"], ["place", "In the queue"], ["kind", "Kind"], ["added", "Added"]]) {
+  for (const [k, n] of [["state", "State"], ["done", "Downloaded"], ["left", "Time left"], ["shared", "Shared"], ["time", "Shared for"], ["people", "Connected"], ["known", "Seen so far"], ["place", "In the queue"], ["kind", "Kind"], ["added", "Added"], ["finished", "Finished"], ["made", "Torrent made"]]) {
     v[k] = h("dd");
     dl.append(h("dt", {}, n), v[k]);
   }
@@ -583,12 +593,20 @@ function sideNow() {
   text(a.v.state, r.state === "error" && r.error ? r.error : STATES[r.state] || "");
   text(a.v.done, r.hasFiles ? `${bytes(r.done)} of ${bytes(r.size)}` : "Not known yet");
   text(a.v.left, r.state === "downloading" && r.calm > 1024 ? duration((r.size - r.done) / r.calm) || "Very long" : "–");
-  text(a.v.shared, bytes(r.uploaded) + (r.done > 0 ? ` (${(r.uploaded / r.done * 100).toFixed(0)}%)` : ""));
+  text(a.v.shared, bytes(r.uploaded) + (r.done > 0 ? ` (${r.uploaded >= 10 * r.done ? `${(r.uploaded / r.done).toLocaleString([], { maximumFractionDigits: 2 })} times` : `${(r.uploaded / r.done * 100).toFixed(0)}%`})` : ""));
   text(a.v.people, r.people ? `${people(r.people)}, ${r.seeds} with everything` : "Nobody");
   text(a.v.known, people(r.known));
   text(a.v.place, r.place >= 0 ? `Number ${r.place + 1}` + (r.forced ? ", started past it" : "") : "–");
   text(a.v.kind, !r.hasFiles ? "Not known yet" : r.private ? "Private" : "Open to everyone");
-  text(a.v.added, r.added ? new Date(r.added * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "–");
+  a.v.shared.title = `${r.uploaded.toLocaleString()} bytes`;
+  const day = (e, t) => {
+    text(e, t ? new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "–");
+    e.hidden = e.previousElementSibling.hidden = !t;
+  };
+  text(a.v.time, longTime(r.sharedFor < 0 ? Date.now() / 1000 + r.sharedFor : r.sharedFor));
+  day(a.v.added, r.added);
+  day(a.v.finished, r.finished);
+  day(a.v.made, r.created);
 }
 async function sidePoll() {
   const id = sideId, what = page, mine = ++asked;
@@ -781,6 +799,8 @@ async function settings() {
       set("Sharing at the same time", null, field(c, "active_seeds", { max: 200 })),
       set("Stop sharing after", "Of the torrent's own size. 100% gives back as much as you took, 0 never stops.", field(c, "stop_percent", { max: 1000000 }), "%"),
       set("Or after", "0 never stops.", field(c, "stop_minutes", { max: 100000, times: 60 }), "hours"),
+      h("h3", {}, "From another app"),
+      set("Move in from qBittorrent", "With folders, progress and labels. You choose which.", h("button.plain", { onclick: () => { close(); moveIn(); } }, "Look")),
       h("h3", {}, "Records"),
       set("Keep a history", "Every torrent you add is remembered, encrypted, until you clear it.", flip(c, "history")),
       h("h3", {}, "Finding people"),
@@ -883,6 +903,7 @@ function open() {
 }
 
 $("b-add").addEventListener("click", pickTorrents);
+$("e-move").addEventListener("click", moveIn);
 $("b-set").addEventListener("click", settings);
 $("b-slow").addEventListener("click", turtle);
 $("light").addEventListener("click", lightCard);

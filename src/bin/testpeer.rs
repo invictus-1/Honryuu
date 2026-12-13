@@ -10,6 +10,8 @@
 //!   honryuu-testpeer make-data <file> <MB>
 //!   honryuu-testpeer make-torrent <file or folder> <out.torrent>
 //!   honryuu-testpeer run <state folder> <endpoint file> [upload KB/s]
+//!   honryuu-testpeer move-check <folder of make-old.py>
+//!       moves the made-up torrents in and lets them finish, on this PC only.
 //!   honryuu-testpeer cycles <log file> <awake seconds> <sleep seconds>...
 //!       put the PC to sleep and wake it again, once per <sleep seconds> given.
 //!       Needs wake timers allowed in the power plan. Waits until nobody has
@@ -45,6 +47,67 @@ fn torrents_in(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Both sides on this PC, over 127.0.0.1: does everything go on where the old
+/// app stopped, under the right names, and only fetches what's missing?
+fn move_check(old: &Path) -> Result<(), String> {
+    let quiet = "enable_upnp=false\nenable_natpmp=false\nenable_lsd=false\nenable_dht=false\nenable_outgoing_utp=false\nenable_incoming_utp=false\nallow_multiple_connections_per_ip=true\nalert_mask=-1\n";
+    let there = Session::new(&format!("listen_interfaces=127.0.0.1:0\n{quiet}"))?;
+    let here = Session::new(&format!("listen_interfaces=\n{quiet}"))?;
+    for t in torrents_in(&old.join("peer\\seed")) {
+        there.add(&fs::read(&t).map_err(|e| e.to_string())?, None, &old.join("peer\\seed-data").to_string_lossy(), 2, &[], "")?;
+    }
+    let mut port = 0;
+    while port == 0 {
+        for e in there.poll(500) {
+            if let ("listen_ok", Some(p)) = (e.kind.as_str(), e.text.strip_prefix("tcp 127.0.0.1 ")) {
+                port = p.parse().unwrap_or(0);
+            }
+        }
+    }
+    let honryuu::moving::Found::List(list) = honryuu::moving::look(&old.join("qBittorrent"), |_, _| {}) else { return Err("nothing found".into()) };
+    let mut mine = HashMap::new();
+    let tops = honryuu::moving::tops(list.iter().flatten());
+    for o in list.into_iter().filter_map(Result::ok).filter(|o| !o.torrent.is_empty() && honryuu::moving::places(o, &tops).is_ok()) {
+        let mut names = o.names.clone();
+        honryuu::moving::really_there(&o.prefs.folder, &mut names);
+        match here.add(&o.torrent, Some(&o.resume), &o.prefs.folder.to_string_lossy(), 2, &o.prefs.prio, &names.join("\n")) {
+            Ok(id) => drop(mine.insert(id, (o, None::<i64>, 0i64, false))),
+            Err(e) => println!("{}: not taken: {e}", o.called),
+        }
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(40) {
+        here.report();
+        there.poll(10);
+        for e in here.poll(300) {
+            let f: Vec<&str> = e.text.split(' ').collect();
+            let Some((o, first, last, done)) = mine.get_mut(f[0]) else { continue };
+            match e.kind.as_str() {
+                "torrent" if f.len() > 18 => {
+                    let got = f[18].parse().unwrap_or(0);
+                    if first.is_none() {
+                        println!("{}: was {} ppm, starts with {} ppm, state {}", o.called, o.ppm, f[2], f[1]);
+                        *first = Some(got);
+                        here.connect_peer(f[0], "127.0.0.1", port);
+                    }
+                    *last = got;
+                }
+                "finished" => {
+                    *done = true;
+                    here.command(f[0], "name", 0);
+                }
+                "torrent_error" | "file_error" | "tracker_error" => println!("{}: {}", o.called, e.kind),
+                _ => {}
+            }
+        }
+    }
+    for (id, (o, first, last, done)) in &mine {
+        let files: Vec<String> = here.details(id, "files").into_iter().filter_map(|e| e.blob).map(|b| String::from_utf8_lossy(&b).replace('\n', " / ")).collect();
+        println!("{}: done {done}, fetched {} pieces, files {}", o.called, (last - first.unwrap_or(0)) as f64 / 262144.0, files.join(""));
+    }
+    Ok(())
+}
+
 fn log_line(state: &Path, msg: &str) {
     let l = format!("{} {msg}", honryuu::log::stamp());
     println!("{l}");
@@ -68,7 +131,7 @@ fn run(state: &Path, endpoint_file: &Path, rate_kb: u64) -> Result<(), String> {
     let seed_data = state.join("seed-data");
     for t in torrents_in(&state.join("seed")) {
         let b = fs::read(&t).map_err(|e| e.to_string())?;
-        let id = ses.add(&b, None, &seed_data.to_string_lossy(), 2, &[])?;
+        let id = ses.add(&b, None, &seed_data.to_string_lossy(), 2, &[], "")?;
         log_line(state, &format!("sharing {} ({})", &id[..8], t.file_name().unwrap().to_string_lossy()));
     }
     let fetch: Vec<(PathBuf, Vec<u8>)> = torrents_in(&state.join("fetch"))
@@ -81,7 +144,7 @@ fn run(state: &Path, endpoint_file: &Path, rate_kb: u64) -> Result<(), String> {
         let dir = state.join("fetch-data").join(format!("round-{round}"));
         let _ = fs::create_dir_all(&dir);
         for (_, b) in &fetch {
-            if let Ok(id) = ses.add(b, None, &dir.to_string_lossy(), 2, &[]) {
+            if let Ok(id) = ses.add(b, None, &dir.to_string_lossy(), 2, &[], "") {
                 fetch_ids.insert(id, (round, Instant::now()));
             }
         }
@@ -309,6 +372,7 @@ fn main() {
             let v: Vec<u64> = args[2..].iter().map(|x| x.parse().unwrap_or(0)).collect();
             cycles(&args[1], v[0], &v[1..])
         }
+        Some("move-check") if args.len() == 2 => move_check(Path::new(&args[1])),
         Some("run") if args.len() >= 3 => run(Path::new(&args[1]), Path::new(&args[2]), args.get(3).and_then(|x| x.parse().ok()).unwrap_or(0)),
         _ => Err("usage: honryuu-testpeer make-data <file> <MB> | make-torrent <path> <out.torrent> | run <state> <endpoint file> [KB/s]".into()),
     };

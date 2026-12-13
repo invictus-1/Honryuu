@@ -22,6 +22,7 @@ extern "C" {
         flags: u32,
         prio: *const u8,
         prio_len: usize,
+        names: *const c_char,
         id_out: *mut c_char,
         err: *mut c_char,
         errlen: usize,
@@ -181,15 +182,16 @@ impl Session {
         }
     }
 
-    pub fn add(&self, torrent: &[u8], resume: Option<&[u8]>, save_path: &str, flags: u32, prio: &[u8]) -> Result<String, String> {
+    pub fn add(&self, torrent: &[u8], resume: Option<&[u8]>, save_path: &str, flags: u32, prio: &[u8], names: &str) -> Result<String, String> {
         let sp = cstr(save_path)?;
+        let nm = cstr(names)?;
         let mut id = [0u8; 80];
         let mut err = [0u8; 512];
         let (rp, rl) = resume.map_or((std::ptr::null(), 0), |r| (r.as_ptr(), r.len()));
         let pp = if prio.is_empty() { std::ptr::null() } else { prio.as_ptr() };
         let r = unsafe {
             hr_add_torrent(
-                self.0, torrent.as_ptr(), torrent.len(), rp, rl, sp.as_ptr(), flags, pp, prio.len(),
+                self.0, torrent.as_ptr(), torrent.len(), rp, rl, sp.as_ptr(), flags, pp, prio.len(), nm.as_ptr(),
                 id.as_mut_ptr() as _, err.as_mut_ptr() as _, err.len(),
             )
         };

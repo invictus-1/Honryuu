@@ -62,13 +62,15 @@ async function showStats(again) {
   const now = new Date(), first = hours.length ? new Date(hours[0][0]) : null;
   const sum = (from, to) => hours.reduce((a, [h, , t]) => h >= from && h < to ? plus(a, t) : a, zeros());
   const since = { hour: Math.floor(now / HOUR) * HOUR, today: +day0(now), week: +spans("week")[0][0], month: +spans("month")[0][0], year: +spans("year")[0][0], all: 0 };
+  // What the app they came from had counted. No hour is known for it.
+  const [d0, u0] = s.before || [0, 0], moved = d0 + u0 > 0;
   const amounts = (d, u) => [h("span.amount.d", {}, h("i.key.d"), bytes(d)), h("span.amount.u", {}, h("i.key.u"), bytes(u))];
   const tiles = h("div.tiles", { role: "radiogroup", "aria-label": "Time" }, RANGES.map(([id, name]) => h("button.tile", {
     role: "radio", "aria-checked": String(range === id), onclick: () => { range = id; localStorage.setItem("range", id); showStats(); },
-  }, h("b", {}, name), amounts(...total(sum(since[id], Infinity))))));
+  }, h("b", {}, name), amounts(...total(sum(since[id], Infinity)).map((n, i) => n + (id === "all" ? [d0, u0][i] : 0))))));
 
   const cols = spans(range, first), from = +cols[0][0], end = +cols.at(-1)[1];
-  const per = cols.map(([a, b]) => total(sum(+a, +b))), all = sum(from, end), [down, up] = total(all);
+  const per = cols.map(([a, b]) => total(sum(+a, +b))), all = sum(from, end), [down, up] = total(all).map((n, i) => n + (range === "all" ? [d0, u0][i] : 0));
   const byVpn = s.vpns.map((name, i) => [name, hours.reduce((a, [h, v, t]) => v === i && h >= from && h < end ? plus(a, t) : a, zeros())]).map(([n, t]) => [n, null, ...total(t)]);
   const kinds = [
     ["TCP", "The classic connection", all[0], all[1]],
@@ -86,12 +88,13 @@ async function showStats(again) {
   const days = new Map();
   for (const [h, , t] of hours) { const k = +day0(new Date(h)); days.set(k, (days.get(k) || 0) + total(t)[0]); }
   const best = [...days].sort((a, b) => b[1] - a[1])[0];
+  const earlier = range === "all" && moved && h("p.earlier", {}, h("b", {}, "From qBittorrent"), ...amounts(d0, u0), h("span", {}, "Counted before the move, so it isn't in the chart."));
   const done = hist.filter(x => x[6] * 1000 >= from && x[6] * 1000 < end).length;
   const fact = (v, n) => h("div.fact", {}, h("b", {}, v), h("span", {}, n));
-  const facts = h("div.facts", {}, fact(down ? `${Math.round(up / down * 100)}%` : "–", "given back"), fact(done.toLocaleString(), done === 1 ? "torrent finished" : "torrents finished"), fact(bytes(all[8]), "of it were files you got"),
+  const facts = h("div.facts", {}, fact(down ? `${Math.round(up / down * 100)}%` : "–", "given back"), fact(done.toLocaleString(), done === 1 ? "torrent finished" : "torrents finished"), fact(bytes(all[8]), earlier ? "were files you got, since the move" : "of it were files you got"),
     best && best[1] > 0 && fact(bytes(best[1]), `on the busiest day, ${new Date(best[0]).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}`));
 
-  box.replaceChildren(h("h2", {}, "Statistics"), tiles, chart(RANGES.find(r => r[0] === range)[2], cols, per, !again), facts, h("div.splits", {}, split("By connection", kinds), split("By VPN", byVpn)),
+  box.replaceChildren(h("h2", {}, "Statistics"), tiles, chart(RANGES.find(r => r[0] === range)[2], cols, per, !again), earlier || "", facts, h("div.splits", {}, split("By connection", kinds), split("By VPN", byVpn)),
     h("footer.small", {}, h("span", {}, "Counted on this PC, kept encrypted, sent to nobody."), h("button.link", { onclick: askForgetStats }, "Start counting from zero")));
   box.scrollTop = at;
 }
@@ -127,7 +130,7 @@ function chart(title, cols, per, grow) {
 }
 function askForgetStats() {
   box(close => [
-    h("h2", {}, "Start counting from zero?"), h("p", {}, "All statistics so far are deleted. This can't be undone. Your history and torrents stay."),
+    h("h2", {}, "Start counting from zero?"), h("p", {}, "All statistics so far are deleted, with the totals from qBittorrent if you brought them. This can't be undone. Your history and torrents stay."),
     h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Keep them"), h("button.bad", { onclick: () => { close(); invoke("forget_stats").then(() => showStats()).catch(bad); } }, "Delete")),
   ]);
 }

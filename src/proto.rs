@@ -22,7 +22,8 @@ pub enum ToWorker {
     /// libtorrent settings, "name=value" lines. The first one starts libtorrent.
     Settings(String),
     /// token: comes back with the answer. flags: the HR_ flags of wall.h.
-    Add { token: u32, torrent: Vec<u8>, resume: Option<Vec<u8>>, save_path: String, flags: u32, prio: Vec<u8> },
+    /// names: one line per file, empty = its own name. All empty = "".
+    Add { token: u32, torrent: Vec<u8>, resume: Option<Vec<u8>>, save_path: String, flags: u32, prio: Vec<u8>, names: String },
     AddMagnet { token: u32, uri: String, save_path: String, flags: u32 },
     /// Look into a .torrent without adding it.
     Inspect { token: u32, torrent: Vec<u8> },
@@ -51,12 +52,13 @@ impl ToWorker {
             ToWorker::Names(None) => "names -".into(),
             ToWorker::Names(Some((s, l, i))) => format!("names {s} {l} {i}"),
             ToWorker::Settings(s) => format!("settings {}", hex::encode(s.as_bytes())),
-            ToWorker::Add { token, torrent, resume, save_path, flags, prio } => format!(
-                "add {token} {} {} {} {flags} {}",
+            ToWorker::Add { token, torrent, resume, save_path, flags, prio, names } => format!(
+                "add {token} {} {} {} {flags} {} {}",
                 hex::encode(torrent),
                 resume.as_ref().map(|r| hex::encode(r)).unwrap_or_else(|| "-".into()),
                 hex::encode(save_path.as_bytes()),
-                some(prio)
+                some(prio),
+                some(names.as_bytes())
             ),
             ToWorker::AddMagnet { token, uri, save_path, flags } => {
                 format!("add_magnet {token} {} {} {flags}", hex::encode(uri.as_bytes()), hex::encode(save_path.as_bytes()))
@@ -94,7 +96,7 @@ impl ToWorker {
                 let r = it.next()?;
                 let resume = if r == "-" { None } else { Some(hex::decode(r)?) };
                 let save_path = hex::decode_str(it.next()?)?;
-                ToWorker::Add { token, torrent, resume, save_path, flags: it.next()?.parse().ok()?, prio: unsome(it.next()?)? }
+                ToWorker::Add { token, torrent, resume, save_path, flags: it.next()?.parse().ok()?, prio: unsome(it.next()?)?, names: String::from_utf8(unsome(it.next()?)?).ok()? }
             }
             "add_magnet" => ToWorker::AddMagnet {
                 token: it.next()?.parse().ok()?,
@@ -251,10 +253,10 @@ mod tests {
     use super::*;
     #[test]
     fn round_trip() {
-        let m = ToWorker::Add { token: 7, torrent: vec![1, 2, 3], resume: None, save_path: "C:\\x y".into(), flags: 5, prio: vec![4, 0] };
+        let m = ToWorker::Add { token: 7, torrent: vec![1, 2, 3], resume: None, save_path: "C:\\x y".into(), flags: 5, prio: vec![4, 0], names: "\nb 水".into() };
         match ToWorker::decode(&m.encode()).unwrap() {
-            ToWorker::Add { token, torrent, resume, save_path, flags, prio } => {
-                assert_eq!((token, flags, prio), (7, 5, vec![4, 0]));
+            ToWorker::Add { token, torrent, resume, save_path, flags, prio, names } => {
+                assert_eq!((token, flags, prio, names.as_str()), (7, 5, vec![4, 0], "\nb 水"));
                 assert_eq!(torrent, vec![1, 2, 3]);
                 assert!(resume.is_none());
                 assert_eq!(save_path, "C:\\x y");

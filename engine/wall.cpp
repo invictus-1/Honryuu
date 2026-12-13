@@ -86,6 +86,20 @@ lt::torrent_flags_t flags_of(unsigned f)
 	return r;
 }
 
+// libtorrent cleans the names in a torrent, but takes new ones as they are.
+bool stays_below(std::string const& name)
+{
+	if (name.find_first_of(":/") != std::string::npos) return false;
+	std::istringstream in(name + "\\");
+	std::string part;
+	while (std::getline(in, part, '\\'))
+		if (part.empty() || part == "." || part == "..") return false;
+	return true;
+}
+
+// qBittorrent's ending for files that aren't complete yet.
+std::string const unfinished = ".!qB";
+
 constexpr lt::torrent_flags_t our_flags = lt::torrent_flags::paused
 	| lt::torrent_flags::auto_managed | lt::torrent_flags::sequential_download;
 
@@ -103,7 +117,7 @@ std::string status_line(lt::torrent_status const& st)
 		+ n(bool(st.flags & lt::torrent_flags::auto_managed) ? 1 : 0)
 		+ n(bool(st.flags & lt::torrent_flags::sequential_download) ? 1 : 0)
 		+ n(st.has_metadata ? 1 : 0)
-		+ n(static_cast<std::int64_t>(st.seeding_duration.count()))
+		+ n(static_cast<std::int64_t>(st.finished_duration.count()))
 		+ n(st.list_peers) + n(st.all_time_download)
 		+ n(st.current_tracker.empty() ? 0 : 1);
 }
@@ -365,7 +379,7 @@ int hr_apply_settings(hr_session* s, const char* settings, char* err, size_t err
 int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
 	const uint8_t* resume, size_t resume_len, const char* save_path,
 	unsigned flags, const uint8_t* prio, size_t prio_len,
-	char* id_out, char* err, size_t errlen)
+	const char* names, char* id_out, char* err, size_t errlen)
 {
 	try {
 		lt::error_code ec;
@@ -378,7 +392,16 @@ int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
 			lt::error_code rec;
 			lt::add_torrent_params r = lt::read_resume_data(
 				{reinterpret_cast<char const*>(resume), static_cast<std::ptrdiff_t>(resume_len)}, rec, limits());
-			if (!rec && r.info_hashes == t.ti->info_hashes()) {
+			// An older libtorrent only knew one of the two ids a torrent can have.
+			lt::info_hash_t const has = r.info_hashes, want = t.ti->info_hashes();
+			if (!rec && (has.has_v1() || has.has_v2()) && (!has.has_v1() || has.v1 == want.v1)
+				&& (!has.has_v2() || has.v2 == want.v2)) {
+				if (r.merkle_trees.empty()) {
+					r.merkle_trees = t.merkle_trees;
+					r.merkle_tree_mask = t.merkle_tree_mask;
+					r.verified_leaf_hashes = t.verified_leaf_hashes;
+				}
+				r.info_hashes = want;
 				// Keep only the progress from the resume data. Where files go,
 				// which torrent it is, and whom to contact always come from us.
 				p = std::move(r);
@@ -393,6 +416,15 @@ int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
 				p.renamed_files.clear();
 				p.peers.clear();
 				p.banned_peers.clear();
+				// What another app may have set: a place for half files, limits of
+				// its own, pieces chosen one by one (the files are what counts).
+				p.name = t.name;
+				p.part_file_dir.clear();
+				p.piece_priorities.clear();
+				p.upload_limit = t.upload_limit;
+				p.download_limit = t.download_limit;
+				p.max_connections = t.max_connections;
+				p.max_uploads = t.max_uploads;
 			}
 		}
 		p.save_path = save_path;
@@ -402,6 +434,16 @@ int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
 			p.file_priorities.clear();
 			for (size_t i = 0; i < prio_len; ++i)
 				p.file_priorities.push_back(lt::download_priority_t(prio[i] > 7 ? 7 : prio[i]));
+		}
+
+		if (names != nullptr && names[0] != 0) {
+			std::istringstream in(names);
+			std::string line;
+			for (int i = 0; i < t.ti->num_files() && std::getline(in, line); ++i) {
+				if (line.empty()) continue;
+				if (!stays_below(line)) { set_err(err, errlen, "bad file name"); return -1; }
+				p.renamed_files[lt::file_index_t(i)] = line;
+			}
 		}
 
 		lt::torrent_handle h = s->ses.add_torrent(std::move(p), ec);
@@ -591,6 +633,7 @@ int hr_details(hr_session* s, const char* id, const char* what, hr_event_fn fn, 
 			auto const ti = h.torrent_file();
 			if (ti) {
 				auto const& fs = ti->layout();
+				auto const named = h.get_renamed_files();
 				auto const done = h.file_progress(lt::torrent_handle::piece_granularity);
 				auto const prio = h.get_file_priorities();
 				for (auto const i : fs.file_range()) {
@@ -598,7 +641,7 @@ int hr_details(hr_session* s, const char* id, const char* what, hr_event_fn fn, 
 					out += std::to_string(fs.pad_file_at(i) ? -1 : fs.file_size(i))
 						+ " " + std::to_string(n < done.size() ? done[n] : 0)
 						+ " " + std::to_string(n < prio.size() ? static_cast<int>(static_cast<std::uint8_t>(prio[n])) : 4)
-						+ " " + one_line(fs.file_path(i)) + "\n";
+						+ " " + one_line(named.file_path(fs, i)) + "\n";
 				}
 			}
 		}
@@ -672,6 +715,19 @@ int hr_command(hr_session* s, const char* id, const char* what, unsigned arg)
 		else if (w == "down") h.queue_position_down();
 		else if (w == "bottom") h.queue_position_bottom();
 		else if (w == "ask") { h.force_reannounce(); h.force_dht_announce(); }
+		else if (w == "name") {
+			auto const ti = h.torrent_file();
+			if (!ti) return -1;
+			auto const named = h.get_renamed_files();
+			auto const done = h.file_progress(lt::torrent_handle::piece_granularity);
+			for (auto const i : ti->layout().file_range()) {
+				std::string const name = named.file_path(ti->layout(), i);
+				size_t const n = static_cast<size_t>(static_cast<int>(i));
+				if (name.size() > unfinished.size() && n < done.size() && done[n] == ti->layout().file_size(i)
+					&& name.compare(name.size() - unfinished.size(), unfinished.size(), unfinished) == 0)
+					h.rename_file(i, name.substr(0, name.size() - unfinished.size()));
+			}
+		}
 		else if (w == "torrent") h.save_resume_data(lt::torrent_handle::save_info_dict);
 		else return -1;
 		return 0;

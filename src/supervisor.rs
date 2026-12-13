@@ -17,12 +17,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::rand;
 use crate::adapters::{self, Adapter};
 use crate::config::Config;
 use crate::log;
+use crate::moving;
 use crate::natpmp::{self, Proto};
 use crate::problem_list::Problem;
 use crate::problems::{note, Detail};
@@ -104,6 +105,7 @@ mod at {
     pub const PLACE: usize = 10;
     pub const PAUSED: usize = 11;
     pub const META: usize = 14;
+    /// Seconds since it had everything that was wanted, pauses left out.
     pub const SHARED_FOR: usize = 15;
     pub const KNOWN: usize = 16;
     pub const TOTAL_DOWN: usize = 17;
@@ -121,6 +123,8 @@ struct TorrentInfo {
     n: [i64; at::COUNT],
     /// The worker has told us about it at least once.
     seen: bool,
+    /// When it did so last: quiet ones aren't told about again.
+    told: Option<Instant>,
     private: bool,
     hosts: Vec<String>,
 }
@@ -153,6 +157,16 @@ impl TorrentInfo {
         }
     }
 
+    fn counting(&self) -> bool {
+        self.complete() && self.n[at::PAUSED] == 0 && !self.prefs.paused
+    }
+
+    /// Seconds, also right for one that has been quiet for a while.
+    fn shared_for(&self) -> i64 {
+        let since = if self.counting() { self.told.map_or(0, |t| t.elapsed().as_secs() as i64) } else { 0 };
+        self.n[at::SHARED_FOR].clamp(0, u32::MAX as i64) + since
+    }
+
     fn row(&self) -> Row {
         let n = &self.n;
         let name = if self.name.is_empty() { self.file.file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { self.name.clone() };
@@ -181,6 +195,8 @@ impl TorrentInfo {
             tracker_ok: n[at::TRACKER_OK] == 1,
             private: self.private,
             finished: self.prefs.finished,
+            created: self.prefs.created,
+            shared_for: if self.counting() { self.shared_for() - crate::unix_now() as i64 } else { self.shared_for() },
         }
     }
 }
@@ -200,10 +216,6 @@ struct Ask {
     to: Asker,
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
 fn local_day_minute() -> (u32, u32) {
     let t = unsafe {
         let mut t = std::mem::zeroed();
@@ -211,6 +223,26 @@ fn local_day_minute() -> (u32, u32) {
         t
     };
     (t.wDayOfWeek as u32, t.wHour as u32 * 60 + t.wMinute as u32)
+}
+
+/// The answer while the download part is (again) starting.
+pub const NOT_YET: &str = "The download part isn't running yet. Try again in a moment.";
+
+/// Lets the box use more folders or files, for torrents that moved in. The
+/// caller has checked them. Written down first, so it can be taken back one day.
+pub fn grant_more(home: &Path, places: &[PathBuf]) -> Result<(), String> {
+    let list = home.join("box-folders.txt");
+    let mut text = fs::read_to_string(&list).unwrap_or_default();
+    let known: HashSet<String> = text.lines().map(str::to_lowercase).collect();
+    let new: Vec<_> = places.iter().map(|p| p.to_string_lossy()).filter(|p| !known.contains(&p.to_lowercase())).collect();
+    if !new.is_empty() {
+        new.iter().for_each(|p| text += &format!("{p}\n"));
+        if !store::write_whole(&list, text.as_bytes()) {
+            return Err("can't write the list of folders".into());
+        }
+    }
+    let sid = ContainerSid::get()?;
+    places.iter().try_for_each(|p| sandbox::grant(p, &sid, sandbox::Access::Modify))
 }
 
 /// Lets the box use its own program folder and the download folder.
@@ -543,6 +575,8 @@ impl Supervisor {
     }
 
     fn start_worker(&mut self) -> Result<(), String> {
+        // Nothing is shared without one, so that time doesn't count.
+        self.torrents.values_mut().for_each(|t| t.told = None);
         self.forget_questions();
         self.counted = (Instant::now(), [0; 10]);
         // Never more than 5 starts in 10 minutes.
@@ -678,7 +712,27 @@ impl Supervisor {
             ToWorker::AddMagnet { token, uri, save_path, flags }
         } else {
             let resume = fs::read(f.with_extension("resume")).ok().filter(|r| r.len() <= 32 * 1024 * 1024);
-            ToWorker::Add { token, torrent: bytes, resume, save_path, flags, prio: prefs.prio }
+            let names = f.with_extension("names");
+            let names = match fs::read_to_string(&names) {
+                Ok(text) => {
+                    let mut now: Vec<String> = text.split('\n').map(String::from).collect();
+                    if prefs.finished > 0 {
+                        moving::really_there(&prefs.folder, &mut now);
+                    }
+                    let now = now.join("\n");
+                    if now != text {
+                        self.writer.put(names, Some(now.clone().into_bytes()));
+                    }
+                    now
+                }
+                Err(_) => String::new(),
+            };
+            // It goes over as one line, two letters for each byte.
+            let long = bytes.len() + resume.as_ref().map_or(0, Vec::len) + names.len() + prefs.prio.len() + save_path.len();
+            if long * 2 + 1024 > MAX_LINE {
+                return Err("It's too big for Honryuu.".into());
+            }
+            ToWorker::Add { token, torrent: bytes, resume, save_path, flags, prio: prefs.prio, names }
         };
         self.adding.insert(token, (f, reply));
         self.send(m);
@@ -688,7 +742,7 @@ impl Supervisor {
     fn prefs_of(&self, f: &Path) -> Prefs {
         let mut p = Prefs::load(f).unwrap_or_default();
         if p.added == 0 {
-            p.added = now_unix();
+            p.added = crate::unix_now();
         }
         if p.folder.as_os_str().is_empty() {
             p.folder = self.cfg.download_dir.clone();
@@ -699,7 +753,7 @@ impl Supervisor {
     /// Our own files about a torrent (never what it downloaded).
     fn drop_files(&mut self, file: &Path) {
         self.added_files.remove(file);
-        for ext in ["torrent", "magnet", "resume", "conf"] {
+        for ext in ["torrent", "magnet", "resume", "conf", "names"] {
             self.writer.put(file.with_extension(ext), None);
         }
     }
@@ -749,6 +803,10 @@ impl Supervisor {
         match c {
             Command::Quit => {}
             Command::Inspect { torrent, reply } => {
+                if self.worker.is_none() {
+                    let _ = reply.send(Err(NOT_YET.into()));
+                    return;
+                }
                 self.token = self.token.wrapping_add(1);
                 self.inspecting.insert(self.token, reply);
                 self.send(ToWorker::Inspect { token: self.token, torrent });
@@ -759,16 +817,16 @@ impl Supervisor {
                     Source::Torrent(b) => (file.with_extension("torrent"), b),
                     Source::Magnet(m) => (file.with_extension("magnet"), m.into_bytes()),
                 };
-                let prefs = Prefs { added: now_unix(), folder: self.cfg.download_dir.clone(), paused, in_order, prio, ..Prefs::default() };
-                if self.worker.is_none() {
-                    let _ = reply.send(Err("The download part isn't running yet. Try again in a moment.".into()));
-                } else if !prefs.save(&file) || !store::write_whole(&file, &bytes) {
-                    self.drop_files(&file);
-                    tell(Problem::ProgressSave, Detail::None);
-                    let _ = reply.send(Err("Couldn't save it. Is the disk full?".into()));
-                } else if let Err(e) = self.add_file(file.clone(), Some(reply.clone())) {
-                    self.drop_files(&file);
-                    let _ = reply.send(Err(e));
+                let prefs = Prefs { added: crate::unix_now(), folder: self.cfg.download_dir.clone(), paused, in_order, prio, ..Prefs::default() };
+                self.take_in(&file, &bytes, &prefs, &[], reply);
+            }
+            Command::Bring { torrent, magnet, resume, names, prefs, reply } => {
+                let file = self.torrents_dir().join(rand::name());
+                if torrent.is_empty() {
+                    self.take_in(&file.with_extension("magnet"), magnet.as_bytes(), &prefs, &[], reply);
+                } else {
+                    let names = if names.is_empty() { Vec::new() } else { names.join("\n").into_bytes() };
+                    self.take_in(&file.with_extension("torrent"), &torrent, &prefs, &[("resume", resume), ("names", names)], reply);
                 }
             }
             Command::Act { ids, act } => {
@@ -832,6 +890,24 @@ impl Supervisor {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Writes down a new torrent and gives it to the worker. The .torrent comes
+    /// last: without it the others don't count.
+    fn take_in(&mut self, file: &Path, bytes: &[u8], prefs: &Prefs, more: &[(&str, Vec<u8>)], reply: Reply<String>) {
+        if self.worker.is_none() {
+            let _ = reply.send(Err(NOT_YET.into()));
+            return;
+        }
+        let saved = more.iter().filter(|(_, b)| !b.is_empty()).all(|(ext, b)| store::write_whole(&file.with_extension(ext), b));
+        if !saved || !prefs.save(file) || !store::write_whole(file, bytes) {
+            self.drop_files(file);
+            tell(Problem::ProgressSave, Detail::None);
+            let _ = reply.send(Err("Couldn't save it. Is the disk full?".into()));
+        } else if let Err(e) = self.add_file(file.into(), Some(reply.clone())) {
+            self.drop_files(file);
+            let _ = reply.send(Err(e));
         }
     }
 
@@ -1012,7 +1088,7 @@ impl Supervisor {
             .filter(|(_, t)| t.complete() && !t.prefs.paused && !t.prefs.enough && !t.prefs.forced)
             .filter(|(_, t)| {
                 let part = (t.n[at::SIZE] / 100).max(1);
-                (pct > 0 && t.n[at::UPLOADED] / part >= pct) || (min > 0 && t.n[at::SHARED_FOR] / 60 >= min)
+                (pct > 0 && t.n[at::UPLOADED] / part >= pct) || (min > 0 && t.shared_for() / 60 >= min)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -1140,14 +1216,18 @@ impl Supervisor {
             // Only torrents we gave it ourselves, here and below.
             "finished" => {
                 self.worker_log(format!("torrent: {} finished", short(f[0])));
+                if self.torrents.get(f[0]).is_some_and(|t| t.file.with_extension("names").exists()) {
+                    self.send(ToWorker::Command { id: f[0].to_string(), what: "name".into(), arg: 0 });
+                }
                 if let Some(t) = self.torrents.get_mut(f[0]).filter(|t| t.prefs.finished == 0) {
-                    t.prefs.finished = now_unix();
+                    t.prefs.finished = crate::unix_now();
                     t.prefs.save_soon(&t.file, &self.writer);
                     let name = t.name.clone();
                     self.notice("good", name);
                 }
             }
             "torrent" if f.len() == 1 + at::COUNT => {
+                let up = self.state == State::Up && !self.sleep_announced;
                 if let Some(t) = self.torrents.get_mut(f[0]) {
                     let before = t.n[at::DONE];
                     for (to, from) in t.n.iter_mut().zip(&f[1..]) {
@@ -1159,16 +1239,17 @@ impl Supervisor {
                         t.error.clear();
                     }
                     t.seen = true;
+                    t.told = up.then(Instant::now);
                     self.changed.insert(f[0].to_string());
                 }
             }
             "name" => {
                 if let Some((id, name)) = text.split_once(' ') {
                     if let Some(t) = self.torrents.get_mut(id) {
-                        t.name = name.chars().take(300).collect();
+                        t.name = if t.prefs.name.is_empty() { name.chars().take(300).collect() } else { t.prefs.name.clone() };
                         self.changed.insert(id.to_string());
                         if let (Some(b), true) = (&self.book, self.cfg.history) {
-                            b.lock().unwrap_or_else(|e| e.into_inner()).here(id, t.prefs.added, &t.name);
+                            b.lock().unwrap_or_else(|e| e.into_inner()).here(id, t.prefs.added, &t.name, t.prefs.had);
                         }
                     }
                 }
@@ -1280,6 +1361,9 @@ impl Supervisor {
         }
         self.state = s;
         self.state_since = Instant::now();
+        if s == State::Up {
+            self.torrents.values_mut().filter(|t| t.seen && t.told.is_none()).for_each(|t| t.told = Some(Instant::now()));
+        }
     }
 
     fn sum(&self, what: usize) -> i64 {
@@ -1331,6 +1415,11 @@ impl Supervisor {
 
     /// Closes everything: no listening, no connections, paused.
     fn go_quiet(&mut self) {
+        // From here on nothing is shared, so that time doesn't count.
+        for t in self.torrents.values_mut() {
+            t.n[at::SHARED_FOR] = t.shared_for();
+            t.told = None;
+        }
         self.send(ToWorker::SaveResume { only_if_needed: true });
         self.send(ToWorker::Names(None));
         self.send(ToWorker::Pause);
@@ -1477,6 +1566,10 @@ impl Supervisor {
             tell(Problem::Sleep, Detail::None);
         }
         let _ = fs::create_dir_all(self.torrents_dir());
+        // Half-written, when the last run was cut off.
+        for f in fs::read_dir(self.torrents_dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "tmp")) {
+            let _ = fs::remove_file(f);
+        }
         if let Err(e) = self.start_worker() {
             log!("worker: can't start: {e}");
             tell(Problem::EngineStart, Detail::None);
@@ -1569,6 +1662,9 @@ impl Supervisor {
             self.go_quiet();
         }
         // Windows reports one wake twice if somebody uses the PC; count it once.
+        if slept_ms > 2000 {
+            self.torrents.values_mut().for_each(|t| t.told = None);
+        }
         if slept_ms > 2000 || (pc.1 > self.power_counts.1 && self.sleep_announced) {
             self.sleep_announced = false;
             self.wakes_done += 1;
@@ -1857,7 +1953,9 @@ impl Supervisor {
         if self.last_report.elapsed() > every {
             self.last_report = Instant::now();
             self.send(ToWorker::Report);
-            self.stop_sharing();
+            if self.worker.is_some() {
+                self.stop_sharing();
+            }
             if self.slow_check() {
                 log!("speed: {}", if self.slow { "the slower one from here on" } else { "back to normal" });
                 let s = self.live_settings();

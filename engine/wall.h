@@ -35,11 +35,13 @@ int hr_apply_settings(hr_session* s, const char* settings, char* err, size_t err
 
 /* Adds a torrent from .torrent bytes, with optional resume data.
  * save_path is UTF-8. prio: one byte per file, 0 = don't download, or NULL.
+ * names: one line per file that has another name on the disk (relative, with
+ * backslashes), empty = its own. NULL or "" = all their own.
  * id_out receives the torrent id (hex, 64+1 bytes). */
 int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
                    const uint8_t* resume, size_t resume_len, const char* save_path,
                    unsigned flags, const uint8_t* prio, size_t prio_len,
-                   char* id_out, char* err, size_t errlen);
+                   const char* names, char* id_out, char* err, size_t errlen);
 
 /* Refuses every home-network, loopback and other special address
  * (peers and trackers alike). test_exception: NULL, or for test runs only
@@ -63,7 +65,8 @@ int hr_inspect(const uint8_t* torrent, size_t len, hr_event_fn fn, void* ctx,
 int hr_details(hr_session* s, const char* id, const char* what, hr_event_fn fn, void* ctx);
 
 /* what: "flags" (arg = HR_ flags), "recheck", "top", "up", "down", "bottom",
- * "ask" (trackers and DHT again), "torrent" (the .torrent of a magnet link,
+ * "ask" (trackers and DHT again),
+ * "name" (arrived files lose another app's ending for unfinished ones), "torrent" (the .torrent of a magnet link,
  * arrives as a "torrent_file" event). */
 int hr_command(hr_session* s, const char* id, const char* what, unsigned arg);
 int hr_set_priorities(hr_session* s, const char* id, const uint8_t* prio, size_t len);

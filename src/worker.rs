@@ -170,9 +170,9 @@ pub fn run() -> i32 {
                         Err(e) => send(&mut out, FromWorker::Error(format!("start: {e}"))),
                     },
                 },
-                ToWorker::Add { token, torrent, resume, save_path, flags, prio } => {
+                ToWorker::Add { token, torrent, resume, save_path, flags, prio, names } => {
                     let r = match &ses {
-                        Some(s) => s.add(&torrent, resume.as_deref(), &save_path, flags, &prio),
+                        Some(s) => s.add(&torrent, resume.as_deref(), &save_path, flags, &prio, &names),
                         None => Err("not started".into()),
                     };
                     added(&mut out, &mut folders, token, save_path, r);

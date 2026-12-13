@@ -5,6 +5,8 @@
 //! window, and both are handled here. Torrents are read in the box, not here.
 #![cfg_attr(not(feature = "testing"), windows_subsystem = "windows")]
 
+mod move_in;
+
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -38,6 +40,7 @@ struct App {
     looked: Mutex<HashMap<u32, Vec<u8>>>,
     next: AtomicU32,
     closing: AtomicBool,
+    moving: move_in::Moving,
     /// The last run ended without closing, and nobody has been told yet.
     crashed: AtomicBool,
 }
@@ -245,7 +248,7 @@ fn news(app: State<App>, since: u64) -> Value {
         .filter(|(_, r)| r.rev > from)
         .map(|(id, r)| {
             json!([
-                id, r.name, r.state, r.error, r.ppm, r.people, r.seeds, r.known, r.down, r.up, r.done, r.size, r.uploaded, r.place, r.added, r.in_order, r.forced, r.has_files, r.labels, r.hosts, r.tracker_ok, r.private, r.finished
+                id, r.name, r.state, r.error, r.ppm, r.people, r.seeds, r.known, r.down, r.up, r.done, r.size, r.uploaded, r.place, r.added, r.in_order, r.forced, r.has_files, r.labels, r.hosts, r.tracker_ok, r.private, r.finished, r.created, r.shared_for
             ])
         })
         .collect();
@@ -424,12 +427,13 @@ fn label(app: State<App>, ids: Vec<String>, label: String, on: bool) -> Res<()> 
 
 // ---------- statistics and history ----------
 
+/// `before`: [down, up, when] from the app they came from.
 /// [hour since 1970, VPN, TCP in, TCP out, uTP in, out, DHT in, out, trackers in, out, files in, out]
 #[tauri::command(async)]
 fn stats(app: State<App>) -> Value {
     let b = lock(&app.book);
     let t: Vec<Value> = b.traffic.iter().map(|((h, v), t)| json!([h, v, t])).collect();
-    json!({ "vpns": b.vpns, "traffic": t })
+    json!({ "vpns": b.vpns, "traffic": t, "before": b.before })
 }
 
 #[tauri::command(async)]
@@ -552,7 +556,7 @@ fn record_problems(on: bool) -> bool {
 /// An error in the page: which of our files, line and column, never its text.
 #[tauri::command(async)]
 fn page_problem(part: u8, line: u32, column: u32) {
-    const OURS: [&str; 4] = [include_str!("../ui/app.js"), include_str!("../ui/menu.js"), include_str!("../ui/book.js"), include_str!("../ui/scene.js")];
+    const OURS: [&str; 5] = [include_str!("../ui/app.js"), include_str!("../ui/menu.js"), include_str!("../ui/book.js"), include_str!("../ui/scene.js"), include_str!("../ui/moving.js")];
     static SEEN: AtomicU32 = AtomicU32::new(0);
     let seen = SEEN.load(Ordering::Relaxed);
     if seen >= 10 {
@@ -567,6 +571,7 @@ fn page_problem(part: u8, line: u32, column: u32) {
         1 => Problem::PageMenu,
         2 => Problem::PageBook,
         3 => Problem::PageRiver,
+        4 => Problem::PageMoving,
         _ => Problem::Page,
     };
     note(p, Detail::Page(line, column));
@@ -658,7 +663,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(feature = "testing")]
             look_at,
-            boot, show, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem
+            boot, show, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, act, details, priorities, remove, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
+            move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end
         ])
         .setup(move |app| {
             // Only here, a second copy of the program is gone already.
@@ -687,6 +693,7 @@ fn main() {
                 looked: Mutex::default(),
                 next: AtomicU32::new(1),
                 closing: AtomicBool::new(false),
+                moving: Default::default(),
                 crashed: AtomicBool::new(crashed),
             });
             // The page is inside the program. Its browser part gets no way to

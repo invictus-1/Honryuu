@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
 use crate::proto::{clean, is_hidden};
+use crate::store::Prefs;
 
 pub type Reply<T> = Sender<Result<T, String>>;
 
@@ -35,6 +36,9 @@ pub enum Act {
 pub enum Command {
     Inspect { torrent: Vec<u8>, reply: Reply<Info> },
     Add { source: Source, paused: bool, in_order: bool, prio: Vec<u8>, reply: Reply<String> },
+    /// One that another app had, with everything known about it (moving.rs).
+    /// Its folder was checked and the box may use it.
+    Bring { torrent: Vec<u8>, magnet: String, resume: Vec<u8>, names: Vec<String>, prefs: Prefs, reply: Reply<String> },
     Act { ids: Vec<String>, act: Act },
     Priorities { id: String, prio: Vec<u8> },
     Label { ids: Vec<String>, label: String, on: bool },
@@ -122,6 +126,10 @@ pub struct Row {
     pub tracker_ok: bool,
     pub private: bool,
     pub finished: u64,
+    /// When somebody made the torrent, 0 = not known.
+    pub created: u64,
+    /// Seconds. Below zero while it counts: then add the time of now.
+    pub shared_for: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -216,7 +224,8 @@ pub fn danger(raw: &str) -> Option<&'static str> {
     if raw.contains(|c| is_hidden(c) || c == '\u{fffd}') {
         return Some("hidden signs in its name");
     }
-    let file = raw.rsplit(['\\', '/']).next().unwrap_or("").trim_end_matches([' ', '.']).to_lowercase();
+    let file = raw.rsplit(['\\', '/']).next().unwrap_or("");
+    let file = file.strip_suffix(crate::moving::UNFINISHED).unwrap_or(file).trim_end_matches([' ', '.']).to_lowercase();
     if file == "desktop.ini" || file == "autorun.inf" {
         return Some("changes what Windows does with a folder or drive");
     }
