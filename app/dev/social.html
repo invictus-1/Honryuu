@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- The picture at the top of the README and for links to Honryuu, 1280 by 640. GitHub trims 78 pixels
+     off the top and bottom of links. social.py makes docs/social.jpg from it, with made-up torrents. -->
+<html lang="en" data-theme="keiryu">
+<meta charset="utf-8">
+<title>Honryuu</title>
+<link rel="stylesheet" href="/ui/app.css">
+<style>
+body { width: 1280px; height: 640px; position: relative; display: block; }
+#scene { inset: 0; height: 640px; }
+#scene::after { height: 300px; }
+#shade { position: absolute; inset: 0; background: radial-gradient(760px 620px at 14% 52%, #031118e0, #03111899 52%, transparent); }
+#words { position: absolute; left: 64px; top: 112px; }
+#words b { display: block; font: 600 132px/1.08 var(--serif); letter-spacing: .02em; margin-left: -6px; color: #7fdbe9; }
+#words h1 { margin: 22px 0 0; display: flex; align-items: center; gap: 20px; font: 600 62px/1.1 var(--serif); }
+#words img { width: 62px; }
+#words p { margin: 26px 0 0; font: 500 30px/1.36 var(--sans); }
+#words i { display: block; margin-top: 12px; font: 500 22px/1.4 var(--sans); color: #8fdfeb; }
+#window { position: absolute; left: 596px; top: 208px; width: 648px; border-radius: 12px; box-shadow: 0 0 0 1px #ffffff24, 0 24px 60px #000c, 0 4px 14px #0009; }
+</style>
+<section id="scene"><canvas class="back"></canvas><canvas class="front"></canvas></section>
+<div id="shade"></div>
+<div id="words">
+  <b lang="ja">奔流</b>
+  <h1><img src="/icons/icon.svg" alt="">Honryuu</h1>
+  <p>Torrents that only flow<br>through your VPN.</p>
+  <i>If the VPN drops, the river stands still.</i>
+</div>
+<img id="window" src="/window.png" alt="">
+<script src="/ui/waters.js"></script><script src="/ui/scene.js"></script>
+<script>Scene.start(document.getElementById("scene")); Scene.still(false); Scene.flow(.6);</script>
+</html>
