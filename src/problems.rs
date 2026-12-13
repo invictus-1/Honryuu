@@ -16,19 +16,22 @@
 //!   when the app starts or shows the list.
 //! - Nothing is sent anywhere. Reading the file back accepts only our own words, file names and
 //!   kinds of numbers, so someone who changes the file can't put words in the report.
-//! - The log may never cause trouble itself: whatever fails in here is ignored.
+//! - The log may never cause trouble itself: whatever fails in here is ignored. It holds an app up for
+//!   a moment at most: about a second at closing, two and a half when it crashes.
 //!
 //! What to watch in a new app: a number can be private too. Never pass one that was typed (a PIN),
 //! or that says something about what the person has. Where even the kind of problem would tell
 //! (a wrong password, a hidden folder), don't note it at all.
 
 use crate::problem_list::{Problem, APP, FILES};
+use std::cell::Cell;
 use std::fs;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const KEEP: usize = 200;
 const DAYS: i64 = 30;
@@ -37,6 +40,11 @@ const DAYS: i64 = 30;
 const NEW_PER_DAY: usize = 60;
 /// Far more than 200 entries need. A bigger file isn't ours.
 const MAX_FILE: u64 = 256 << 10;
+/// The largest line, and the largest count, an entry can say. More than any real one, and too short to
+/// hide a phone number or a date in by changing the file.
+const MAX_NUMBER: u32 = 99_999;
+/// The same for a column: a built page is a few very long lines.
+const MAX_COLUMN: u32 = 9_999_999;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OFF: &str = "Recording is off.";
 /// The file's first line, which tells it's ours. Don't change it: an "off" in an older file would be read past.
@@ -93,6 +101,17 @@ impl Detail {
             Detail::Page(l, c) => format!("page {l}:{c}"),
         }
     }
+    /// Only numbers that can be what they say. Both what is noted and what is read back go through here.
+    fn limited(self) -> Detail {
+        match self {
+            // Plain error numbers, or the ones that start like COM's, graphics' and sound's, or a crash's.
+            Detail::System(n) if !matches!(n as u32 >> 16, 0 | 0x8000..=0x80FF | 0x8870..=0x889F | 0xC000) => Detail::None,
+            Detail::Http(n) if !(100..=999).contains(&n) => Detail::None,
+            Detail::Files(n) => Detail::Files(n.min(MAX_NUMBER)),
+            Detail::Page(l, c) if l > MAX_NUMBER || c > MAX_COLUMN => Detail::None,
+            fine => fine,
+        }
+    }
     fn read(s: &str) -> Option<Detail> {
         let d = if s == "-" {
             Detail::None
@@ -106,8 +125,8 @@ impl Detail {
             let (l, c) = s.strip_prefix("page ")?.split_once(':')?;
             Detail::Page(l.parse().ok()?, c.parse().ok()?)
         };
-        // Written the way we write it ("+5" and "05" are numbers too).
-        (d.text() == s).then_some(d)
+        // Written the way we write it ("+5" and "05" are numbers too), and not a number of another kind.
+        (d.text() == s && d.limited() == d).then_some(d)
     }
 }
 
@@ -209,19 +228,20 @@ struct Entry {
     run: u32,
 }
 
-/// An app version as ours look: "1.0.2".
+/// An app version as ours look: "1.0.2", each part 99 at most.
 fn is_version(s: &str) -> bool {
-    s.split('.').count() == 3 && s.split('.').all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    s.split('.').count() == 3 && s.split('.').all(|p| p == "0" || ((1..=2).contains(&p.len()) && !p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// "player.rs 120", for the app's own source files. Anything else is "other-code 0": which part the app
 /// is built from failed, even only its line, can tell what was being opened.
 fn spot(file: &str, line: u32) -> String {
-    let mut parts = file.split(['/', '\\']);
-    let name = parts.next_back().unwrap_or_default();
-    // Where Rust keeps the code of others. Their files are called `lib.rs` too.
-    let others = parts.any(|p| [".cargo", "registry", "checkouts", "rustc", "rustlib"].contains(&p));
-    match FILES.iter().find(|f| **f == name && !others) {
+    let mut parts: Vec<&str> = file.split(['/', '\\']).collect();
+    let name = parts.pop().unwrap_or_default();
+    // Where Rust keeps the code of others. Their files are called `lib.rs` too. `rust/deps` are the parts
+    // built into Rust's own library.
+    let others = parts.iter().any(|p| [".cargo", "registry", "checkouts", "rustc", "rustlib"].contains(p)) || parts.windows(2).any(|p| p == ["rust", "deps"]);
+    match FILES.iter().find(|f| **f == name && !others && line <= MAX_NUMBER) {
         Some(f) => format!("{f} {line}"),
         None => "other-code 0".into(),
     }
@@ -247,7 +267,7 @@ impl Entry {
             detail: Detail::read(detail)?,
             // A source file renamed since then becomes "other-code", like anything that never was one.
             spot: spot(file, n),
-            times: times.strip_suffix('x')?.parse().ok().filter(|n| *n > 0)?,
+            times: times.strip_suffix('x')?.parse().ok().filter(|n| (1..=MAX_NUMBER).contains(n))?,
             run: 0,
         };
         // An entry of an older version may be worded differently, so the words aren't compared;
@@ -316,6 +336,11 @@ impl Log {
         self.dir.join("open.txt")
     }
     /// The folder is a real one (or not there yet), not a link to somewhere else.
+    ///
+    /// Only this last folder is looked at: a link higher up is followed, as some people move their
+    /// folders that way, and with normal rights nobody gains anything by putting one there. **An app
+    /// that runs as administrator must not start the log like this**: anyone could lead it to a
+    /// folder only administrators may write to. Let its part without those rights keep the log.
     fn ours(&self) -> bool {
         fs::symlink_metadata(&self.dir).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |m| m.is_dir())
     }
@@ -416,10 +441,11 @@ impl Log {
         if !self.on {
             return;
         }
+        let detail = detail.limited();
         let same = |e: &Entry| e.problem == problem && e.detail == detail && e.spot == spot && e.version == VERSION && e.when.date == now.date;
         if let Some(i) = self.list.iter().position(same) {
             let mut e = self.list.remove(i);
-            e.times = e.times.saturating_add(1);
+            e.times = (e.times + 1).min(MAX_NUMBER);
             e.run = e.run.saturating_add(1);
             e.when = now;
             // Something failing every second mustn't write every second. `finish` writes the rest.
@@ -445,6 +471,10 @@ impl Log {
     /// Leaves the sign that the app is open. Says whether the last run left its own behind: it ended
     /// without closing, and not because the PC was switched off or restarted. Windows only: Android
     /// ends apps all the time without telling them.
+    ///
+    /// The sign holds when the PC was started, worked out from the clock. If the clock was set right by
+    /// more than a minute in between, a real crash looks like a restart and isn't mentioned here (its
+    /// own entry is there all the same). That's the better mistake: it never makes up a crash.
     fn opened(&mut self) -> bool {
         if !cfg!(windows) || !self.ours() {
             return false;
@@ -465,19 +495,63 @@ impl Log {
             if self.on && self.unsaved {
                 self.save();
             }
-            let marker = self.marker();
-            // Another program may have it open so that it can't go. Then it says so instead, if it's ours.
-            if !gone(fs::remove_file(&marker)) && fs::read_to_string(&marker).is_ok_and(|s| s.trim().parse::<u64>().is_ok()) {
-                let _ = fs::write(&marker, "closed");
+            // Another program may be reading the sign just now (a backup, an antivirus). It's done in a moment.
+            let since = Instant::now();
+            while !self.sign_gone() && since.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(25));
             }
+        }
+    }
+    /// Takes away the sign that the app is open. If it can't go, it says "closed" instead. False if
+    /// neither worked.
+    fn sign_gone(&self) -> bool {
+        let marker = self.marker();
+        if gone(fs::remove_file(&marker)) || !fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
+            return true;
+        }
+        match fs::read_to_string(&marker) {
+            Ok(s) if s.trim().parse::<u64>().is_ok() => fs::write(&marker, "closed").is_ok(),
+            // Not a sign of ours, or it says so already.
+            Ok(_) => true,
+            Err(_) => false,
         }
     }
 }
 
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
+thread_local! {
+    /// This thread has the log right now.
+    static MINE: Cell<bool> = const { Cell::new(false) };
+}
 
-fn log() -> MutexGuard<'static, Option<Log>> {
-    LOG.lock().unwrap_or_else(|e| e.into_inner())
+/// The log, for this thread alone until it's dropped.
+struct Held(MutexGuard<'static, Option<Log>>);
+
+impl Held {
+    fn new(l: MutexGuard<'static, Option<Log>>) -> Held {
+        MINE.set(true);
+        Held(l)
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        MINE.set(false);
+    }
+}
+impl Deref for Held {
+    type Target = Option<Log>;
+    fn deref(&self) -> &Option<Log> {
+        &self.0
+    }
+}
+impl DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Option<Log> {
+        &mut self.0
+    }
+}
+
+fn log() -> Held {
+    Held::new(LOG.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Call once, as the app starts, with a folder of the app's own that nothing else uses. From here
@@ -485,6 +559,7 @@ fn log() -> MutexGuard<'static, Option<Log>> {
 ///
 /// **Only one running copy of an app may use the folder**: two would undo each other's list, and one
 /// would take the other for a crash. An app that can run twice calls this in its first copy only.
+/// Not in a process that runs as administrator: see `Log::ours`.
 #[track_caller]
 pub fn start(dir: &Path) -> bool {
     let at = Location::caller();
@@ -505,14 +580,23 @@ pub fn start(dir: &Path) -> bool {
     crashed
 }
 
-/// A crash may happen while the log is in use, even by the same thread, so this never waits for long.
+/// A crash may happen while the log is in use. If this very thread has it, the crash can't be noted: it
+/// would wait for itself. Another thread is done soon, even on a slow disk, so that one is waited for.
 fn crash(file: &str, line: u32) {
-    for _ in 0..20 {
+    if MINE.get() {
+        return;
+    }
+    let since = Instant::now();
+    let mut l = loop {
         match LOG.try_lock() {
-            Ok(mut l) => return l.iter_mut().for_each(|l| l.add(Problem::Crash, Detail::None, spot(file, line), now())),
-            Err(TryLockError::Poisoned(l)) => return l.into_inner().iter_mut().for_each(|l| l.add(Problem::Crash, Detail::None, spot(file, line), now())),
+            Ok(l) => break Held::new(l),
+            Err(TryLockError::Poisoned(l)) => break Held::new(l.into_inner()),
+            Err(TryLockError::WouldBlock) if since.elapsed() > Duration::from_millis(2500) => return,
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
         }
+    };
+    if let Some(l) = l.as_mut() {
+        l.add(Problem::Crash, Detail::None, spot(file, line), now());
     }
 }
 

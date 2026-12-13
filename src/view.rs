@@ -3,6 +3,7 @@
 //! the worker's texts and checks every path again before touching a file.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +12,24 @@ use crate::proto::{clean, is_hidden};
 use crate::store::Prefs;
 
 pub type Reply<T> = Sender<Result<T, String>>;
+
+/// Says that it's time to stop. Beside `Command::Quit`, because whoever waits
+/// for the VPN or for the worker doesn't read commands.
+#[derive(Clone, Default)]
+pub struct Leaving(Arc<AtomicU8>);
+
+impl Leaving {
+    /// `hurry`: Windows is shutting down and gives us a moment only.
+    pub fn say(&self, hurry: bool) {
+        self.0.fetch_max(1 + hurry as u8, Ordering::SeqCst);
+    }
+    pub fn asked(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+    pub fn hurry(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 1
+    }
+}
 
 pub enum Source {
     Torrent(Vec<u8>),

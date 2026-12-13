@@ -9,9 +9,13 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 use std::time::Duration;
 
+use crate::view::Leaving;
 use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF, SOCKET};
 
 pub const LEASE_SECONDS: u32 = 60;
+
+/// Longest wait for an answer before looking whether it's time to stop.
+pub const SLICE: Duration = Duration::from_millis(100);
 
 /// A UDP socket that can only use the given adapter.
 pub fn vpn_udp_socket(local: Ipv4Addr, if_index: u32) -> std::io::Result<UdpSocket> {
@@ -68,7 +72,7 @@ impl std::fmt::Display for Error {
 /// Sends `req` and waits for a matching answer, retrying with growing waits
 /// (0.25 + 0.5 + 1 + 2 s). Anything that isn't a well-formed answer from the
 /// gateway itself is ignored.
-fn exchange(sock: &UdpSocket, gw: Ipv4Addr, req: &[u8], want_op: u8, want_len: usize) -> Result<Vec<u8>, Error> {
+fn exchange(sock: &UdpSocket, gw: Ipv4Addr, req: &[u8], want_op: u8, want_len: usize, leaving: &Leaving) -> Result<Vec<u8>, Error> {
     let to = SocketAddr::V4(SocketAddrV4::new(gw, 5351));
     let mut wait = Duration::from_millis(250);
     for _ in 0..4 {
@@ -76,10 +80,13 @@ fn exchange(sock: &UdpSocket, gw: Ipv4Addr, req: &[u8], want_op: u8, want_len: u
         let deadline = std::time::Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if leaving.asked() {
+                return Err(Error::NoAnswer);
+            }
             if left.is_zero() {
                 break;
             }
-            sock.set_read_timeout(Some(left)).map_err(Error::Socket)?;
+            sock.set_read_timeout(Some(left.min(SLICE))).map_err(Error::Socket)?;
             let mut buf = [0u8; 64];
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) => {
@@ -92,7 +99,7 @@ fn exchange(sock: &UdpSocket, gw: Ipv4Addr, req: &[u8], want_op: u8, want_len: u
                     }
                     return Ok(buf[..n].to_vec());
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => continue,
                 // Windows reports an earlier "port unreachable" this way; just try again.
                 Err(e) if e.raw_os_error() == Some(10054) => continue,
                 Err(e) => return Err(Error::Socket(e)),
@@ -117,9 +124,9 @@ fn map_request(proto: Proto, private: u16) -> [u8; 12] {
 }
 
 /// Asks for (or renews) a mapping.
-pub fn map(sock: &UdpSocket, gw: Ipv4Addr, proto: Proto, private: u16) -> Result<Mapping, Error> {
+pub fn map(sock: &UdpSocket, gw: Ipv4Addr, proto: Proto, private: u16, leaving: &Leaving) -> Result<Mapping, Error> {
     let req = map_request(proto, private);
-    let r = exchange(sock, gw, &req, 128 + proto as u8, 16)?;
+    let r = exchange(sock, gw, &req, 128 + proto as u8, 16, leaving)?;
     let epoch = u32::from_be_bytes([r[4], r[5], r[6], r[7]]);
     let private_port = u16::from_be_bytes([r[8], r[9]]);
     let public_port = u16::from_be_bytes([r[10], r[11]]);
@@ -141,8 +148,8 @@ pub fn give_back(sock: &UdpSocket, gw: Ipv4Addr, proto: Proto, private: u16) {
 }
 
 /// The VPN's public address, as the gateway sees it.
-pub fn public_address(sock: &UdpSocket, gw: Ipv4Addr) -> Result<Ipv4Addr, Error> {
-    let r = exchange(sock, gw, &[0, 0], 128, 12)?;
+pub fn public_address(sock: &UdpSocket, gw: Ipv4Addr, leaving: &Leaving) -> Result<Ipv4Addr, Error> {
+    let r = exchange(sock, gw, &[0, 0], 128, 12, leaving)?;
     Ok(Ipv4Addr::new(r[8], r[9], r[10], r[11]))
 }
 
@@ -154,5 +161,22 @@ mod tests {
         assert_eq!(map_request(Proto::Tcp, 0), [0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 60]);
         assert_eq!(map_request(Proto::Tcp, 0x1234)[4..8], [0x12, 0x34, 0, 1]);
         assert_eq!(map_request(Proto::Udp, 0)[1], 1);
+    }
+
+    /// Right after a wake the gateway is silent. That must not hold up closing.
+    #[test]
+    fn closing_ends_the_wait() {
+        let (sock, leaving) = (UdpSocket::bind("127.0.0.1:0").unwrap(), Leaving::default());
+        let other = leaving.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            other.say(false);
+        });
+        let start = std::time::Instant::now();
+        assert!(matches!(map(&sock, Ipv4Addr::LOCALHOST, Proto::Udp, 1, &leaving), Err(Error::NoAnswer)));
+        let first = start.elapsed();
+        assert!(first > Duration::from_millis(350) && first < Duration::from_millis(1200), "{first:?}");
+        assert!(crate::dns::resolve("a.example.org", Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, 1, &leaving).is_err());
+        assert!(start.elapsed() - first < Duration::from_millis(300), "{:?}", start.elapsed());
     }
 }

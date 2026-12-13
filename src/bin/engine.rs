@@ -58,12 +58,13 @@ fn port_test(home: &std::path::Path, local: u16) -> i32 {
         return 1;
     };
     let gw = cfg.natpmp_gateway.unwrap_or(std::net::Ipv4Addr::new(10, 2, 0, 1));
+    let never = honryuu::view::Leaving::default();
     let r = vpn_udp_socket(a.ipv4[0], a.if_index)
         .map_err(|e| e.to_string())
         .and_then(|s| {
-            let u = map(&s, gw, Proto::Udp, local).map_err(|e| e.to_string())?;
-            let t = map(&s, gw, Proto::Tcp, local).map_err(|e| e.to_string())?;
-            let ip = public_address(&s, gw).map_err(|e| e.to_string())?;
+            let u = map(&s, gw, Proto::Udp, local, &never).map_err(|e| e.to_string())?;
+            let t = map(&s, gw, Proto::Tcp, local, &never).map_err(|e| e.to_string())?;
+            let ip = public_address(&s, gw, &never).map_err(|e| e.to_string())?;
             let _ = std::fs::write(home.join("test-endpoint.txt"), format!("{ip}:{}", t.public_port));
             println!("private port in the answer: UDP {}, TCP {}; public UDP {}, TCP {}", u.private_port, t.private_port, u.public_port, t.public_port);
             Ok(if local == 0 { t.public_port } else { local })

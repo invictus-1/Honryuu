@@ -2,6 +2,7 @@
 
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 /// What must never turn up in the log, whatever happens.
 const SECRETS: [&str; 6] = ["hunter2-Passw0rd", "recovery-7F3K-22QP", r"C:\Users\Someone\Documents\diary.txt", "Nocturne for Mia.mid", "someone@example.com", "秘密のフォルダ"];
@@ -89,6 +90,62 @@ fn odd_numbers_are_refused() {
     }
 }
 
+/// Someone who changes the file can't hide a long number in it (a phone number, a date) where a
+/// line, a count or a version goes.
+#[test]
+fn long_numbers_are_refused() {
+    let good = entry(Problem::Crash, Detail::System(5), at(12, 16)).line();
+    let with = |part: &str, new: &str| {
+        assert!(good.contains(part), "{good}");
+        Entry::read(&good.replacen(part, new, 1))
+    };
+    let (detail, place) = (format!("{SYSTEM} 5"), format!("{} 12", FILES[0]));
+    for n in ["100000x", "5551234567x"] {
+        assert_eq!(with("1x", n), None, "{n}");
+    }
+    for v in ["1.2.345", "198.705.12", "1.02.3", "555.123.456"] {
+        assert_eq!(with("1.2.3", v), None, "{v}");
+    }
+    for d in ["files: 100000", "files: 4155551234", "page 100000:1", "page 1:10000000", "page 4155551234:1", "web answer 99", "web answer 1000", "web answer 60614"] {
+        assert_eq!(with(&detail, d), None, "{d}");
+    }
+    for n in [65_536, 19_870_512, 2_025_550_123, -1, -5_551_234, -1_987_051_234] {
+        assert_eq!(with(&detail, &format!("{SYSTEM} {n}")), None, "{n}");
+    }
+    // A place loses its number, not the entry.
+    for n in [100_000, 4_155_551_234u32] {
+        assert_eq!(with(&place, &format!("{} {n}", FILES[0])).unwrap().spot, "other-code 0");
+    }
+    // Everything at its limit is read.
+    for (part, new) in [("1x", "99999x"), ("1.2.3", "99.99.99"), (place.as_str(), &format!("{} 99999", FILES[0])), (&detail, "files: 99999"), (&detail, "page 99999:9999999"), (&detail, "web answer 100"), (&detail, "web answer 999")] {
+        assert_eq!(with(part, new).expect(new).line(), good.replacen(part, new, 1));
+    }
+    // Windows' own: 65535, "not allowed" as a COM error, the sound system's, and a crash's number.
+    for n in [0, 65_535, 0x8007_0005u32 as i32, 0x8889_0004u32 as i32, 0xC000_0005u32 as i32] {
+        assert_eq!(with(&detail, &format!("{SYSTEM} {n}")).expect("a real one").detail, Detail::System(n));
+    }
+    assert!(is_version(VERSION), "this app's own version must be one it reads back");
+}
+
+/// What is noted is always something that can be read back: too large is cut down or left out.
+#[test]
+fn what_is_noted_stays_within_the_limits() {
+    let dir = folder();
+    let mut l = empty(&dir);
+    for (given, kept) in [(Detail::Files(u32::MAX), Detail::Files(99_999)), (Detail::Page(u32::MAX, 1), Detail::None), (Detail::System(i32::MAX), Detail::None), (Detail::Http(7), Detail::None)] {
+        l.add(Problem::Page, given, spot(FILES[0], u32::MAX), now());
+        let last = l.list.last().unwrap();
+        assert_eq!((last.detail, last.spot.as_str()), (kept, "other-code 0"), "{given:?}");
+    }
+    for _ in 0..100_100 {
+        l.add(Problem::Crash, Detail::None, spot(FILES[0], 1), now());
+    }
+    l.closed();
+    assert_eq!(l.list.last().unwrap().times, 99_999);
+    assert_eq!(Log::load(&dir).list, l.list.iter().map(|e| Entry { run: 0, ..e.clone() }).collect::<Vec<_>>());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// An error's text can hold a path. Only its number is taken.
 #[test]
 fn an_error_gives_its_number_and_nothing_else() {
@@ -104,8 +161,12 @@ fn places_in_the_code_lose_their_folder() {
         assert_eq!(spot(&format!(r"C:\Users\Someone\app\src\{f}"), 88), format!("{f} 88"));
         assert_eq!(spot(&format!("src/a/{f}"), 1), format!("{f} 1"));
     }
-    for of_others in [r"C:\Users\Someone\.cargo\registry\src\index\gif-0.13\src\", "cargo/registry/src/index/gif-0.13/src/", "/rustc/abc/library/core/src/", r"C:\x\git\checkouts\gif\"] {
-        assert_eq!(spot(&format!("{of_others}{}", FILES[0]), 77), "other-code 0");
+    for of_others in [r"C:\Users\Someone\.cargo\registry\src\index\gif-0.13\src\", "cargo/registry/src/index/gif-0.13/src/", "/rustc/abc/library/core/src/", r"C:\x\git\checkouts\gif\", r"/rust/deps\hashbrown-0.17.1\src\", "/rust/deps/gif-0.13/src/"] {
+        assert_eq!(spot(&format!("{of_others}{}", FILES[0]), 77), "other-code 0", "{of_others}");
+    }
+    // Only the two together are Rust's own.
+    for our_own in ["rust/src/", "app/deps/", "deps/rust/"] {
+        assert_eq!(spot(&format!("{our_own}{}", FILES[0]), 77), format!("{} 77", FILES[0]));
     }
     for odd in ["", "src/", r"C:\Users\Someone", "Someone", "秘密.rs", "a b.rs", "hunter2-Passw0rd.rs", "gif.rs", &format!("{}.rs", "x".repeat(60))] {
         assert_eq!(spot(odd, 3), "other-code 0", "{odd}");
@@ -223,12 +284,27 @@ fn from_start_to_finish() {
         note(Problem::Page, &io::Error::new(io::ErrorKind::Other, s));
     }
     // A crash while the log itself is in use doesn't hang.
+    let since = Instant::now();
     let _ = std::thread::spawn(|| {
         let _busy = log();
         panic!("{}", SECRETS[0]);
     })
     .join();
+    assert!(since.elapsed() < Duration::from_millis(1500), "it waited for itself: {:?}", since.elapsed());
     note(Problem::Page, Detail::Http(404));
+    // While another thread has it, on a slow disk for example, the crash waits its turn.
+    let crashes = || list().iter().filter(|e| e.code == Problem::Crash as u16).map(|e| e.times).sum::<u32>();
+    let before = crashes();
+    let (tell, busy) = std::sync::mpsc::channel();
+    let slow = std::thread::spawn(move || {
+        let _busy = log();
+        tell.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+    });
+    busy.recv().unwrap();
+    let _ = std::thread::spawn(|| panic!("{}", SECRETS[0])).join();
+    slow.join().unwrap();
+    assert_eq!(crashes(), before + 1, "a crash got lost");
     let (file, seen) = (fs::read_to_string(dir.join("problems.txt")).unwrap(), list());
     assert!(seen.iter().any(|e| e.code == Problem::Crash as u16 && e.spot.starts_with("problems_test.rs ")), "{file}");
     assert!(seen.iter().any(|e| e.detail == "web answer 404"));
@@ -341,6 +417,39 @@ fn a_held_sign_is_no_crash() {
     drop(busy);
     assert!(!empty(&dir).opened());
     assert!(empty(&dir).opened(), "and the next one is noticed again");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The same, held so that it can't even be written over: the app waits a moment for the other
+/// program, but never long.
+#[cfg(windows)]
+#[test]
+fn a_tightly_held_sign_is_no_crash() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = folder();
+    for share in [0, 1] {
+        assert!(!empty(&dir).opened());
+        let hold = || fs::OpenOptions::new().read(true).share_mode(share).open(dir.join("open.txt")).unwrap();
+        let busy = hold();
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(busy);
+        });
+        empty(&dir).closed();
+        other.join().unwrap();
+        assert!(!empty(&dir).opened(), "share {share}");
+        // Never let go of: closing goes on without it.
+        let (busy, since) = (hold(), Instant::now());
+        empty(&dir).closed();
+        assert!((800..2500).contains(&since.elapsed().as_millis()), "{:?}", since.elapsed());
+        drop(busy);
+        fs::remove_file(dir.join("open.txt")).unwrap();
+    }
+    // Something else under that name isn't waited for, and stays.
+    fs::create_dir(dir.join("open.txt")).unwrap();
+    let since = Instant::now();
+    empty(&dir).closed();
+    assert!(since.elapsed() < Duration::from_millis(500) && dir.join("open.txt").is_dir());
     fs::remove_dir_all(&dir).unwrap();
 }
 

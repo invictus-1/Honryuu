@@ -23,7 +23,7 @@ use honryuu::problems::{self, note, Detail};
 use honryuu::records::{Book, Records};
 use honryuu::store;
 use honryuu::supervisor::{book_not_saved, grant_box, tell, Supervisor};
-use honryuu::view::{Act, Command, FileRow, Info, Light, Shared, Source};
+use honryuu::view::{Act, Command, FileRow, Info, Leaving, Light, Shared, Source};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{window::Color, AppHandle, DragDropEvent, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -47,6 +47,7 @@ struct App {
 
 struct Engine {
     tx: Sender<Command>,
+    leaving: Leaving,
     thread: JoinHandle<()>,
 }
 
@@ -67,40 +68,51 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl App {
     fn start(&self) {
         let mut engine = lock(&self.engine);
-        if engine.as_ref().is_some_and(|e| !e.thread.is_finished()) {
+        if self.closing.load(Ordering::SeqCst) || engine.as_ref().is_some_and(|e| !e.thread.is_finished()) {
             return;
         }
         let (home, view, book) = (self.home.clone(), self.view.clone(), self.book.clone());
         lock(&view).light = Light { state: "starting", ..Light::default() };
         let (tx, rx) = mpsc::channel();
+        let leaving = Leaving::default();
+        let left = leaving.clone();
         let thread = std::thread::spawn(move || {
-            if let Err(e) = supervise(home, rx, view.clone(), book) {
+            if let Err(e) = supervise(home, rx, view.clone(), book, left) {
                 honryuu::log!("can't start: {e}");
                 let mut v = lock(&view);
                 v.light = Light { state: "broken", problem: e, ..Light::default() };
             }
         });
-        *engine = Some(Engine { tx, thread });
+        *engine = Some(Engine { tx, leaving, thread });
     }
 
     /// Saves everything and stops, in a few seconds at most. False if it still
-    /// runs: there must never be two.
-    fn stop(&self, most: Duration) -> bool {
-        let Some(e) = lock(&self.engine).take() else { return true };
-        let _ = e.tx.send(Command::Quit);
+    /// runs: there must never be two. Two may wait for it at once: somebody
+    /// closes the window, and Windows shuts down before it's saved.
+    /// `hurry`: Windows shuts down.
+    fn stop(&self, most: Duration, hurry: bool) -> bool {
+        if let Some(e) = lock(&self.engine).as_ref() {
+            e.leaving.say(hurry);
+            let _ = e.tx.send(Command::Quit);
+        }
         let start = std::time::Instant::now();
-        while start.elapsed() < most {
-            if e.thread.is_finished() {
+        loop {
+            let mut engine = lock(&self.engine);
+            if engine.as_ref().is_none_or(|e| e.thread.is_finished()) {
+                *engine = None;
                 return true;
+            }
+            drop(engine);
+            if start.elapsed() >= most {
+                break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         honryuu::log!("the download part took too long to stop");
         // At Windows' shutdown it only gets a moment, and that's fine.
-        if most > Duration::from_secs(5) {
+        if !hurry {
             note(Problem::EngineSlowEnd, Detail::None);
         }
-        *lock(&self.engine) = Some(e);
         false
     }
 
@@ -189,7 +201,7 @@ fn save(c: &Config, home: &Path) -> Res<()> {
     })
 }
 
-fn supervise(home: PathBuf, rx: Receiver<Command>, view: Shared, book: Book) -> Res<()> {
+fn supervise(home: PathBuf, rx: Receiver<Command>, view: Shared, book: Book, leaving: Leaving) -> Res<()> {
     let cfg = noted(Problem::EngineStart, Config::load(&home))?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("honryuu-engine.exe");
     if !exe.is_file() {
@@ -199,7 +211,7 @@ fn supervise(home: PathBuf, rx: Receiver<Command>, view: Shared, book: Book) -> 
     noted(Problem::Folder, store::folder_ok(&cfg.download_dir))?;
     noted(Problem::EngineBox, grant_box(&home, &cfg, &exe))?;
     let mut s = noted(Problem::EngineBox, Supervisor::new(home, cfg, exe, cfg!(feature = "testing"), None))?;
-    s.connect(rx, view, book);
+    s.connect(rx, view, book, leaving);
     s.run();
     Ok(())
 }
@@ -299,7 +311,7 @@ fn choose(app: State<App>, vpn: String, folder: String) -> Res<()> {
     }
     c.vpn = Fingerprint::of(&a);
     c.download_dir = folder;
-    if !app.stop(Duration::from_secs(25)) {
+    if !app.stop(Duration::from_secs(25), false) {
         return Err(STILL_SAVING.into());
     }
     save(&c, &app.home)?;
@@ -517,7 +529,7 @@ fn set(app: State<App>, name: String, value: Value) -> Res<()> {
         }
     }
     if again {
-        if !app.stop(Duration::from_secs(25)) {
+        if !app.stop(Duration::from_secs(25), false) {
             return Err(STILL_SAVING.into());
         }
         save(&c, &app.home)?;
@@ -637,7 +649,8 @@ fn watch_for_shutdown(window: &tauri::WebviewWindow) {
 fn leave() {
     problems::finish();
     if let Some(app) = WINDOW.get().and_then(|w| w.try_state::<App>()) {
-        app.stop(Duration::from_millis(2500));
+        app.closing.store(true, Ordering::SeqCst); // nothing starts any more
+        app.stop(Duration::from_millis(2500), true);
     }
     problems::finish();
 }
@@ -736,7 +749,7 @@ fn main() {
                 let _ = window.hide();
                 let handle = window.app_handle().clone();
                 std::thread::spawn(move || {
-                    handle.state::<App>().stop(Duration::from_secs(25));
+                    handle.state::<App>().stop(Duration::from_secs(25), false);
                     handle.exit(0);
                 });
             }

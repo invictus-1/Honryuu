@@ -5,7 +5,8 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
-use crate::natpmp::vpn_udp_socket;
+use crate::natpmp::{vpn_udp_socket, SLICE};
+use crate::view::Leaving;
 
 fn build_query(id: u16, name: &str) -> Option<Vec<u8>> {
     let mut q = Vec::with_capacity(64);
@@ -84,7 +85,7 @@ fn parse_answer(id: u16, m: &[u8]) -> Option<Vec<Ipv4Addr>> {
 }
 
 /// Looks up `name` at `server` through the VPN adapter.
-pub fn resolve(name: &str, server: Ipv4Addr, local: Ipv4Addr, if_index: u32) -> Result<Vec<Ipv4Addr>, String> {
+pub fn resolve(name: &str, server: Ipv4Addr, local: Ipv4Addr, if_index: u32, leaving: &Leaving) -> Result<Vec<Ipv4Addr>, String> {
     let sock = vpn_udp_socket(local, if_index).map_err(|e| e.to_string())?;
     let to = SocketAddr::V4(SocketAddrV4::new(server, 53));
     for attempt in 0..3 {
@@ -94,10 +95,13 @@ pub fn resolve(name: &str, server: Ipv4Addr, local: Ipv4Addr, if_index: u32) -> 
         let deadline = Instant::now() + Duration::from_millis(1000 << attempt);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            if leaving.asked() {
+                return Err("closing".into());
+            }
             if left.is_zero() {
                 break;
             }
-            sock.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+            sock.set_read_timeout(Some(left.min(SLICE))).map_err(|e| e.to_string())?;
             let mut buf = [0u8; 1500];
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) if from == to => {
@@ -107,6 +111,7 @@ pub fn resolve(name: &str, server: Ipv4Addr, local: Ipv4Addr, if_index: u32) -> 
                 }
                 Ok(_) => continue,
                 Err(e) if e.raw_os_error() == Some(10054) => continue,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
                 Err(_) => break,
             }
         }

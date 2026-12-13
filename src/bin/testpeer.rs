@@ -12,6 +12,11 @@
 //!   honryuu-testpeer run <state folder> <endpoint file> [upload KB/s]
 //!   honryuu-testpeer move-check <folder of make-old.py>
 //!       moves the made-up torrents in and lets them finish, on this PC only.
+//!   honryuu-testpeer limit-check <new folder> <how many>
+//!       how many of them run at once? Offline: it opens no connection at all.
+//!   honryuu-testpeer close-check <new folder> <honryuu-engine.exe> <how many>
+//!       closes the real download part in its box, also frozen, also in a
+//!       hurry. With a VPN that doesn't exist, so nothing is ever sent.
 //!   honryuu-testpeer cycles <log file> <awake seconds> <sleep seconds>...
 //!       put the PC to sleep and wake it again, once per <sleep seconds> given.
 //!       Needs wake timers allowed in the power plan. Waits until nobody has
@@ -27,6 +32,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use honryuu::config::Config;
+use honryuu::supervisor::{grant_box, queue, Supervisor};
+use honryuu::view::{Command, Leaving, Shared};
 use honryuu::wall::{make_torrent, Session};
 
 fn make_data(path: &str, mb: u64) -> Result<(), String> {
@@ -106,6 +114,193 @@ fn move_check(old: &Path) -> Result<(), String> {
         println!("{}: done {done}, fetched {} pieces, files {}", o.called, (last - first.unwrap_or(0)) as f64 / 262144.0, files.join(""));
     }
     Ok(())
+}
+
+/// Small files with random content, and a torrent for each.
+fn make_many(data: &Path, torrents: &Path, n: usize) -> Result<(), String> {
+    for d in [data, torrents] {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    for i in 0..n {
+        let f = data.join(format!("made up {i:03}.bin"));
+        let mut b = vec![0u8; 40_000];
+        honryuu::rand::fill(&mut b);
+        fs::write(&f, b).map_err(|e| e.to_string())?;
+        fs::write(torrents.join(format!("t{i:03}.torrent")), make_torrent(&f.to_string_lossy(), 0)?).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The real settings of the queue, but nothing to connect with.
+fn limit_check(dir: &Path, n: usize) -> Result<(), String> {
+    make_many(&dir.join("data"), &dir.join("torrents"), n)?;
+    let offline = "listen_interfaces=\nenable_upnp=false\nenable_natpmp=false\nenable_lsd=false\nenable_dht=false\nenable_outgoing_utp=false\nenable_incoming_utp=false\nenable_outgoing_tcp=false\nenable_incoming_tcp=false\nalert_mask=64\n";
+    let s = Session::new(&format!("{offline}{}", queue(&Config::default())))?;
+    for t in torrents_in(&dir.join("torrents")) {
+        s.add(&fs::read(&t).map_err(|e| e.to_string())?, None, &dir.join("data").to_string_lossy(), 0, &[], "")?;
+    }
+    let (mut running, mut whole) = (HashMap::new(), HashMap::new());
+    let (start, mut most, mut said, mut since) = (Instant::now(), 0, usize::MAX, Instant::now());
+    while start.elapsed() < Duration::from_secs(900) && since.elapsed() < Duration::from_secs(150) {
+        s.report();
+        for e in s.poll(500) {
+            let f: Vec<&str> = e.text.split(' ').collect();
+            if e.kind == "torrent" && f.len() > 12 {
+                whole.insert(f[0].to_string(), f[2] == "1000000");
+                running.insert(f[0].to_string(), f[12] != "1");
+            }
+        }
+        let now = running.values().filter(|r| **r).count();
+        most = most.max(now);
+        if now != said {
+            (said, since) = (now, Instant::now());
+            println!("{:4} s: {now} run, {} of {n} checked and complete", start.elapsed().as_secs(), whole.values().filter(|w| **w).count());
+        }
+    }
+    println!("most at once: {most}, at the end: {said}");
+    Ok(())
+}
+
+/// Freezes (or ends) the download part we started, and only that one.
+fn our_worker() -> Option<u32> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of_val(&e) as u32;
+        let (mut more, mut found) = (Process32FirstW(snap, &mut e), None);
+        while more != 0 {
+            if e.th32ParentProcessID == std::process::id() && honryuu::from_wide(e.szExeFile.as_ptr()).eq_ignore_ascii_case("honryuu-engine.exe") {
+                found = Some(e.th32ProcessID);
+            }
+            more = Process32NextW(snap, &mut e);
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+fn freeze(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSuspendProcess(process: *mut core::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let p = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+        let ok = !p.is_null() && NtSuspendProcess(p) == 0;
+        CloseHandle(p);
+        ok
+    }
+}
+
+fn close_check(dir: &Path, exe: &Path, n: usize) -> Result<(), String> {
+    let home = dir.join("home");
+    let mut cfg = Config { download_dir: dir.join("downloads"), natpmp: false, dht: false, ..Config::default() };
+    (cfg.vpn.guid, cfg.vpn.friendly_name, cfg.vpn.description) = ("{00000000-0000-0000-0000-00000000dead}".into(), "No such VPN".into(), "Made up for a test".into());
+    if honryuu::adapters::find(&cfg.vpn).is_some() {
+        return Err("the made-up VPN fits a real adapter".into());
+    }
+    make_many(&cfg.download_dir, &home.join("torrents"), n)?;
+    cfg.save(&home).map_err(|e| e.to_string())?;
+    grant_box(&home, &cfg, exe)?;
+    let order = || fs::read_to_string(home.join("order.txt")).unwrap_or_default();
+    let mut bad = 0;
+    let mut first_order = String::new();
+    // What happens, in a hurry or not, and how long closing may take.
+    let rounds: [(&str, bool, u64); 8] = [
+        ("normal", false, 5000),
+        ("normal", true, 2500),
+        ("frozen", false, 7000),
+        ("frozen", true, 2500),
+        ("frozen, and its pipe is full", true, 2500),
+        ("closed at once after the start", true, 2500),
+        ("closing, then Windows shuts down", false, 2500),
+        ("frozen and left alone", true, 2500),
+    ];
+    for (what, hurry, most) in rounds {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (view, leaving) = (Shared::default(), Leaving::default());
+        let book = std::sync::Arc::new(std::sync::Mutex::new(honryuu::records::Records::open(&home)));
+        let (home2, cfg2, exe2, view2, leaving2) = (home.clone(), cfg.clone(), exe.to_path_buf(), view.clone(), leaving.clone());
+        let t = std::thread::spawn(move || {
+            let mut s = Supervisor::new(home2, cfg2, exe2, false, None)?;
+            s.connect(rx, view2, book, leaving2);
+            Ok::<i32, String>(s.run())
+        });
+        // Without a VPN everything is paused, so nothing is checked on the disk yet:
+        // "there" means that the download part has told us about it.
+        let ready = || view.lock().unwrap().rows.values().filter(|r| r.size == 40_000 && r.has_files).count();
+        let mut note = String::new();
+        if what.starts_with("closed at once") {
+            std::thread::sleep(Duration::from_millis(150));
+        } else {
+            let start = Instant::now();
+            while ready() < n && start.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            note = format!("{} of {n} there, ", ready());
+            // Once, so that there is something to save.
+            std::thread::sleep(Duration::from_secs(2));
+            bad += (ready() < n) as i32;
+        }
+        let pid = our_worker();
+        if what.starts_with("frozen") {
+            let ok = pid.is_some_and(freeze);
+            note += if ok { "frozen, " } else { "COULDN'T FREEZE IT, " };
+            bad += !ok as i32;
+        }
+        if what.contains("pipe is full") {
+            for _ in 0..4 {
+                let (reply, _) = std::sync::mpsc::channel();
+                let _ = tx.send(Command::Inspect { torrent: vec![b'd'; 3 << 20], reply });
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if what.contains("left alone") {
+            let start = Instant::now();
+            while (our_worker() == pid || our_worker().is_none()) && start.elapsed() < Duration::from_secs(90) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let new = our_worker().is_some_and(|p| Some(p) != pid);
+            note += &format!("{} after {:.0} s, ", if new { "a new one" } else { "NO NEW ONE" }, start.elapsed().as_secs_f32());
+            bad += !new as i32;
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        leaving.say(hurry);
+        let _ = tx.send(Command::Quit);
+        let mut start = Instant::now();
+        if what.starts_with("closing, then") {
+            std::thread::sleep(Duration::from_millis(100));
+            leaving.say(true);
+            start = Instant::now();
+        }
+        while !t.is_finished() && start.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let took = start.elapsed().as_millis() as u64;
+        std::thread::sleep(Duration::from_millis(300));
+        let left = our_worker().is_some();
+        if first_order.is_empty() {
+            first_order = order();
+        }
+        let kept = order() == first_order && first_order.lines().count() == n;
+        // Their progress, written down by the first round at the latest.
+        let saved = torrents_in(&home.join("torrents")).iter().filter(|t| t.with_extension("resume").exists()).count();
+        let half = fs::read_dir(home.join("torrents")).map_err(|e| e.to_string())?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "tmp")).count();
+        let fine = t.is_finished() && took <= most && !left && kept && half == 0 && saved == n;
+        bad += !fine as i32;
+        println!(
+            "{}: {what}{}: {note}closed in {took} ms (allowed {most}), download part {}, order {}, progress of {saved} saved, {half} half-written files",
+            if fine { "ok" } else { "BAD" },
+            if hurry { ", in a hurry" } else { "" },
+            if left { "STILL THERE" } else { "gone" },
+            if kept { "kept" } else { "LOST" },
+        );
+    }
+    if bad > 0 { Err(format!("{bad} things went wrong")) } else { Ok(()) }
 }
 
 fn log_line(state: &Path, msg: &str) {
@@ -372,6 +567,8 @@ fn main() {
             let v: Vec<u64> = args[2..].iter().map(|x| x.parse().unwrap_or(0)).collect();
             cycles(&args[1], v[0], &v[1..])
         }
+        Some("limit-check") if args.len() == 3 => limit_check(Path::new(&args[1]), args[2].parse().unwrap_or(55)),
+        Some("close-check") if args.len() == 4 => close_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(40)),
         Some("move-check") if args.len() == 2 => move_check(Path::new(&args[1])),
         Some("run") if args.len() >= 3 => run(Path::new(&args[1]), Path::new(&args[2]), args.get(3).and_then(|x| x.parse().ok()).unwrap_or(0)),
         _ => Err("usage: honryuu-testpeer make-data <file> <MB> | make-torrent <path> <out.torrent> | run <state> <endpoint file> [KB/s]".into()),

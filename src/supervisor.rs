@@ -15,7 +15,7 @@ use std::io::{BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ use crate::proto::{clean, read_line, FromWorker, ToWorker, MAX_LINE};
 use crate::sandbox::{self, Boxed, ContainerSid};
 use crate::sockets::{self, Kind, Where};
 use crate::store::{self, Prefs};
-use crate::view::{self, Act, Command, FileRow, Info, Light, Reply, Row, Shared, Source};
+use crate::view::{self, Act, Command, FileRow, Info, Leaving, Light, Reply, Row, Shared, Source};
 use crate::{dns, power};
 
 const TICK: Duration = Duration::from_millis(500);
@@ -40,6 +40,13 @@ const TICK: Duration = Duration::from_millis(500);
 const ENOUGH_NODES: i64 = 10;
 /// Most bytes of worker messages waiting at once.
 const MAX_WAITING: usize = 128 * 1024 * 1024;
+/// The worker answers at least once a second. One that says nothing for this
+/// long is frozen. A disk that has to wake up first takes maybe 15 seconds.
+const FROZEN: Duration = Duration::from_secs(45);
+/// So many torrents may run beside the ones that are downloading or sharing
+/// right now. Nobody is asking for these, so they cost almost nothing, but
+/// together they must not be too many: 400 at once made a VPN drop.
+const QUIET_ONES: u32 = 35;
 /// Most log lines a minute that the worker can cause.
 const WORKER_LINES: u32 = 120;
 /// Statistics and history are written this often.
@@ -74,12 +81,24 @@ struct WorkerConn {
     rx: Receiver<(usize, Option<FromWorker>)>,
     /// Bytes of messages waiting for us. The reader pauses above a limit.
     waiting: Arc<AtomicUsize>,
+    /// What it's told goes through a thread of its own: a frozen worker doesn't
+    /// read, and must never stop us from watching the VPN or from closing.
+    lines: Sender<String>,
+    unsent: Arc<AtomicUsize>,
+    /// Since when it owes us an answer.
+    owes: Option<Instant>,
+    stuck: bool,
 }
 
 impl WorkerConn {
-    fn took(&self, n: usize, m: Option<FromWorker>) -> Option<FromWorker> {
+    fn took(&mut self, n: usize, m: Option<FromWorker>) -> Option<FromWorker> {
         self.waiting.fetch_sub(n, Ordering::Relaxed);
+        self.owes = None;
         m
+    }
+
+    fn frozen(&self) -> bool {
+        self.stuck || self.owes.is_some_and(|t| t.elapsed() > FROZEN)
     }
 }
 
@@ -216,6 +235,21 @@ struct Ask {
     to: Asker,
 }
 
+/// How many run at the same time. Ones nobody is asking for don't take up a
+/// place, but there's a lid on everything together.
+pub fn queue(c: &Config) -> String {
+    let (d, s) = (c.active_downloads.clamp(1, 100), c.active_seeds.min(200));
+    format!(
+        "active_downloads={d}\n\
+         active_seeds={s}\n\
+         active_limit={}\n\
+         active_checking=1\n\
+         dont_count_slow_torrents=true\n\
+         auto_manage_interval=10\n",
+        d + s + QUIET_ONES
+    )
+}
+
 fn local_day_minute() -> (u32, u32) {
     let t = unsafe {
         let mut t = std::mem::zeroed();
@@ -343,6 +377,9 @@ pub struct Supervisor {
     last_heartbeat: Instant,
     last_scan: Instant,
     last_failed_try: Instant,
+    leaving: Leaving,
+    /// Every torrent in our folder was given to the worker once.
+    scanned: bool,
 }
 
 struct WakeRecord {
@@ -435,11 +472,14 @@ impl Supervisor {
             last_heartbeat: old,
             last_scan: old,
             last_failed_try: old,
+            leaving: Leaving::default(),
+            scanned: false,
         })
     }
 
     /// With a window: it sends commands and reads `view`.
-    pub fn connect(&mut self, window: Receiver<Command>, view: Shared, book: Book) {
+    pub fn connect(&mut self, window: Receiver<Command>, view: Shared, book: Book, leaving: Leaving) {
+        self.leaving = leaving;
         self.window = Some(window);
         self.view = view;
         self.book = Some(book);
@@ -495,23 +535,14 @@ impl Supervisor {
         let c = &self.cfg;
         let (down, up) = if self.slow { (c.slow_down, c.slow_up) } else { (c.down_limit, c.up_limit) };
         let bytes = |k: u32| k.min(2_000_000) * 1024;
-        let (d, s) = (c.active_downloads.clamp(1, 100), c.active_seeds.min(200));
-        // Ones nobody is sharing don't take up a place, but there's a lid on
-        // everything together.
         format!(
             "in_enc_policy={enc}\n\
              out_enc_policy={enc}\n\
              download_rate_limit={}\n\
-             upload_rate_limit={}\n\
-             active_downloads={d}\n\
-             active_seeds={s}\n\
-             active_limit={}\n\
-             active_checking=1\n\
-             dont_count_slow_torrents=true\n\
-             auto_manage_interval=10\n",
+             upload_rate_limit={}\n{}",
             bytes(down),
             bytes(up),
-            d + s + 15,
+            queue(c),
         )
     }
 
@@ -534,11 +565,25 @@ impl Supervisor {
 
     fn send(&mut self, m: ToWorker) {
         let Some(w) = self.worker.as_mut() else { return };
-        let ok = match w.boxed.input.as_mut() {
-            Some(inp) => writeln!(inp, "{}", m.encode()).and_then(|_| inp.flush()).is_ok(),
-            None => false,
-        };
-        if !ok {
+        // Thousands of torrents at the start: let it catch up, so that they
+        // don't all lie in the memory.
+        let start = Instant::now();
+        while !w.stuck && w.unsent.load(Ordering::Relaxed) > MAX_WAITING {
+            if self.leaving.asked() {
+                return;
+            }
+            w.stuck = start.elapsed() > Duration::from_secs(10);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if w.stuck {
+            return;
+        }
+        if matches!(m, ToWorker::Report) {
+            w.owes.get_or_insert_with(Instant::now);
+        }
+        let line = m.encode();
+        w.unsent.fetch_add(line.len(), Ordering::Relaxed);
+        if w.lines.send(line).is_err() {
             log!("worker: can't reach it any more");
         }
     }
@@ -547,12 +592,15 @@ impl Supervisor {
     fn wait_for(&mut self, what: &str, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
+            if self.leaving.asked() {
+                return Err("closing".into());
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(format!("worker didn't say '{what}' in time"));
             }
-            let msg = match self.worker.as_ref() {
-                Some(w) => w.rx.recv_timeout(left.min(Duration::from_millis(200))).map(|(n, m)| w.took(n, m)),
+            let msg = match self.worker.as_mut() {
+                Some(w) => w.rx.recv_timeout(left.min(Duration::from_millis(100))).map(|(n, m)| w.took(n, m)),
                 None => return Err("no worker".into()),
             };
             match msg {
@@ -588,6 +636,19 @@ impl Supervisor {
         let stderr = log::worker_errors(&self.home).map_err(|e| e.to_string())?;
         let mut boxed = sandbox::spawn(&self.exe, &self.cfg.download_dir, &self.sid, stderr, sandbox::mitigations())?;
         let output = boxed.output.take().ok_or("no output pipe")?;
+        let mut input = boxed.input.take().ok_or("no input pipe")?;
+        let (lines, to_write) = mpsc::channel::<String>();
+        let unsent = Arc::new(AtomicUsize::new(0));
+        let left = unsent.clone();
+        // Ends when the worker is gone or nobody has anything to say any more.
+        std::thread::spawn(move || {
+            for l in to_write {
+                if writeln!(input, "{l}").and_then(|_| input.flush()).is_err() {
+                    return;
+                }
+                left.fetch_sub(l.len(), Ordering::Relaxed);
+            }
+        });
         // Both the number and the size of waiting messages are limited, so a
         // worker that talks without end only fills its own pipe.
         let (tx, rx) = mpsc::sync_channel(4096);
@@ -617,7 +678,7 @@ impl Supervisor {
             }
         });
         log!("worker: started in its box (process {})", boxed.pid);
-        self.worker = Some(WorkerConn { boxed, rx, waiting });
+        self.worker = Some(WorkerConn { boxed, rx, waiting, lines, unsent, owes: None, stuck: false });
         self.wait_for("ready", Duration::from_secs(15))?;
         // Start libtorrent with listening off and paused: nothing goes out yet.
         if self.test_endpoint {
@@ -633,7 +694,7 @@ impl Supervisor {
         self.send(ToWorker::Pause);
         self.added_files.clear();
         // It reads what may only just have been changed.
-        self.writer.wait(Duration::from_secs(60));
+        self.save_files(Duration::from_secs(60), Duration::ZERO);
         self.scan_torrents();
         Ok(())
     }
@@ -641,13 +702,14 @@ impl Supervisor {
     fn stop_worker(&mut self, why: &str) {
         if let Some(mut w) = self.worker.take() {
             log!("worker: stopping ({why})");
-            if let Some(inp) = w.boxed.input.as_mut() {
-                let _ = writeln!(inp, "{}", ToWorker::Quit.encode());
-                let _ = inp.flush();
-            }
+            let _ = w.lines.send(ToWorker::Quit.encode());
             // Everything is saved by now; it only says goodbye to the trackers.
-            if w.boxed.wait(2000).is_none() {
-                log!("worker: didn't stop in 2 s, ended it");
+            let start = Instant::now();
+            while w.boxed.wait(50).is_none() {
+                if start.elapsed() > Duration::from_millis(if self.leaving.hurry() { 300 } else { 2000 }) {
+                    log!("worker: didn't stop in time, ended it");
+                    break;
+                }
             }
             w.boxed.kill();
         }
@@ -660,12 +722,30 @@ impl Supervisor {
         match self.start_worker() {
             Ok(()) => true,
             Err(e) => {
-                log!("worker: can't start: {e}");
-                tell(Problem::EngineStart, Detail::None);
-                self.worker = None;
+                self.no_start(&e);
                 false
             }
         }
+    }
+
+    fn no_start(&mut self, why: &str) {
+        log!("worker: can't start: {why}");
+        if !self.leaving.asked() {
+            tell(Problem::EngineStart, Detail::None);
+        }
+        self.worker = None;
+    }
+
+    /// Waits until everything is written, but not longer than `most`, or than
+    /// `hurry` if Windows is shutting down.
+    fn save_files(&self, most: Duration, hurry: Duration) -> bool {
+        let start = Instant::now();
+        while !self.writer.wait(Duration::from_millis(50)) {
+            if start.elapsed() > if self.leaving.hurry() { hurry } else { most } {
+                return false;
+            }
+        }
+        true
     }
 
     // ---------- torrents ----------
@@ -687,11 +767,15 @@ impl Supervisor {
             (place.get(stem.as_str()).copied().unwrap_or(usize::MAX), f.clone())
         });
         for f in files {
+            if self.leaving.asked() {
+                return;
+            }
             if let Err(e) = self.add_file(f.clone(), None) {
                 log!("torrent: {} skipped ({e})", f.file_name().unwrap_or_default().to_string_lossy());
                 tell(Problem::TorrentRestore, Detail::None);
             }
         }
+        self.scanned = true;
     }
 
     /// Gives a .torrent or .magnet from our own folder to the worker.
@@ -759,6 +843,11 @@ impl Supervisor {
     }
 
     fn save_order(&self) {
+        // Not before every place is known: closed right after the start, only
+        // some of them would be written down and the rest would lose theirs.
+        if !self.scanned || !self.adding.is_empty() || self.torrents.values().any(|t| !t.seen) {
+            return;
+        }
         let mut v: Vec<(i64, String)> = self
             .torrents
             .values()
@@ -783,6 +872,9 @@ impl Supervisor {
     fn commands(&mut self, mut wait: Duration) -> bool {
         let start = Instant::now();
         loop {
+            if self.leaving.hurry() {
+                return false;
+            }
             let Some(rx) = self.window.as_ref() else {
                 std::thread::sleep(wait);
                 return true;
@@ -1435,8 +1527,8 @@ impl Supervisor {
         let local = a.ipv4[0];
         let gw = self.gateway(a);
         let sock = natpmp::vpn_udp_socket(local, a.if_index).map_err(natpmp::Error::Socket)?;
-        let udp = natpmp::map(&sock, gw, Proto::Udp, self.local_port)?;
-        let tcp = natpmp::map(&sock, gw, Proto::Tcp, self.local_port)?;
+        let udp = natpmp::map(&sock, gw, Proto::Udp, self.local_port, &self.leaving)?;
+        let tcp = natpmp::map(&sock, gw, Proto::Tcp, self.local_port, &self.leaving)?;
         if udp.public_port != tcp.public_port {
             log!("port: the VPN gave different ports for UDP ({}) and TCP ({}); using TCP's", udp.public_port, tcp.public_port);
         }
@@ -1452,7 +1544,7 @@ impl Supervisor {
         }
         self.natpmp_epoch = Some(tcp.epoch);
         if self.test_endpoint {
-            if let Ok(ip) = natpmp::public_address(&sock, gw) {
+            if let Ok(ip) = natpmp::public_address(&sock, gw, &self.leaving) {
                 let _ = fs::write(self.home.join("test-endpoint.txt"), format!("{ip}:{}", tcp.public_port));
             }
         }
@@ -1490,7 +1582,7 @@ impl Supervisor {
         let server = self.name_server(a);
         let mut nodes = Vec::new();
         for (name, port) in DHT_BOOTSTRAP {
-            match dns::resolve(name, server, a.ipv4[0], a.if_index) {
+            match dns::resolve(name, server, a.ipv4[0], a.if_index, &self.leaving) {
                 Ok(ips) => nodes.extend(ips.iter().take(2).map(|ip| format!("{ip}:{port}"))),
                 Err(e) => log!("DHT: couldn't look up a start node through the VPN: {e}"),
             }
@@ -1571,8 +1663,7 @@ impl Supervisor {
             let _ = fs::remove_file(f);
         }
         if let Err(e) = self.start_worker() {
-            log!("worker: can't start: {e}");
-            tell(Problem::EngineStart, Detail::None);
+            self.no_start(&e);
         }
         loop {
             let file = self.home.join("stop");
@@ -1595,21 +1686,40 @@ impl Supervisor {
         }
     }
 
-    /// Saves everything and ends the worker, in a few seconds at most.
+    /// Saves everything and ends the worker, in a few seconds at most. When
+    /// Windows shuts down: in about two, also with a frozen worker.
     fn finish(&mut self) {
+        self.leaving.say(false); // also stopped by a file, or by a window that's gone
         self.send(ToWorker::SaveResume { only_if_needed: true });
+        // In a hurry, first what needs no answer from the worker.
+        let early = self.leaving.hurry();
+        if early {
+            self.save_order();
+            self.save_book();
+        }
         let start = Instant::now();
         self.last_resume_at = start;
-        while start.elapsed() < Duration::from_secs(3) && self.last_resume_at.elapsed() < Duration::from_millis(600) {
+        while self.worker.is_some() {
+            let (most, quiet) = if self.leaving.hurry() { (1000, 300) } else { (3000, 600) };
+            if start.elapsed() >= Duration::from_millis(most) || self.last_resume_at.elapsed() >= Duration::from_millis(quiet) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(20));
             self.drain();
         }
-        self.save_order();
-        self.save_book();
+        if !early {
+            self.save_order();
+            self.save_book();
+        }
         self.stop_worker("asked to stop");
-        if !self.writer.wait(Duration::from_secs(15)) {
-            log!("not everything could be saved in 15 s; some progress is checked again next time");
+        if !self.save_files(Duration::from_secs(15), Duration::from_millis(600)) {
+            log!("not everything could be saved in time; some progress is checked again next time");
             tell(Problem::ProgressSave, Detail::None);
+        }
+        // Nobody has to wait for this one: without us it runs out in a minute.
+        if self.leaving.hurry() {
+            log!("stopped, in a hurry.");
+            return;
         }
         if let (true, Some(_), Some(a)) = (self.cfg.natpmp, self.port, self.vpn.clone()) {
             if let Ok(sock) = natpmp::vpn_udp_socket(a.ipv4[0], a.if_index) {
@@ -1626,7 +1736,7 @@ impl Supervisor {
         // from watching the VPN.
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(250) {
-            let msg = match self.worker.as_ref() {
+            let msg = match self.worker.as_mut() {
                 Some(w) => w.rx.try_recv().map(|(n, m)| w.took(n, m)),
                 None => return,
             };
@@ -1664,6 +1774,10 @@ impl Supervisor {
         // Windows reports one wake twice if somebody uses the PC; count it once.
         if slept_ms > 2000 {
             self.torrents.values_mut().for_each(|t| t.told = None);
+            // It couldn't answer asleep.
+            if let Some(w) = self.worker.as_mut() {
+                w.owes = None;
+            }
         }
         if slept_ms > 2000 || (pc.1 > self.power_counts.1 && self.sleep_announced) {
             self.sleep_announced = false;
@@ -1710,13 +1824,24 @@ impl Supervisor {
             if self.last_failed_try.elapsed() > Duration::from_secs(10) {
                 self.last_failed_try = Instant::now();
                 if let Err(e) = self.start_worker() {
-                    log!("worker: can't start: {e}");
-                    tell(Problem::EngineStart, Detail::None);
-                    self.worker = None;
+                    self.no_start(&e);
                 }
                 if self.state != State::NoVpn {
                     self.set_state(State::Starting, "worker restarted");
                 }
+            }
+            if self.worker.is_none() {
+                return;
+            }
+        }
+
+        // It must also answer. One that doesn't is ended and started again.
+        if self.worker.as_ref().is_some_and(WorkerConn::frozen) {
+            log!("worker: FROZEN, nothing heard from it for {} s; starting it again", FROZEN.as_secs());
+            tell(Problem::EngineSilent, Detail::None);
+            self.go_quiet();
+            if self.restart_worker("frozen") && self.state != State::NoVpn {
+                self.set_state(State::Starting, "fresh worker");
             }
             if self.worker.is_none() {
                 return;
@@ -1791,6 +1916,7 @@ impl Supervisor {
                             self.last_renew = Instant::now();
                             self.renew_failures = 0;
                         }
+                        Err(_) if self.leaving.asked() => return,
                         Err(e) => {
                             if !self.port_error_logged {
                                 log!("port: no answer yet ({e}); trying again");
@@ -2325,6 +2451,52 @@ mod attack {
         assert!(b.history[&id].link == "magnet:?xt=a" && b.history[&id].removed > 0 && b.history[&id].added == 7);
         let t = b.traffic.values().next().unwrap();
         assert!(t[0] >= 60 && t[0] < 1 << 60 && t[2] >= 40);
+    }
+
+    /// Closed again before the worker has told all places: the order stays.
+    #[test]
+    fn closing_early_keeps_the_order() {
+        let mut s = victim();
+        let order = s.home.join("order.txt");
+        let kept = || fs::read_to_string(&order).unwrap();
+        fs::write(&order, "b\na\n").unwrap();
+        s.save_order();
+        assert_eq!(kept(), "b\na\n");
+        for n in ["a", "b"] {
+            fs::write(s.torrents_dir().join(n).with_extension("torrent"), "d").unwrap();
+        }
+        s.scan_torrents();
+        s.save_order();
+        assert_eq!(kept(), "b\na\n");
+        // "b" was given to it first, so it has the first token.
+        let (t, n) = (s.token, "1 ".repeat(at::COUNT));
+        let row = |s: &mut Supervisor, token, id: &str, place: &str| {
+            say(s, &FromWorker::Added(token, id.repeat(40)).encode());
+            let mut f: Vec<&str> = n.split_whitespace().collect();
+            f[at::PLACE] = place;
+            say(s, &ev("torrent", &format!("{} {}", id.repeat(40), f.join(" "))));
+        };
+        row(&mut s, t - 1, "b", "1");
+        s.save_order();
+        assert_eq!(kept(), "b\na\n");
+        row(&mut s, t, "a", "0");
+        s.save_order();
+        assert_eq!(kept(), "a\nb\n");
+        // Without a worker, or with a frozen one, closing is quick.
+        s.leaving.say(true);
+        let start = Instant::now();
+        s.finish();
+        assert!(start.elapsed() < Duration::from_secs(2) && kept() == "a\nb\n");
+    }
+
+    /// Enough for a long list, far from what made a VPN drop.
+    #[test]
+    fn how_many_run_at_once() {
+        let mut s = victim();
+        let lid = |s: &Supervisor| s.live_settings().lines().find_map(|l| l.strip_prefix("active_limit=")?.parse::<u32>().ok()).unwrap();
+        assert_eq!(lid(&s), 50);
+        (s.cfg.active_downloads, s.cfg.active_seeds) = (0, 0);
+        assert_eq!(lid(&s), 36);
     }
 
     /// What was added, stopped and ordered is still so after a restart.

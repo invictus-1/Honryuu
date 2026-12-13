@@ -139,7 +139,7 @@ pub fn start_lookups() {
             let wait = pace.lock().unwrap_or_else(|e| e.into_inner()).wait(std::time::Instant::now());
             std::thread::sleep(wait);
             let ns = *NAME_SERVER.lock().unwrap_or_else(|e| e.into_inner());
-            let ips = ns.and_then(|n| crate::dns::resolve(&host, n.server, n.local, n.if_index).ok()).unwrap_or_default();
+            let ips = ns.and_then(|n| crate::dns::resolve(&host, n.server, n.local, n.if_index, &crate::view::Leaving::default()).ok()).unwrap_or_default();
             finish_lookup(token, &ips);
         });
     }
