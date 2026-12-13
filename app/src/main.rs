@@ -7,6 +7,7 @@
 
 mod move_in;
 mod tray;
+mod watching;
 
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
@@ -46,6 +47,7 @@ struct App {
     next: AtomicU32,
     closing: AtomicBool,
     moving: move_in::Moving,
+    watching: watching::Shared,
     /// The last run ended without closing, and nobody has been told yet.
     crashed: AtomicBool,
     /// Started with a folder of its own: a test. It never offers itself to Windows.
@@ -151,22 +153,21 @@ impl App {
         Ok(())
     }
 
-    /// Looks into a .torrent file: what's in it, or why it can't be used.
-    fn look(&self, path: &Path, noted: &mut Noted) -> Value {
+    /// Reads a .torrent file and looks into it, or says why it can't be used.
+    fn read(&self, path: &Path, noted: &mut Noted) -> Res<(Vec<u8>, Info)> {
         let mut once = |p: Problem, d: Detail| {
             if !noted.contains(&p) {
                 noted.push(p);
                 note(p, d);
             }
         };
-        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let read = std::fs::metadata(path).and_then(|m| if m.is_file() && m.len() <= BIGGEST { std::fs::read(path).map(Some) } else { Ok(None) });
         if let Err(e) = &read {
             once(Problem::TorrentOpen, e.into());
         }
         let readable = read.is_ok();
         let r = read
-            .map_err(|_| "It can't be read.".to_string())
+            .map_err(|_| watching::CANT_READ.to_string())
             .and_then(|b| b.ok_or_else(|| "That isn't a torrent.".into()))
             .and_then(|bytes| {
                 // A torrent always starts like this. Saves the box some nonsense.
@@ -176,7 +177,18 @@ impl App {
                 let info: Info = self.ask(|reply| Command::Inspect { torrent: bytes.clone(), reply })?;
                 Ok((bytes, info))
             });
-        match r {
+        if let Err(e) = &r {
+            if readable && e != NOT_RUNNING && e != NO_ANSWER && e != NOT_YET {
+                once(Problem::TorrentDamaged, Detail::None);
+            }
+        }
+        r
+    }
+
+    /// The same for the page, which adds it later, or not.
+    fn look(&self, path: &Path, noted: &mut Noted) -> Value {
+        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match self.read(path, noted) {
             Ok((bytes, info)) => {
                 let token = self.next.fetch_add(1, Ordering::Relaxed);
                 let mut looked = lock(&self.looked);
@@ -189,12 +201,7 @@ impl App {
                     "there": lock(&self.view).rows.contains_key(&info.id), "files": files_json(&info.files),
                 })
             }
-            Err(e) => {
-                if readable && e != NOT_RUNNING && e != NO_ANSWER && e != NOT_YET {
-                    once(Problem::TorrentDamaged, Detail::None);
-                }
-                json!({ "file": honryuu::proto::clean(file, 200), "problem": plain(&e) })
-            }
+            Err(e) => json!({ "file": clean(file, 200), "problem": plain(&e) }),
         }
     }
 }
@@ -325,6 +332,7 @@ fn choose(app: State<App>, vpn: String, folder: String) -> Res<()> {
     let a = adapters::list().into_iter().find(|a| a.guid == vpn && a.is_vpn()).ok_or("That VPN isn't there any more.")?;
     let folder = store::tidy(Path::new(&folder));
     store::folder_ok(&folder)?;
+    watching::not_around_watched(app.config().as_ref(), &folder)?;
     std::fs::create_dir_all(&folder).map_err(|e| {
         note(Problem::Folder, &e);
         "That folder can't be made. Choose another one."
@@ -524,6 +532,7 @@ fn move_to(handle: AppHandle, window: tauri::WebviewWindow, app: State<App>, ids
 fn start_move(app: &App, ids: Vec<String>, folder: &Path) -> Res<()> {
     let folder = store::tidy(folder);
     relocate::folder_allowed(&folder)?;
+    watching::not_watched(app.config().as_ref(), &folder)?;
     app.send(Command::Move { ids, folder })
 }
 
@@ -627,7 +636,7 @@ fn settings(app: State<App>) -> Res<Value> {
     let mut v = json!({
         "vpn": c.vpn.guid, "vpn_name": c.vpn.friendly_name, "folder": c.download_dir.to_string_lossy(),
         "dht": c.dht, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
-        "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history,
+        "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start,
     });
     for k in NUMBERS {
         v[k] = json!(c.number(k).map(|x| *x));
@@ -647,6 +656,7 @@ fn set(app: State<App>, name: String, value: Value) -> Res<()> {
         "slow_on" => c.slow_on = flag()?,
         "slow_plan" => c.slow_plan = flag()?,
         "history" => c.history = flag()?,
+        "watch_start" => c.watch_start = flag()?,
         "natpmp" => {
             c.natpmp = flag()?;
             again = true;
@@ -874,7 +884,9 @@ fn main() {
             look_at,
             #[cfg(feature = "testing")]
             move_there,
-            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
+            #[cfg(feature = "testing")]
+            watching::watch_there,
+            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end
         ])
         .setup(move |app| {
@@ -905,6 +917,7 @@ fn main() {
                 next: AtomicU32::new(1),
                 closing: AtomicBool::new(false),
                 moving: Default::default(),
+                watching: Default::default(),
                 crashed: AtomicBool::new(crashed),
                 separate: alone,
             });
@@ -955,6 +968,7 @@ fn main() {
                     tray::go_away(app.handle());
                 }
             }
+            watching::start(app.handle());
             if tray::start(app.handle()).is_err() {
                 note(Problem::ClockIcon, Detail::None);
             }

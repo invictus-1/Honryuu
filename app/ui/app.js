@@ -214,6 +214,9 @@ function pick(id, ev) {
   } else if (ev.ctrlKey) {
     if (!picked.delete(id)) picked.add(id);
     anchor = id;
+  } else if (ev.detail === 1 && picked.size === 1 && picked.has(id)) {
+    picked.clear(); // a second click lets go of it, a double click doesn't
+    anchor = id;
   } else {
     picked = new Set([id]);
     anchor = id;
@@ -230,7 +233,14 @@ function move(to, ev) {
   if (y < list.scrollTop) list.scrollTop = y;
   else if (y + STEP + $("heads").offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = y + STEP + $("heads").offsetHeight - list.clientHeight + 8;
 }
-list.addEventListener("click", ev => { if (ev.target === list || ev.target === space) { picked.clear(); redraw(); side(); } });
+function unpick() {
+  if (!picked.size) return;
+  picked.clear();
+  redraw();
+  side();
+}
+// A click next to the torrents lets go of them. Not on buttons, and not on what's shown about them.
+$("app").addEventListener("click", ev => { if (!ev.target.closest(".row, .line, #heads, #side, #paper, button, input, select, label")) unpick(); });
 list.addEventListener("keydown", ev => {
   const at = shown.findIndex(r => r.id === cursor), page = Math.max(1, Math.floor(list.clientHeight / STEP) - 1);
   const to = { ArrowDown: at + 1, ArrowUp: at < 0 ? 0 : at - 1, PageDown: at + page, PageUp: at - page, Home: 0, End: shown.length - 1 }[ev.key];
@@ -240,7 +250,6 @@ list.addEventListener("keydown", ev => {
   else if (ev.key === "Enter" && picked.size === 1) showFiles([...picked][0]);
   else if (ev.key === "F2" && picked.size === 1) askName([...picked][0]);
   else if (ev.key === "Delete" && picked.size) askRemove([...picked]);
-  else if (ev.key === "Escape") { picked.clear(); redraw(); side(); }
   else if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
     const p = live.get(cursor);
     if (p && picked.size) { const b = p.e.getBoundingClientRect(); rowMenu(b.left + 60, b.top + 40); }
@@ -603,7 +612,7 @@ function side() {
   const name = h("h3"), body = h("div.page");
   const pages = [["about", "Overview"], ["files", "Files"], ["trackers", "Trackers"], ["people", "People"]];
   const bar = h("div.pages", { role: "tablist" }, pages.map(([k, n]) => h("button", { role: "tab", "data-k": k, onclick: () => { page = k; openPage(); } }, n)));
-  s.replaceChildren(h("header", {}, name, h("button.icon", { "aria-label": "Close", title: "Close", onclick: () => { picked.clear(); redraw(); side(); } }, shape("0 0 16 16", CROSS))), bar, body);
+  s.replaceChildren(h("header", {}, name, h("button.icon", { "aria-label": "Close", title: "Close", onclick: unpick }, shape("0 0 16 16", CROSS))), bar, body);
   sideParts = { name, body, bar };
   openPage();
   redraw();
@@ -868,6 +877,24 @@ function starting(s) {
   draw();
   return all;
 }
+/** The folder whose new torrent files are added by themselves. */
+function watching(c) {
+  const b = h("button.switch", { role: "switch", "aria-label": "Add new torrents from a folder" });
+  const where = h("div"), all = h("div", {}, set("Add new torrents from a folder", "Every new torrent file you put in it is added by itself. What's in there already stays out.", b), where, set("Start them right away", "Off: they're added paused and wait for you.", flip(c, "watch_start")));
+  const change = async (on, other) => {
+    b.disabled = true;
+    try { c.watch = await invoke("watch_set", { on, other }); draw(); } catch (e) { bad(e); }
+    b.disabled = false;
+  };
+  const draw = () => {
+    b.setAttribute("aria-checked", c.watch.on);
+    where.hidden = all.lastChild.hidden = !c.watch.on;
+    where.replaceChildren(set("The folder", c.watch.folder, h("button.plain", { onclick: () => change(true, true) }, "Change")), set("", "Best is a folder only for this. In your Downloads folder, a website could put a torrent there too."));
+  };
+  b.addEventListener("click", () => change(!c.watch.on, false));
+  draw();
+  return all;
+}
 async function settings() {
   let c, o, s;
   try { [c, o, s] = await Promise.all([invoke("settings"), invoke("opens_state"), invoke("startup_state")]); } catch (e) { bad(e); return; }
@@ -906,6 +933,8 @@ async function settings() {
       set("Sharing at the same time", null, field(c, "active_seeds", { max: 200 })),
       set("Stop sharing after", "Of the torrent's own size. 100% gives back as much as you took, 0 never stops.", field(c, "stop_percent", { max: 1000000 }), "%"),
       set("Or after", "0 never stops.", field(c, "stop_minutes", { max: 100000, times: 60 }), "hours"),
+      h("h3", {}, "Watched folder"),
+      watching(c),
       h("h3", {}, "Closing and starting"),
       set("Keep running when the window is closed", "It stays as a small icon next to the clock. Click it to open the window, right-click it to close Honryuu completely.", stays),
       s.can && starting(s),
@@ -1091,6 +1120,8 @@ addEventListener("keydown", ev => {
     ev.preventDefault();
     if (ev.key.toLowerCase() === "f" && !$("app").hidden && !boxes.length) { if (place === "stats") go("list"); $("q").select(); }
   }
+  // A menu or a small window takes Escape for itself.
+  if (ev.key === "Escape" && !ev.defaultPrevented && !floating && !boxes.length && !typing(ev)) unpick();
   if (ev.ctrlKey && ev.key === "o" && !$("app").hidden && !boxes.length) { ev.preventDefault(); pickTorrents(); }
 });
 addEventListener("paste", ev => {

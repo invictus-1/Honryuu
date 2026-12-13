@@ -26,6 +26,7 @@ pub mod startup;
 pub mod store;
 pub mod supervisor;
 pub mod view;
+pub mod watch;
 #[cfg(feature = "engine")]
 pub mod wall;
 #[cfg(feature = "engine")]

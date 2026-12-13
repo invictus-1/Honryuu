@@ -25,7 +25,7 @@ use crate::moving::{self, name_ok, UNFINISHED};
 use crate::problem_list::Problem;
 use crate::sandbox::{self, ContainerSid};
 use crate::store::{self, write_whole, NotOk, Prefs};
-use crate::supervisor::{box_places, tell};
+use crate::supervisor::tell;
 
 /// What a copy is called until everything has arrived. Only files with this
 /// ending are ever deleted at the new place.
@@ -142,8 +142,7 @@ fn low(p: &Path) -> String {
 
 /// Whether the box may use everything in this folder already.
 fn open_to_box(j: &Job, folder: &Path) -> bool {
-    let me = low(folder);
-    box_places(&j.home).iter().chain([&j.download_dir]).map(|k| low(k)).any(|k| !k.is_empty() && (me == k || me.starts_with(&format!("{k}\\"))))
+    crate::watch::open_to_box(&j.home, &j.download_dir, folder)
 }
 
 fn own_paths(j: &Job) -> Option<Vec<moving::OwnFile>> {

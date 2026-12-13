@@ -17,6 +17,11 @@ pub struct Config {
     /// A port typed in by hand (0 = none). Used when NAT-PMP is off.
     pub manual_port: u16,
     pub download_dir: PathBuf,
+    /// New torrent files in this folder are added by themselves (watch.rs).
+    pub watch: bool,
+    pub watch_dir: PathBuf,
+    /// Off: they're added paused.
+    pub watch_start: bool,
     pub dht: bool,
     /// Encrypted connections only (fewer people to connect to).
     pub require_encryption: bool,
@@ -54,6 +59,9 @@ impl Default for Config {
             natpmp_gateway: None,
             manual_port: 0,
             download_dir: PathBuf::new(),
+            watch: false,
+            watch_dir: PathBuf::new(),
+            watch_start: true,
             dht: true,
             require_encryption: false,
             down_limit: 0,
@@ -154,6 +162,9 @@ impl Config {
                 "manual_port" => c.manual_port = v.parse().map_err(|_| bad())?,
                 "history" => c.history = parse_bool(v).unwrap_or(true),
                 "download_dir" => c.download_dir = PathBuf::from(v),
+                "watch" => c.watch = parse_bool(v).ok_or_else(bad)?,
+                "watch_dir" => c.watch_dir = PathBuf::from(v),
+                "watch_start" => c.watch_start = parse_bool(v).ok_or_else(bad)?,
                 "dht" => c.dht = parse_bool(v).ok_or_else(bad)?,
                 "require_encryption" => c.require_encryption = parse_bool(v).ok_or_else(bad)?,
                 "slow_on" => c.slow_on = parse_bool(v).ok_or_else(bad)?,
@@ -193,6 +204,7 @@ impl Config {
             self.require_encryption
         );
         text.push_str(&format!("slow_on={}\nslow_plan={}\nhistory={}\n", self.slow_on, self.slow_plan, self.history));
+        text.push_str(&format!("watch={}\nwatch_dir={}\nwatch_start={}\n", self.watch, self.watch_dir.display(), self.watch_start));
         let mut me = self.clone();
         for k in NUMBERS {
             text.push_str(&format!("{k}={}\n", me.number(k).map(|x| *x).unwrap_or(0)));
@@ -212,7 +224,7 @@ mod tests {
     #[test]
     fn saved_and_read_back() {
         let home = std::env::temp_dir().join(format!("honryuu-conf-{}", std::process::id()));
-        let mut c = Config { download_dir: "C:\\somewhere\\水".into(), slow_plan: true, ..Config::default() };
+        let mut c = Config { download_dir: "C:\\somewhere\\水".into(), slow_plan: true, watch: true, watch_dir: "D:\\New = 水".into(), watch_start: false, ..Config::default() };
         c.vpn.guid = "{x}".into();
         for (i, k) in NUMBERS.iter().enumerate() {
             *c.number(k).unwrap() = 100 + i as u32;
@@ -223,6 +235,7 @@ mod tests {
             assert_eq!(*d.number(k).unwrap(), 100 + i as u32);
         }
         assert!(d.slow_plan && d.require_vpn && d.download_dir == c.download_dir);
+        assert!(d.watch && d.watch_dir == c.watch_dir && !d.watch_start);
         let _ = fs::remove_dir_all(home);
     }
 

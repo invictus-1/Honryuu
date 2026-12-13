@@ -78,6 +78,10 @@ function choose(part, value) {
   if (place !== "list") go("list");
   list.scrollTop = 0;
   arrange();
+  // What isn't shown any more can't stay chosen.
+  const here = new Set(shown.map(r => r.id));
+  picked = new Set([...picked].filter(id => here.has(id)));
+  side();
   drawMenu();
 }
 
