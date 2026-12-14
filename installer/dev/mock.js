@@ -9,7 +9,8 @@
     if (q.has("fail")) throw "Honryuu is still open. Close it completely with the icon next to the clock, then try again.";
   };
   const answers = {
-    info: () => ({ removing: q.has("remove"), version: "1.0.0", installed: q.has("old") ? "0.9.0" : null, newer: q.has("newer"), fresh: !q.has("old"), desktop: true, open: q.has("old"), lock: false }),
+    info: () => ({ removing: q.has("remove"), version: "1.0.0", installed: q.has("old") ? "0.9.0" : null, newer: q.has("newer"), fresh: !q.has("old"), desktop: true, open: q.has("old") }),
+    locked: async () => { await wait(1); return false; },
     install: work,
     uninstall: async () => { await work(); return { missed: q.has("missed") ? 2 : 0, lock: q.has("lock") }; },
     lock: async () => { await wait(1); return !q.has("fail"); },

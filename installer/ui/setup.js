@@ -68,10 +68,11 @@ function tick(ms) {
 
 function wear(w) {
   water = w;
-  document.documentElement.dataset.theme = w.id;
-  draw(() => Scene.wear(w));
   $$("#waters0 button").forEach(b => b.setAttribute("aria-checked", b.dataset.id === w.id));
-  draw(() => IDEA.water?.(w));
+  draw(() => IDEA.water(w, () => {
+    document.documentElement.dataset.theme = w.id;
+    draw(() => Scene.wear(w));
+  }));
 }
 
 function say(s, text) {
@@ -103,6 +104,7 @@ async function lock(on, button, text, yes, no) {
   const ok = await invoke("lock", { on }).catch(() => false);
   all.forEach(b => { b.disabled = false; });
   text.textContent = ok ? yes : no;
+  if (ok) text.previousSibling.data = "Extra lock in Windows' firewall";
   button.hidden = ok;
   $(FIRST[now], panel(now)).focus({ focusVisible: false });
 }
@@ -141,6 +143,7 @@ addEventListener("keydown", e => { if (e.key === "F5" || (e.ctrlKey && "rRpPfF".
 (async () => {
   listen("progress", e => { real = Math.max(real, Math.min(.99, e.payload)); });
   const i = await invoke("info");
+  $("#win0").classList.toggle("away", i.removing);
   $("#cap").textContent = i.removing ? "Remove Honryuu" : "Honryuu Setup";
   if (i.installed !== null) {
     const same = i.installed === i.version;
@@ -159,12 +162,12 @@ addEventListener("keydown", e => { if (e.key === "F5" || (e.ctrlKey && "rRpPfF".
     $("#b-install").onclick = () => invoke("quit");
   }
   $("#waters0").hidden = i.removing || !i.fresh; // afterwards it's chosen in Honryuu
-  $("#lock").hidden = i.lock;
   draw(() => Scene.start($("#scene")));
   draw(() => IDEA.start({ win: $("#win0"), canvas, ctx, w: W, h: H, dpr, Scene, WATERS, calm }));
   wear(WATERS[0]);
   go(i.removing ? "ask" : "welcome");
   requestAnimationFrame(ms => { last = ms; tick(ms); requestAnimationFrame(() => invoke("show")); });
+  if (!i.removing) $("#lock").hidden = await invoke("locked").catch(() => false);
 })().catch(e => {
   pageError(e);
   $("#hello").textContent = "Something went wrong. Restart the PC and try again.";

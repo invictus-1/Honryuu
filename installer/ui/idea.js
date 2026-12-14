@@ -246,7 +246,7 @@ void main(){
 }`;
 
 let api, gl, glass, gu, look = LOOK.keiryu, calm = false, dark = true;
-let world, worlds = {}, pic = [], front, sceneBack, ox, oc, OS = 1, kTex, oTex, K = { foam: [1, 1, 1], halo: [0, 0, 0] };
+let world, worlds = {}, pic = [], front, ox, oc, OS = 1, kTex, oTex, K = { foam: [1, 1, 1], halo: [0, 0, 0] };
 const a = 860 / 560, H = 353, lerp = (x, y, k) => x + (y - x) * k, cl = (x, l = 0, h = 1) => Math.min(h, Math.max(l, x));
 const ease = (x, e0 = 0, e1 = 1) => { x = cl((x - e0) / (e1 - e0)); return x * x * (3 - 2 * x); };
 let st = "welcome", ts = 0, p = 0, time = 0, due = false, hover = 0, over = false;
@@ -255,19 +255,55 @@ const V = { T: 40, P: 3, S: 1, F: 0, D: 0, W: 0, G: 1, L: -.2, A: 0, B: 0, Bo: 0
 const ring = [1.03, .6, 0, 0], last = [1.07, .13, 0, 0];
 let wc = [1, 0];
 
-const compile = src => {
+// The app's own river isn't needed under ours. With another kind of canvas there it isn't even begun.
+document.querySelector("#scene .back")?.getContext("2d");
+
+// A picture's program takes a fast graphics card 3 to 7 seconds to build, and asking about it makes
+// the whole window wait. So it's begun, asked about only once it's ready, and a still shows until then.
+let side, wanted = null;
+const ready = x => !side || gl.getProgramParameter(x.pr, side.COMPLETION_STATUS_KHR);
+const begin = src => {
   const pr = gl.createProgram();
   for (const [k, s] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, src]]) {
     const o = gl.createShader(k); gl.shaderSource(o, s); gl.compileShader(o);
-    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("idea a: " + gl.getShaderInfoLog(o));
     gl.attachShader(pr, o);
   }
   gl.bindAttribLocation(pr, 0, "p"); gl.linkProgram(pr);
-  if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error("idea a: link");
-  const u = {}, n = gl.getProgramParameter(pr, gl.ACTIVE_UNIFORMS);
-  for (let i = 0; i < n; i++) { const x = gl.getActiveUniform(pr, i).name; u[x] = gl.getUniformLocation(pr, x); }
-  return { pr, u };
+  return { pr, u: null };
 };
+const finish = x => {
+  if (x.u) return;
+  if (!gl.getProgramParameter(x.pr, gl.LINK_STATUS)) throw new Error("idea a: " + (gl.getAttachedShaders(x.pr) || []).map(s => gl.getShaderInfoLog(s)).join() + gl.getProgramInfoLog(x.pr));
+  const u = {}, n = gl.getProgramParameter(x.pr, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const y = gl.getActiveUniform(x.pr, i).name; u[y] = gl.getUniformLocation(x.pr, y); }
+  x.u = u;
+};
+const prepare = w => worlds[w.id] ||= Object.assign(begin(worldFrag(w, LOOK[w.id] || LOOK.keiryu)), { id: w.id, grey: w.grey.split(",").map(Number) });
+/** Every frame: what has become ready is put to use. */
+function arrive() {
+  if (!gl) return;
+  if (!gu) {
+    if (!ready(glass)) return;
+    try { finish(glass); gu = glass.u; } catch (e) { console.error(e); gl = null; if (wanted) wanted.then(); return; }
+  }
+  if (wanted && ready(worlds[wanted.w.id])) { const { w, then } = wanted; wanted = null; change(w, then); }
+  // the other waters, one after the other, while somebody reads
+  if (world && !wanted && st === "welcome" && !calm && Object.values(worlds).every(ready)) {
+    const w = WATERS.find(w => !worlds[w.id]); if (w) prepare(w);
+  }
+}
+function change(w, then) {
+  const before = world;
+  try { finish(worlds[w.id]); world = worlds[w.id]; } catch (e) { console.error(e); }
+  then();
+  dark = !w.light; look = LOOK[w.id] || LOOK.keiryu; K = { foam: rgb("--foam"), halo: rgb("--halo") }; bubblePicture();
+  if (world) api.win.classList.add("a-on");
+  if (before && before !== world) { // the new water spreads from its button
+    pic.reverse(); V.Wp = calm ? .999 : 0;
+    const b = [...document.querySelectorAll("#waters0 button")].find(x => x.title.startsWith(w.name)), r = b?.getBoundingClientRect(), o = api.win.getBoundingClientRect();
+    if (r) wc = [(r.x + 12 - o.x) / 560, 1 - (r.y + 12 - o.y) / 560];
+  }
+}
 const texture = () => {
   const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
   for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
@@ -514,7 +550,6 @@ function paint() {
   due = false;
   const c = api.ctx; c.clearRect(0, 0, 860, 560);
   if (!gl || !world) return;
-  if (sceneBack.width > 2) sceneBack.width = sceneBack.height = 2; // the river under ours needn't work
   // things that stand in the world: leaves from the app's own scene, and the lanterns
   ox.setTransform(1, 0, 0, 1, 0, 0); ox.clearRect(0, 0, oc.width, oc.height); ox.setTransform(OS, 0, 0, OS, 0, 0);
   if (V.lan > 0) for (const l of [...fleet].sort((m, n) => n.z - m.z)) {
@@ -569,15 +604,15 @@ return {
   secs: { work: 8, removing: 6 },
   lines: { work: ["Waking the river…", "Letting the water in…", "The colours are coming back…", "Almost up to the top…"], removing: ["Seeing the lanterns off…", "The river slows down…", "The water goes back…", "Almost still…"] },
   start(x) {
-    api = x; calm = api.calm; front = api.win.querySelector(".front"); sceneBack = api.win.querySelector(".back");
+    api = x; calm = api.calm; front = api.win.querySelector(".front");
     const g = document.createElement("canvas"); g.id = "a-water"; g.setAttribute("aria-hidden", "true");
     const q = Math.min(api.dpr, 1.5); g.width = 860 * q | 0; g.height = 560 * q | 0;
     gl = g.getContext("webgl", { alpha: false, antialias: false });
     if (!gl) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    try { glass = compile(GLASS); } catch (e) { console.error(e); gl = null; return; }
-    gu = glass.u;
+    side = gl.getExtension("KHR_parallel_shader_compile");
+    glass = begin(GLASS);
     for (let i = 0; i < 2; i++) {
       const w = 860, h = 560, tex = texture(), fb = gl.createFramebuffer();
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -588,21 +623,15 @@ return {
     oc = document.createElement("canvas"); OS = q; oc.width = 860 * q; oc.height = 560 * q; ox = oc.getContext("2d");
     const draw = () => { letters(); litImg = lanternPicture(true); coldImg = lanternPicture(false); }; draw();
     document.fonts.load('600 100px "Shippori JP"', "奔流").then(() => { draw(); paint(); });
-    api.win.insertBefore(g, api.canvas); api.win.classList.add("a-on");
+    api.win.insertBefore(g, api.canvas);
     const b = api.win.querySelector('[data-s=welcome] .go0');
     b.addEventListener("pointerenter", () => over = true); b.addEventListener("pointerleave", () => over = false);
     b.addEventListener("focus", () => over = b.matches(":focus-visible")); b.addEventListener("blur", () => over = false);
   },
-  water(w) {
-    dark = !w.light; look = LOOK[w.id] || LOOK.keiryu; K = { foam: rgb("--foam"), halo: rgb("--halo") }; bubblePicture();
-    if (!gl) return;
-    const before = world;
-    try { world = worlds[w.id] ||= Object.assign(compile(worldFrag(w, look)), { id: w.id, grey: w.grey.split(",").map(Number) }); } catch (e) { console.error(e); world = before; return; }
-    if (before && before !== world) { // the new water spreads from its button
-      pic.reverse(); V.Wp = calm ? .999 : 0;
-      const b = [...document.querySelectorAll("#waters0 button")].find(x => x.title.startsWith(w.name)), r = b?.getBoundingClientRect(), o = api.win.getBoundingClientRect();
-      if (r) wc = [(r.x + 12 - o.x) / 560, 1 - (r.y + 12 - o.y) / 560];
-    }
+  /** `then`: gives the page the new colours, in the moment the picture has them too. */
+  water(w, then) {
+    if (!gl) return then();
+    wanted = { w, then }; prepare(w);
   },
   state(s) {
     const was = st; st = s; ts = 0; p = 0; over = false;
@@ -615,6 +644,6 @@ return {
   },
   progress(x) { p = x; },
   // Pictures are painted once after all the steps of one turn, so jumping ahead costs nothing.
-  frame(t, dt) { simulate(dt); if (!due) { due = true; queueMicrotask(paint); } },
+  frame(t, dt) { arrive(); simulate(dt); if (!due) { due = true; queueMicrotask(paint); } },
 };
 })();

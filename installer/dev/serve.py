@@ -9,7 +9,7 @@ import urllib.parse
 ROOT = pathlib.Path(__file__).parent.parent
 LOOK = [ROOT / 'ui', ROOT.parent / 'app' / 'ui']
 IDEAS = ROOT.parent / 'notes' / 'installer-ideas'
-TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html; charset=utf-8', '.woff2': 'font/woff2', '.png': 'image/png'}
+TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html; charset=utf-8', '.woff2': 'font/woff2', '.png': 'image/png', '.webp': 'image/webp'}
 CSP = json.loads((ROOT / 'tauri.conf.json').read_text('utf-8'))['app']['security']['csp']
 
 

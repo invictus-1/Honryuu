@@ -83,7 +83,7 @@ fn info(s: tauri::State<Setup>) -> Value {
     json!({
         "removing": s.removing, "version": steps::VERSION, "installed": steps::installed(&s.place),
         "newer": steps::newer(&s.place), "fresh": steps::fresh(&s.place), "desktop": s.place.desktop.as_ref().is_some_and(|d| d.is_file()),
-        "open": steps::running(&s.place), "lock": s.place.real && firewall::is_on(),
+        "open": steps::running(&s.place),
     })
 }
 
@@ -122,6 +122,13 @@ async fn uninstall(app: AppHandle, everything: bool) -> Result<Value, String> {
         Ok(json!({ "missed": left.places, "files": left.files, "lock": s.place.real && firewall::some() }))
     })
     .await
+}
+
+/// Asked on its own, after the window is there: Windows can need seconds to go through its rules.
+#[tauri::command]
+async fn locked(s: tauri::State<'_, Setup>) -> Result<bool, ()> {
+    let real = s.place.real;
+    tauri::async_runtime::spawn_blocking(move || real && firewall::is_on()).await.map_err(drop)
 }
 
 /// The user pressed the button for it, and Windows asks them once more.
@@ -214,7 +221,7 @@ fn main() {
     let folder = cache.clone();
     tauri::Builder::default()
         .manage(Setup { place, removing, busy: AtomicBool::new(false), removed: AtomicBool::new(false), reopen: AtomicBool::new(false) })
-        .invoke_handler(tauri::generate_handler![info, install, uninstall, lock, launch, show, quit])
+        .invoke_handler(tauri::generate_handler![info, install, uninstall, locked, lock, launch, show, quit])
         .setup(move |app| {
             // The page is inside the program. It gets no way to the internet.
             #[allow(unused_mut)]
