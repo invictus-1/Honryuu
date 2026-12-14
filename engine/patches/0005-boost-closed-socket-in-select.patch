@@ -1,0 +1,41 @@
+--- a/boost/asio/detail/impl/socket_ops.ipp
++++ b/boost/asio/detail/impl/socket_ops.ipp
+@@ -2239,6 +2239,28 @@
+   return result;
+ }
+ 
++#if defined(_MSC_VER)
++// Honryuu: the engine runs with Windows' strict handle checks, where using a
++// closed handle ends the program. The reactor's thread can be about to ask
++// about a socket that another thread closes in that moment. That is expected
++// here: let the call go on, it then fails with WSAENOTSOCK as it does without
++// the checks, and the reactor asks again without that socket. Only this one
++// call, and only this one exception.
++inline int select_closed_is_fine(int nfds, fd_set* readfds,
++    fd_set* writefds, fd_set* exceptfds, timeval* timeout)
++{
++  __try
++  {
++    return ::select(nfds, readfds, writefds, exceptfds, timeout);
++  }
++  __except (GetExceptionCode() == 0xC0000008L // STATUS_INVALID_HANDLE
++      ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH)
++  {
++    return -1;
++  }
++}
++#endif // defined(_MSC_VER)
++
+ int select(int nfds, fd_set* readfds, fd_set* writefds,
+     fd_set* exceptfds, timeval* timeout, boost::system::error_code& ec)
+ {
+@@ -2278,6 +2300,9 @@
+   tv.tv_sec = timeout ? timeout->tv_sec : 0;
+   tv.tv_usec = timeout ? timeout->tv_usec : 0;
+   int result = ::select(nfds, readfds, writefds, exceptfds, timeout ? &tv : 0);
++#elif defined(_MSC_VER)
++  int result = select_closed_is_fine(
++      nfds, readfds, writefds, exceptfds, timeout);
+ #else
+   int result = ::select(nfds, readfds, writefds, exceptfds, timeout);
+ #endif

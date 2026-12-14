@@ -20,6 +20,9 @@
 //!   honryuu-testpeer relocate-check <new folder> <honryuu-engine.exe> <folder on another drive> <adapter>
 //!       moves and renames made-up torrents with the real download part in its
 //!       box. <adapter>: "none", or the id of one. With one, each is also checked completely, read by the box itself.
+//!   honryuu-testpeer reopen-check <new folder> <honryuu-engine.exe> <seconds>
+//!       opens and closes the ports of the real download part in its box, again
+//!       and again, on this PC only. It must still be there at the end.
 //!   honryuu-testpeer cycles <log file> <awake seconds> <sleep seconds>...
 //!       put the PC to sleep and wake it again, once per <sleep seconds> given.
 //!       Needs wake timers allowed in the power plan. Waits until nobody has
@@ -365,6 +368,58 @@ fn sums(dir: &Path) -> std::collections::BTreeMap<String, u64> {
         }
     }
     all
+}
+
+/// Windows ends whoever uses a closed handle in the box. libtorrent's own
+/// threads must not trip over a port that is closed while they wait on it.
+fn reopen_check(dir: &Path, exe: &Path, seconds: u64) -> Result<(), String> {
+    use honryuu::proto::{read_line, FromWorker, ToWorker, MAX_LINE};
+    let text = |e: std::io::Error| e.to_string();
+    let home = dir.join("home");
+    fs::create_dir_all(&home).map_err(text)?;
+    let cfg = Config { download_dir: dir.join("downloads"), ..Config::default() };
+    grant_box(&home, &cfg, exe)?;
+    let nowhere = fs::OpenOptions::new().write(true).open("NUL").map_err(text)?;
+    let mut b = honryuu::sandbox::spawn(exe, &cfg.download_dir, &honryuu::sandbox::ContainerSid::get()?, nowhere, honryuu::sandbox::mitigations())?;
+    let (mut input, output) = (b.input.take().unwrap(), b.output.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(output);
+        while let Ok(Some(l)) = read_line(&mut r, MAX_LINE) {
+            if let Some(FromWorker::Event { kind, text, .. }) = FromWorker::decode(&l) {
+                let _ = tx.send((kind, text));
+            }
+        }
+    });
+    // Many at once: what goes wrong only does so in a tiny moment.
+    const PORTS: u32 = 40;
+    let all: Vec<String> = (2..2 + PORTS).map(|n| format!("127.0.0.{n}:0")).collect();
+    let settings = |on: bool| {
+        let at = if on { all.join(",") } else { String::new() };
+        format!("listen_interfaces={at}\nenable_upnp=false\nenable_natpmp=false\nenable_lsd=false\nenable_dht=false\nenable_outgoing_tcp=false\nalert_mask=-1\n")
+    };
+    let (start, mut times) = (Instant::now(), 0u32);
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let before = times;
+        let _ = writeln!(input, "{}", ToWorker::Settings(settings(true)).encode()).and_then(|_| input.flush());
+        // Wait until they're open, then close them at once.
+        let until = Instant::now() + Duration::from_millis(1500);
+        while times - before < PORTS {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok((k, t)) if k == "listen_ok" && t.starts_with("utp") => times += 1,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = writeln!(input, "{}", ToWorker::Settings(settings(false)).encode()).and_then(|_| input.flush());
+        if let Some(code) = b.wait(0) {
+            return Err(format!("it ended with code {code:#010x} after ports were opened {times} times, {} s", start.elapsed().as_secs()));
+        }
+    }
+    let _ = writeln!(input, "{}", ToWorker::Quit.encode());
+    let end = b.wait(5000);
+    println!("still there after ports were opened {times} times; then closed with code {end:?}");
+    if times < 1000 || end != Some(0) { Err("not good".into()) } else { Ok(()) }
 }
 
 fn relocate_check(dir: &Path, exe: &Path, other: &Path, adapter: &str) -> Result<(), String> {
@@ -805,6 +860,7 @@ fn main() {
         Some("limit-check") if args.len() == 3 => limit_check(Path::new(&args[1]), args[2].parse().unwrap_or(55)),
         Some("close-check") if args.len() == 4 => close_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(40)),
         Some("relocate-check") if args.len() == 5 => relocate_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4]),
+        Some("reopen-check") if args.len() == 4 => reopen_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(60)),
         Some("move-check") if args.len() == 2 => move_check(Path::new(&args[1])),
         Some("run") if args.len() >= 3 => run(Path::new(&args[1]), Path::new(&args[2]), args.get(3).and_then(|x| x.parse().ok()).unwrap_or(0)),
         _ => Err("usage: honryuu-testpeer make-data <file> <MB> | make-torrent <path> <out.torrent> | run <state> <endpoint file> [KB/s]".into()),

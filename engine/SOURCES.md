@@ -13,4 +13,4 @@ Strawberry Perl is only for building OpenSSL. It isn't part of Honryuu.
 
 When unpacking: give each archive its own new, empty folder, and don't run anything from inside those folders except the builds themselves.
 
-The files in `patches` are applied to libtorrent in their order: `patch -p1 --binary < patches/000N-….patch`.
+The files in `patches` are applied in their order: `patch -p1 --binary < patches/000N-….patch`. Those with `boost` in their name belong to Boost, all others to libtorrent.

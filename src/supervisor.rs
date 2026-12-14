@@ -2508,7 +2508,7 @@ pub fn book_not_saved() {
 /// Why the worker ended, if it's one of the numbers Windows gives for a crash.
 /// Any other number is the worker's own choice, and it isn't trusted.
 fn crash_number(code: Option<u32>) -> Detail {
-    const KNOWN: [u32; 9] = [0xc000_0005, 0xc000_0017, 0xc000_001d, 0xc000_0094, 0xc000_00fd, 0xc000_0135, 0xc000_0142, 0xc000_0374, 0xc000_0409];
+    const KNOWN: [u32; 12] = [0xc000_0005, 0xc000_0006, 0xc000_0008, 0xc000_0017, 0xc000_001d, 0xc000_0094, 0xc000_00fd, 0xc000_0135, 0xc000_0142, 0xc000_0374, 0xc000_0409, 0xe06d_7363];
     code.filter(|c| KNOWN.contains(c)).map_or(Detail::None, |c| Detail::System(c as i32))
 }
 
