@@ -31,7 +31,7 @@ async function page(port) {
   const picture = async (f) => writeFileSync(f, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   return { run, picture, errors, close: () => ws.close() };
 }
-const shows = (w, s, secs = 40) => until(() => w.run(`now === ${JSON.stringify(s)}`), secs);
+const shows = (w, s, secs = 40) => until(() => w.run(`now === ${JSON.stringify(s)}`).catch(() => false), secs);
 const start = (exe, ...args) => spawn(exe, args, { env, stdio: 'ignore' });
 
 // 1. installing from the window
@@ -101,13 +101,15 @@ const loads = join(root, 'Torrents');
 mkdirSync(join(home, 'torrents'), { recursive: true });
 mkdirSync(join(loads, 'Film'), { recursive: true });
 writeFileSync(join(loads, 'Film', 'film.mkv'), 'mine');
+const may = (f) => /S-1-15-2-|Honryuu download part|honryuu\.engine/i.test(execFileSync('icacls', [f], { encoding: 'latin1' }));
+check('no rights before', !may(loads));
+writeFileSync(join(home, 'order.txt'), '');
 writeFileSync(join(home, 'engine.conf'), `vpn_guid={00000000-0000-0000-0000-000000000000}\nvpn_name=No such VPN\nvpn_description=None\nvpn_type=53\nrequire_vpn=true\nnatpmp=false\ndht=false\ndownload_dir=${loads}\n`);
 spawn(join(program, 'Honryuu.exe'), ['--home', home, '--quiet'], { env, stdio: 'ignore' });
-const may = (f) => /S-1-15-2-|honryuu/i.test(execFileSync('icacls', [f], { encoding: 'latin1' }).replaceAll(f, ''));
 check('the download part gets its rights', await until(() => existsSync(join(home, 'box-granted.txt')) && may(join(loads, 'Film', 'film.mkv')), 30));
 await sleep(3);
 check('removed silently', (await ended(start(join(program, 'Uninstall Honryuu.exe'), '--silent'))) === 0 && (await until(() => !existsSync(program))));
-check('the list is still there', existsSync(join(home, 'records.bin')) && existsSync(join(home, 'engine.conf')));
+check('the list is still there', existsSync(join(home, 'records.key')) && existsSync(join(home, 'engine.conf')));
 check('the rights are gone, the download is not', !may(join(loads, 'Film', 'film.mkv')) && !may(loads) && readFileSync(join(loads, 'Film', 'film.mkv'), 'utf8') === 'mine');
 // and installed once more: everything as before
 check('installed again', (await ended(start(setup, '/S'))) === 0);
