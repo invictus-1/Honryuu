@@ -1,8 +1,6 @@
-/* Idea A: the river wakes. The river is drawn by idea.js, so the scene's own canvases step aside. */
-#win0{background:var(--deep) url("still-welcome.webp") center/cover}
-#win0.away{background-image:url("still-ask.webp")}
-#a-water{position:absolute;inset:0;z-index:1;width:100%;height:100%;opacity:0;transition:opacity .9s}
-#win0.a-on #a-water{opacity:1}
-#scene .back{display:none}
-#win0 #scene .front{transition:opacity .9s}
-#win0.a-on #scene .front{opacity:0}
+/* The dragon gate: the still shows until river and cliff can be drawn. */
+[data-theme=keiryu] #win0{background:var(--deep) url("still.webp") center/cover}
+#scene .back{animation:none}
+#scene .back,#cliff{opacity:0;transition:opacity .9s}
+#cliff{position:absolute;z-index:4;pointer-events:none}
+#win0.there .back,#win0.there #cliff{opacity:1}

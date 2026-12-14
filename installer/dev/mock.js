@@ -5,7 +5,7 @@
   const heard = {};
   window.calls = [];
   const work = async () => {
-    for (const p of [.05, .4, .8]) { await wait(.2); heard.progress?.({ payload: p }); }
+    for (const p of [.05, .4, .8]) { await wait(q.has("slow") ? 7 : .2); heard.progress?.({ payload: p }); }
     if (q.has("fail")) throw "Honryuu is still open. Close it completely with the icon next to the clock, then try again.";
   };
   const answers = {

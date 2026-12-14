@@ -1,5 +1,5 @@
 """Serves the setup's page without installing anything, for design work: http://localhost:4184/
-?remove shows the uninstaller, ?fail lets the work go wrong, ?old an update. /ideas/ are the previews."""
+?remove shows the uninstaller, ?fail lets the work go wrong, ?old an update, ?slow takes its time. /ideas/ are the previews."""
 import http.server
 import json
 import pathlib

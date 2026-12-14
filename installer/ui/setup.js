@@ -57,8 +57,9 @@ function tick(ms) {
   last = ms;
   T += gone;
   if (working()) {
-    const x = Math.min(1, (T - began) / (calm ? 1.5 : IDEA.secs[now]));
-    const p = Math.max(shown, Math.min(real, x < 1 ? x * x * (3 - 2 * x) * .35 + x * .65 : 1));
+    const secs = calm ? 1.5 : IDEA.secs[now], x = Math.min(1, (T - began) / secs);
+    // After the real work has waited somewhere, the picture catches up instead of jumping.
+    const p = Math.max(shown, Math.min(real, shown + gone * 1.8 / secs, x < 1 ? x * x * (3 - 2 * x) * .35 + x * .65 : 1));
     if (p !== shown) { shown = p; write(p); draw(() => IDEA.progress(p)); }
     if (p >= 1 && after) { const f = after; after = null; f(); }
   }
@@ -69,10 +70,7 @@ function tick(ms) {
 function wear(w) {
   water = w;
   $$("#waters0 button").forEach(b => b.setAttribute("aria-checked", b.dataset.id === w.id));
-  draw(() => IDEA.water(w, () => {
-    document.documentElement.dataset.theme = w.id;
-    draw(() => Scene.wear(w));
-  }));
+  draw(() => IDEA.water(w, () => { document.documentElement.dataset.theme = w.id; }));
 }
 
 function say(s, text) {
@@ -143,7 +141,6 @@ addEventListener("keydown", e => { if (e.key === "F5" || (e.ctrlKey && "rRpPfF".
 (async () => {
   listen("progress", e => { real = Math.max(real, Math.min(.99, e.payload)); });
   const i = await invoke("info");
-  $("#win0").classList.toggle("away", i.removing);
   $("#cap").textContent = i.removing ? "Remove Honryuu" : "Honryuu Setup";
   if (i.installed !== null) {
     const same = i.installed === i.version;

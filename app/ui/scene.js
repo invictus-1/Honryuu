@@ -32,38 +32,67 @@ void main(){
   gl_FragColor=vec4(c,1.);
 }`;
 
-  let gl, prog, loc = {}, back, front, ctx, box;
+  let gl, back, front, ctx, box;
   let t = 40, phase = 3, flow = .12, flowTo = .12, still = 1, stillTo = 1;
   let last = 0, raf = 0, calm = false;
   const lanterns = [], leaves = [], drops = [];
-  let water = waterNow();
+  let water = waterNow(), wanted = water;
+  /** What draws each water on this canvas, as far as it was asked for, and the one that's on it. */
+  let made = new Map(), worn = null;
 
-  /** Makes one water ready to draw on `gl`. */
-  function compile(gl, w) {
-    const make = (kind, src) => {
+  /** Builds the program that draws one picture. The first time, that takes a graphics
+   *  card some seconds, and the window would stand still. So it's built beside it. */
+  async function build(gl, src) {
+    const beside = gl.getExtension("KHR_parallel_shader_compile"), p = gl.createProgram();
+    const parts = [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, src]].map(([kind, text]) => {
       const s = gl.createShader(kind);
-      gl.shaderSource(s, src);
+      gl.shaderSource(s, text);
       gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || "shader");
+      gl.attachShader(p, s);
       return s;
-    };
-    const p = gl.createProgram();
-    for (const s of [make(gl.VERTEX_SHADER, VERT), make(gl.FRAGMENT_SHADER, frag(w))]) { gl.attachShader(p, s); gl.deleteShader(s); }
+    });
+    gl.bindAttribLocation(p, 0, "p");
     gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error("link");
-    gl.useProgram(p);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const at = gl.getAttribLocation(p, "p");
-    gl.enableVertexAttribArray(at);
-    gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
+    while (beside && !gl.isContextLost() && !gl.getProgramParameter(p, beside.COMPLETION_STATUS_KHR)) await new Promise(ok => setTimeout(ok, 15));
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(parts.map(s => gl.getShaderInfoLog(s)).join("") || gl.getProgramInfoLog(p) || "link");
+    parts.forEach(s => gl.deleteShader(s));
+    if (!gl.getParameter(gl.ARRAY_BUFFER_BINDING)) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    }
     return p;
   }
-  function program() {
-    const next = compile(gl, water);
-    if (prog) gl.deleteProgram(prog);
-    prog = next;
-    for (const k of ["R", "T", "P", "S", "F"]) loc[k] = gl.getUniformLocation(prog, k);
+
+  async function ready(w) {
+    const g = gl, p = await build(g, frag(w)), loc = {};
+    for (const k of ["R", "T", "P", "S", "F"]) loc[k] = g.getUniformLocation(p, k);
+    return { p, loc };
+  }
+  const prepare = async w => {
+    if (gl && !made.has(w)) made.set(w, ready(w));
+    return made.get(w);
+  };
+
+  /** Another water, as soon as it can be drawn. Until then the old one stays, also if the graphics card can't. */
+  async function wear(w) {
+    const all = made;
+    let next;
+    wanted = w;
+    try { next = await prepare(w); } catch (e) { if (gl) pageError(e); } // without it, the graphics card went away meanwhile
+    if (w !== wanted || all !== made) return;
+    if (gl && !next) {
+      if (worn) { wanted = water; return; }
+      gl = null;
+    }
+    if (next && gl) {
+      worn = next;
+      gl.useProgram(worn.p);
+      back.hidden = false;
+    }
+    if (w !== water) { water = w; fill(); }
+    draw(0);
   }
 
   function size() {
@@ -271,7 +300,8 @@ void main(){
   }
 
   function draw(dt) {
-    if (gl) {
+    if (gl && worn) {
+      const { loc } = worn;
       gl.uniform2f(loc.R, back.width, back.height);
       gl.uniform1f(loc.T, t);
       gl.uniform1f(loc.P, phase);
@@ -323,31 +353,24 @@ void main(){
       ctx = front.getContext("2d");
       const connect = () => {
         gl = back.getContext("webgl", { alpha: false, antialias: false, powerPreference: "low-power" });
-        if (!gl) return;
-        prog = null;
-        try { program(); back.hidden = false; } catch (e) { pageError(e); gl = null; back.hidden = true; }
+        made = new Map();
+        worn = null;
+        back.hidden = true; // black until it's painted
+        wear(wanted);
       };
-      connect();
       back.addEventListener("webglcontextlost", e => { e.preventDefault(); gl = null; });
       back.addEventListener("webglcontextrestored", () => { connect(); size(); });
       const m = matchMedia("(prefers-reduced-motion: reduce)");
       calm = m.matches;
       m.addEventListener("change", () => { calm = m.matches; run(); });
       fill();
+      connect();
       new ResizeObserver(size).observe(box);
       size();
       document.addEventListener("visibilitychange", run);
       run();
     },
-    /** Another water. If the graphics card can't draw it, the old one stays. */
-    wear(w) {
-      if (w === water) return;
-      const before = water;
-      water = w;
-      try { if (gl) program(); } catch (e) { pageError(e); water = before; }
-      fill();
-      draw(0);
-    },
+    wear, prepare, build,
     /** A still picture of each water, one after the other so that nothing stutters.
      *  `on`: whether somebody is still looking. */
     async pictures(all, on) {
@@ -359,7 +382,9 @@ void main(){
         c.width = to.width = 480;
         c.height = to.height = 240;
         try {
-          const p = compile(g, w);
+          const p = await build(g, frag(w));
+          if (!on()) break;
+          g.useProgram(p);
           g.viewport(0, 0, c.width, c.height);
           for (const [k, v] of [["T", 40], ["P", 3], ["S", 0], ["F", .45]]) g.uniform1f(g.getUniformLocation(p, k), v);
           g.uniform2f(g.getUniformLocation(p, "R"), c.width, c.height);
