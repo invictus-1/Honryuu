@@ -1,0 +1,48 @@
+--- a/boost/asio/detail/impl/socket_ops.ipp
++++ b/boost/asio/detail/impl/socket_ops.ipp
+@@ -591,6 +591,27 @@
+ 
+ #if defined(BOOST_ASIO_HAS_IOCP)
+ 
++#if defined(_MSC_VER)
++// Honryuu: the engine runs with Windows' strict handle checks, where using a
++// closed handle ends the program. A connection can succeed in the same moment
++// the program gives it up: its socket is closed already when this is called.
++// Let the call go on, it then fails with WSAENOTSOCK as it does without the
++// checks. Only this one call, and only this one exception.
++inline void update_closed_is_fine(socket_type s,
++    int* result, int* error)
++{
++  __try
++  {
++    *result = ::setsockopt(s, SOL_SOCKET, 0x7010, 0, 0);
++    *error = ::WSAGetLastError();
++  }
++  __except (GetExceptionCode() == 0xC0000008L // STATUS_INVALID_HANDLE
++      ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH)
++  {
++  }
++}
++#endif // defined(_MSC_VER)
++
+ void complete_iocp_connect(socket_type s, boost::system::error_code& ec)
+ {
+   // Map non-portable errors to their portable counterparts.
+@@ -616,10 +637,17 @@
+   {
+     // Need to set the SO_UPDATE_CONNECT_CONTEXT option so that getsockname
+     // and getpeername will work on the connected socket.
++#if defined(_MSC_VER)
++    int result = 0, error = 0;
++    update_closed_is_fine(s, &result, &error);
++    if (result != 0)
++      ec.assign(error, boost::asio::error::get_system_category());
++#else
+     socket_ops::state_type state = 0;
+     const int so_update_connect_context = 0x7010;
+     socket_ops::setsockopt(s, state, SOL_SOCKET,
+         so_update_connect_context, 0, 0, ec);
++#endif
+   }
+ }
+ 

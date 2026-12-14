@@ -23,6 +23,9 @@
 //!   honryuu-testpeer reopen-check <new folder> <honryuu-engine.exe> <seconds>
 //!       opens and closes the ports of the real download part in its box, again
 //!       and again, on this PC only. It must still be there at the end.
+//!   honryuu-testpeer hangup-check <seconds>
+//!       calls people on this PC (127.0.0.1) and hangs up in the same moment,
+//!       with the strict handle checks of the box on. It must get to the end.
 //!   honryuu-testpeer cycles <log file> <awake seconds> <sleep seconds>...
 //!       put the PC to sleep and wake it again, once per <sleep seconds> given.
 //!       Needs wake timers allowed in the power plan. Waits until nobody has
@@ -420,6 +423,49 @@ fn reopen_check(dir: &Path, exe: &Path, seconds: u64) -> Result<(), String> {
     let end = b.wait(5000);
     println!("still there after ports were opened {times} times; then closed with code {end:?}");
     if times < 1000 || end != Some(0) { Err("not good".into()) } else { Ok(()) }
+}
+
+/// A connection that succeeds in the same moment everything is paused: its
+/// socket is closed already when the good news arrives.
+fn hangup_check(seconds: u64) -> Result<(), String> {
+    use windows_sys::Win32::System::Threading::{ProcessStrictHandleCheckPolicy, SetProcessMitigationPolicy};
+    let strict: u32 = 3; // end at a closed handle, and for good
+    if unsafe { SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy, &strict as *const _ as *const _, 4) } == 0 {
+        return Err("the strict checks can't be switched on".into());
+    }
+    let people = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let port = people.local_addr().map_err(|e| e.to_string())?.port();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let heard = calls.clone();
+    std::thread::spawn(move || people.incoming().for_each(|_| { heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }));
+    let s = Session::new("listen_interfaces=127.0.0.1:0\nenable_upnp=false\nenable_natpmp=false\nenable_lsd=false\nenable_dht=false\nenable_outgoing_utp=false\nenable_incoming_utp=false\nallow_multiple_connections_per_ip=true\nconnection_speed=2000\nalert_mask=1\n")?;
+    let (start, mut rounds) = (Instant::now(), 0u32);
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let mut ids = Vec::new();
+        for _ in 0..50 {
+            let mut h = [0u8; 20];
+            honryuu::rand::fill(&mut h);
+            let h: String = h.iter().map(|b| format!("{b:02x}")).collect();
+            let id = s.add_magnet(&format!("magnet:?xt=urn:btih:{h}"), ".", 2)?;
+            s.connect_peer(&id, "127.0.0.1", port);
+            ids.push(id);
+        }
+        // Pausing doesn't wait until the calls that came through are dealt with.
+        // Taking a torrent out does, and would never meet this moment.
+        let until = Instant::now() + Duration::from_millis(1100);
+        while Instant::now() < until {
+            s.pause();
+            s.resume();
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        ids.iter().for_each(|i| { s.remove(i); });
+        s.poll(1);
+        rounds += 1;
+        if rounds % 10 == 0 {
+            println!("{rounds} rounds, {} calls came through", calls.load(std::sync::atomic::Ordering::Relaxed));
+        }
+    }
+    if calls.load(std::sync::atomic::Ordering::Relaxed) < 100 { Err("hardly any call came through: that tests nothing".into()) } else { println!("still there after {rounds} rounds"); Ok(()) }
 }
 
 fn relocate_check(dir: &Path, exe: &Path, other: &Path, adapter: &str) -> Result<(), String> {
@@ -861,6 +907,7 @@ fn main() {
         Some("close-check") if args.len() == 4 => close_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(40)),
         Some("relocate-check") if args.len() == 5 => relocate_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4]),
         Some("reopen-check") if args.len() == 4 => reopen_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(60)),
+        Some("hangup-check") if args.len() == 2 => hangup_check(args[1].parse().unwrap_or(60)),
         Some("move-check") if args.len() == 2 => move_check(Path::new(&args[1])),
         Some("run") if args.len() >= 3 => run(Path::new(&args[1]), Path::new(&args[2]), args.get(3).and_then(|x| x.parse().ok()).unwrap_or(0)),
         _ => Err("usage: honryuu-testpeer make-data <file> <MB> | make-torrent <path> <out.torrent> | run <state> <endpoint file> [KB/s]".into()),

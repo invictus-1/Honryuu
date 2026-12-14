@@ -14,3 +14,5 @@ Strawberry Perl is only for building OpenSSL. It isn't part of Honryuu.
 When unpacking: give each archive its own new, empty folder, and don't run anything from inside those folders except the builds themselves.
 
 The files in `patches` are applied in their order: `patch -p1 --binary < patches/000N-….patch`. Those with `boost` in their name belong to Boost, all others to libtorrent.
+
+`0005` and `0006`: the engine runs with Windows' strict handle checks, where using a closed socket ends the program. Boost does that in two places where it is harmless otherwise: its waiting thread can ask about a socket closed in that moment (`honryuu-testpeer reopen-check`), and a call that came through just as it was given up is still set up afterwards (`honryuu-testpeer hangup-check`). Both tests fail without the patches.
