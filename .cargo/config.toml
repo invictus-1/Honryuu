@@ -1,3 +1,4 @@
+# scripts/cargo.ps1 adds flags that keep this PC's folders out of the programs.
 [target.x86_64-pc-windows-msvc]
 # Static C runtime (no separate runtime install needed), Control Flow Guard,
 # and shadow-stack compatible.

@@ -14,6 +14,8 @@ set(OPENSSL_USE_STATIC_LIBS ON)
 # default in MSVC so ask for it, and treat the stack carefully.
 add_compile_options(/guard:cf /Qspectre /sdl- /GS /W3 /utf-8)
 add_compile_definitions(_WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
+# Boost would put its own place on this PC into every error, and with it somebody's Windows name.
+add_compile_definitions(BOOST_DISABLE_CURRENT_LOCATION)
 
 if(HONRYUU_ATTACK)
 	add_compile_options(/fsanitize=address /fsanitize=fuzzer /Zi)

@@ -11,7 +11,8 @@ $env:Path = $old
 if (-not (Select-String -Path $log -Pattern 'ENGINE-OK' -Quiet)) { Select-String -Path $log -Pattern 'error' | Select-Object -First 10; throw 'the C++ part did not build' }
 Push-Location $root
 try {
-    & "$env:USERPROFILE\.cargo\bin\cargo.exe" build --release --offline $(if ($Testing) { "--features", "testing" })
+    $more = @(if ($Testing) { '--features', 'testing' })
+    & "$PSScriptRoot\cargo.ps1" build --release --offline @more
     if ($LASTEXITCODE) { throw 'the Rust part did not build' }
     Copy-Item target\release\honryuu-engine.exe bin\ -ErrorAction Stop
     Copy-Item target\release\honryuu-testpeer.exe testdata\peer\ -ErrorAction Stop
