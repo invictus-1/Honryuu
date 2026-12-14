@@ -52,7 +52,7 @@ check('no errors in the page', !w.errors.length, w.errors.join(' | '));
 await w.run(`document.querySelector('#b-open').click()`);
 check('the setup closes after Open', (await ended(p)) === 0);
 let a = await page(9377);
-check('Honryuu opens with the chosen water', await until(() => a.run(`document.documentElement.dataset.theme === 'koyo'`)), await a.run(`document.documentElement.dataset.theme`));
+check('Honryuu opens with the chosen water', await until(() => a.run(`document.documentElement?.dataset.theme === 'koyo'`)), await a.run(`document.documentElement.dataset.theme`));
 check('the note about the water is used up', !existsSync(join(home, 'water.txt')));
 a.close();
 
