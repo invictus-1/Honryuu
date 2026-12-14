@@ -329,13 +329,98 @@ pub fn note_places(home: &Path, places: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the uninstaller took the rights back. If Honryuu comes back, so do they.
+const AGAIN: &str = "box-again.txt";
+
+/// Takes back every right the box ever got on the user's folders, for the uninstaller. Returns the
+/// places that couldn't be reached, for example on a drive that isn't connected.
+///
+/// The list for a Honryuu that comes back is written first, and what says "the box has its rights" goes
+/// before the first right does. So whenever this is cut off, the next start puts everything in order.
+pub fn take_back(home: &Path, download_dir: Option<&Path>, for_good: bool, at: &dyn Fn(f32)) -> Result<Vec<PathBuf>, String> {
+    let (sid, marker) = (ContainerSid::known()?, home.join("box-granted.txt"));
+    let lines = |f: &Path| fs::read_to_string(f).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect::<Vec<_>>();
+    let granted = lines(&marker); // the program's own folder, then the download folder
+    let again = lines(&home.join(AGAIN));
+    // An earlier download folder is in no list, but the torrents that are still in there know it.
+    let of_torrents = fs::read_dir(home.join("torrents")).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "conf"));
+    let of_torrents = of_torrents.filter_map(|e| fs::read_to_string(e.path()).ok()?.lines().find_map(|l| l.strip_prefix("folder=").map(PathBuf::from)));
+    let mut seen = HashSet::new();
+    let all = box_places(home).into_iter().chain(again.iter().cloned()).chain(granted.iter().cloned()).chain(download_dir.map(PathBuf::from)).chain(of_torrents);
+    let all: Vec<PathBuf> = all.filter(|p| p.is_absolute() && seen.insert(p.to_string_lossy().to_lowercase())).collect();
+
+    let (mut mine, mut missed, mut known) = (Vec::new(), Vec::new(), HashSet::new());
+    for p in all {
+        // Never asked of a folder on the network: the box gets none there, and asking would go past the VPN.
+        let there = !store::on_the_network(&p.to_string_lossy()) && crate::moving::no_links(&p, &mut known);
+        match if there { sandbox::has_own(&p, &sid) } else { Err(String::new()) } {
+            Ok(true) => mine.push(p),
+            Ok(false) => {}
+            // Deleted or moved since: nothing to take back, as long as its drive is here.
+            Err(_) if there && p.ancestors().last().is_some_and(Path::is_dir) && fs::symlink_metadata(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(_) => missed.push(p),
+        }
+    }
+    // Only what the box really had comes back one day. The two it gets at every first start needn't be in there.
+    let usual = |p: &PathBuf| granted.first() == Some(p) || download_dir == Some(p.as_path());
+    let mut back: Vec<&PathBuf> = again.iter().collect();
+    back.extend(mine.iter().chain(&missed).filter(|p| !usual(p) && !again.contains(p)));
+    let text: String = back.iter().map(|p| format!("{}\n", p.display())).collect();
+    if !text.is_empty() && !store::write_whole(&home.join(AGAIN), text.as_bytes()) && !for_good {
+        return Err("The list of folders couldn't be written. Check that the disk isn't full, then try again.".into());
+    }
+    if let Err(e) = fs::remove_file(&marker) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Honryuu's own folder can't be changed. Restart the PC and try again. ({e})"));
+        }
+    }
+    let n = mine.len();
+    for (i, p) in mine.into_iter().enumerate() {
+        if sandbox::revoke(&p, &sid).is_err() {
+            missed.push(p);
+        }
+        at((i + 1) as f32 / n as f32);
+    }
+    Ok(missed)
+}
+
+/// After Honryuu was removed and installed again. Looks at every place anew: much can have happened
+/// in between. What isn't there right now stays on the list for the next start.
+fn grant_again(home: &Path, sid: &ContainerSid) {
+    let list = home.join(AGAIN);
+    let Ok(text) = fs::read_to_string(&list) else { return };
+    let mut known = HashSet::new();
+    let mut fine = |p: &Path| {
+        !store::on_the_network(&p.to_string_lossy())
+            && crate::moving::no_links(p, &mut known)
+            // A torrent's own file may also lie in "Downloads": the box only gets the file.
+            && match store::folder_check(p) { Ok(()) => true, Err(store::NotOk::Shared | store::NotOk::Drive) => p.is_file(), Err(_) => false }
+    };
+    let left: String = text.lines().filter(|l| !l.is_empty() && !(fine(Path::new(l)) && sandbox::grant(Path::new(l), sid, sandbox::Access::Modify).is_ok())).map(|l| format!("{l}\n")).collect();
+    if left.is_empty() {
+        let _ = fs::remove_file(&list);
+    } else if left != text {
+        store::write_whole(&list, left.as_bytes());
+    }
+}
+
 /// Lets the box use its own program folder and the download folder.
 pub fn grant_box(home: &Path, cfg: &Config, exe: &Path) -> Result<(), String> {
+    if home.join(AGAIN).exists() {
+        grant_again(home, &ContainerSid::get()?);
+    }
     let marker = home.join("box-granted.txt");
     let own = exe.parent().ok_or("no program folder")?;
     let want = format!("{}\n{}\n", own.display(), cfg.download_dir.display());
     if cfg.download_dir.is_dir() && fs::read_to_string(&marker).ok().as_deref() == Some(want.as_str()) {
         return Ok(());
+    }
+    // Another download folder than before: the box keeps its right on the old one, for the torrents
+    // that are still in there. So that one has to be on the list.
+    if let Some(old) = fs::read_to_string(&marker).ok().and_then(|m| m.lines().nth(1).map(PathBuf::from)) {
+        if old != cfg.download_dir {
+            note_places(home, &[old])?;
+        }
     }
     let sid = ContainerSid::get()?;
     fs::create_dir_all(&cfg.download_dir).map_err(|e| e.to_string())?;
@@ -2898,5 +2983,80 @@ mod attack {
         s.command(Command::Remove { ids: vec![id], files: false });
         assert!(s.writer.wait(Duration::from_secs(20)));
         assert!(!f.exists() && !f.with_extension("conf").exists() && s.torrents.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod box_rights {
+    use super::*;
+
+    fn may(p: &Path) -> bool {
+        let out = std::process::Command::new("icacls").arg(p).output().unwrap().stdout;
+        let s = String::from_utf8_lossy(&out).to_lowercase();
+        s.contains("s-1-15-2-") || s.contains("honryuu download part") || s.contains("honryuu.engine")
+    }
+
+    /// Removed and installed again. Not in the usual folder for tests: the box gets nothing in there.
+    #[test]
+    fn taken_back_and_given_again() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(format!("rights-{}", std::process::id()));
+        let (home, own, film, other) = (root.join("home"), root.join("Own"), root.join("Mixed").join("film.mkv"), root.join("Other"));
+        let (private, earlier, older, old_dl) = (root.join("Private"), root.join("Earlier"), root.join("Older"), root.join("Downloads"));
+        for d in [&home.join("torrents"), &own.join("Inside"), &root.join("Mixed"), &other, &private, &earlier, &older, &old_dl] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(own.join("Inside").join("a.bin"), "x").unwrap();
+        fs::write(&film, "x").unwrap();
+        let places = [own.clone(), film.clone(), other.clone(), private.clone(), root.join("deleted since"), PathBuf::from("\\\\no-such-pc\\share"), PathBuf::from("B:\\not connected")];
+        note_places(&home, &places).unwrap();
+        fs::write(home.join("box-granted.txt"), format!("{}\n{}\n", root.join("program").display(), earlier.display())).unwrap();
+        fs::write(home.join("torrents").join("a.conf"), format!("added=1\nfolder={}\n", older.display())).unwrap();
+        let sid = ContainerSid::known().unwrap();
+        for p in [&own, &film, &other, &earlier, &older, &old_dl] {
+            sandbox::grant(p, &sid, sandbox::Access::Modify).unwrap();
+        }
+        // A file with a right of its own that was moved in here later.
+        sandbox::grant(&own.join("Inside").join("a.bin"), &sid, sandbox::Access::Modify).unwrap();
+        assert!(may(&own.join("Inside").join("a.bin")) && may(&film) && !may(&private));
+
+        assert_eq!(take_back(&home, Some(&old_dl), false, &|_| ()).unwrap().len(), 2, "the network and the drive that isn't here");
+        for p in [&own, &own.join("Inside").join("a.bin"), &film, &other, &earlier, &older, &old_dl] {
+            assert!(!may(p), "{}", p.display());
+        }
+        assert!(!home.join("box-granted.txt").exists());
+        let list = fs::read_to_string(home.join(AGAIN)).unwrap();
+        assert!(!list.contains("Private") && !list.contains("deleted") && !list.lines().any(|l| l.ends_with("Downloads")) && list.contains("Earlier") && list.contains("Older"), "{list}");
+        // Once more, before Honryuu ever came back: nothing is forgotten.
+        take_back(&home, Some(&old_dl), false, &|_| ()).unwrap();
+        assert_eq!(fs::read_to_string(home.join(AGAIN)).unwrap(), list);
+
+        // Meanwhile somebody put a link there.
+        fs::remove_dir(&other).unwrap();
+        let secret = root.join("Secret");
+        fs::create_dir_all(&secret).unwrap();
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&other).arg(&secret).output().unwrap().status.success());
+        grant_again(&home, &sid);
+        assert!(may(&own.join("Inside").join("a.bin")) && may(&film) && !may(&root.join("Mixed")) && !may(&secret) && !may(&other));
+        let left = fs::read_to_string(home.join(AGAIN)).unwrap();
+        assert!(left.contains("Other") && left.contains("B:\\") && !left.contains("Own") && !left.contains("film") && !may(&private), "{left}");
+        fs::remove_dir(&other).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder that was cut off from what's above it stays cut off, and nobody else's right changes.
+    #[test]
+    fn only_the_box_changes() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(format!("cut-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let icacls = |a: &[&str]| String::from_utf8_lossy(&std::process::Command::new("icacls").arg(&d).args(a).output().unwrap().stdout).into_owned();
+        icacls(&["/inheritance:d"]);
+        let before = icacls(&[]);
+        assert!(!before.contains("(I)"), "{before}");
+        let sid = ContainerSid::known().unwrap();
+        sandbox::grant(&d, &sid, sandbox::Access::Modify).unwrap();
+        assert!(sandbox::has_own(&d, &sid).unwrap() && !icacls(&[]).contains("(I)"));
+        sandbox::revoke(&d, &sid).unwrap();
+        assert_eq!(icacls(&[]), before);
+        fs::remove_dir(&d).unwrap();
     }
 }

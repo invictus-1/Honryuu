@@ -1,0 +1,3 @@
+/* Idea A: the river wakes. The river is drawn by idea-a.js, so the scene's own canvases step aside. */
+#a-water{position:absolute;inset:0;z-index:1;width:100%;height:100%}
+#win0.a-on #scene canvas{opacity:0}

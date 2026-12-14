@@ -35,6 +35,11 @@ impl Default for Entry {
 }
 
 impl Entry {
+    /// Somewhere else than in the real list: for the installer's tests.
+    pub fn at(root: &str) -> Entry {
+        Entry { root: root.into() }
+    }
+
     fn run(&self) -> String {
         format!("{}\\Run", self.root)
     }
@@ -51,9 +56,14 @@ impl Entry {
         set(&self.run(), NAME, &Self::command(exe))
     }
 
-    /// Also for the uninstaller.
     pub fn remove(&self) -> io::Result<()> {
         unset(&self.run(), NAME)
+    }
+
+    /// For the uninstaller: also what Windows itself noted about it.
+    pub fn forget(&self) -> io::Result<()> {
+        let _ = unset(&self.approved(), NAME);
+        self.remove()
     }
 
     /// Switched on, but for a program that has moved since.

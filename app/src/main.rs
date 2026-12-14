@@ -259,7 +259,13 @@ fn files_json(f: &[FileRow]) -> Vec<Value> {
 
 #[tauri::command]
 fn boot(app: State<App>) -> Value {
-    json!({ "ready": app.config().is_some(), "version": env!("CARGO_PKG_VERSION"), "problem": lock(&app.book).problem.take(), "crashed": app.crashed.swap(false, Ordering::Relaxed) })
+    // Chosen in the setup, and only for the very first start.
+    let water = app.home.join("water.txt");
+    let first = std::fs::read_to_string(&water).ok().filter(|w| w.len() < 20);
+    if first.is_some() {
+        let _ = std::fs::remove_file(&water);
+    }
+    json!({ "water": first, "ready": app.config().is_some(), "version": env!("CARGO_PKG_VERSION"), "problem": lock(&app.book).problem.take(), "crashed": app.crashed.swap(false, Ordering::Relaxed) })
 }
 
 #[tauri::command]
@@ -784,7 +790,6 @@ fn page_problem(part: u8, line: u32, column: u32) {
 /// True if no other Honryuu uses this folder. Two would undo each other's files.
 /// Windows lets go of the name when the program ends, however it ends.
 fn alone_with(home: &Path) -> bool {
-    use std::hash::{DefaultHasher, Hash, Hasher};
     use std::os::raw::c_void;
     #[link(name = "kernel32")]
     extern "system" {
@@ -796,9 +801,7 @@ fn alone_with(home: &Path) -> bool {
     }
     const NOT_ALLOWED: i32 = 5;
     const ALREADY_EXISTS: i32 = 183;
-    let mut h = DefaultHasher::new();
-    std::fs::canonicalize(home).unwrap_or_else(|_| home.into()).to_string_lossy().to_lowercase().hash(&mut h);
-    let name = honryuu::wide(&format!("Local\\Honryuu-{:016x}", h.finish()));
+    let name = honryuu::wide(&honryuu::lock_name(home));
     let m = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     let e = std::io::Error::last_os_error().raw_os_error();
     if m.is_null() && e == Some(NOT_ALLOWED) {
@@ -848,7 +851,7 @@ fn leave() {
 fn main() {
     // `args()` would give up on a file name that isn't proper Unicode.
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    let opens::Start { home: own_home, quiet, .. } = opened_with(&args);
+    let opens::Start { home: own_home, quiet, quit, .. } = opened_with(&args);
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
     let _ = std::fs::create_dir_all(&home);
@@ -866,8 +869,12 @@ fn main() {
             if app.try_state::<App>().is_some_and(|a| a.closing.load(Ordering::SeqCst)) {
                 return;
             }
+            let start = opened_with(args.get(1..).unwrap_or_default());
+            if start.quit {
+                return tray::quit(app);
+            }
             // Windows starts us, and somebody was faster.
-            if opened_with(args.get(1..).unwrap_or_default()).quiet {
+            if start.quiet {
                 return;
             }
             tray::come_back(app);
@@ -890,8 +897,8 @@ fn main() {
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end
         ])
         .setup(move |app| {
-            // Only here, a second copy of the program is gone already.
-            if !alone_with(&home) {
+            // Only here, a second copy of the program is gone already. Asked to close, and none is open: done.
+            if quit || !alone_with(&home) {
                 std::process::exit(0);
             }
             let crashed = problems::start(&home.join("Problems"));

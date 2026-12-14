@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
+use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
 use windows_sys::Win32::UI::Shell::{AssocQueryStringW, SHChangeNotify, ShellExecuteW, ASSOCF_IS_PROTOCOL, ASSOCF_NONE, ASSOCSTR_PROGID, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -26,6 +26,8 @@ const OPEN_TORRENT: &str = "--open-torrent";
 const OPEN_MAGNET: &str = "--open-magnet";
 /// Started together with Windows: without opening the window.
 pub const QUIET: &str = "--quiet";
+/// The installer and uninstaller ask: save, and close completely.
+pub const QUIT: &str = "--quit";
 /// The longest link we take. Windows itself stops at half of that.
 pub const LONGEST: usize = 64 * 1024;
 
@@ -43,6 +45,7 @@ pub struct Start {
     pub home: Option<PathBuf>,
     pub opened: Vec<Opened>,
     pub quiet: bool,
+    pub quit: bool,
 }
 
 /// `args` without the program's own name.
@@ -58,7 +61,7 @@ pub fn read(args: &[String]) -> Start {
         // a link has no business here, and neither has a folder somewhere in the network.
         files => files.iter().take(200).map(PathBuf::from).filter(|f| on_a_drive(f) && is_torrent(f)).map(Opened::File).collect(),
     };
-    Start { home, opened, quiet: rest == [QUIET] }
+    Start { home, opened, quiet: rest == [QUIET], quit: rest == [QUIT] }
 }
 
 pub fn is_torrent(p: &Path) -> bool {
@@ -100,6 +103,11 @@ impl Default for Entries {
 }
 
 impl Entries {
+    /// Somewhere else than in the real list: for the installer's tests.
+    pub fn at(root: &str) -> Entries {
+        Entries { root: root.into() }
+    }
+
     fn key(&self, k: &str) -> String {
         format!("{}\\{k}", self.root)
     }
@@ -154,6 +162,8 @@ impl Entries {
         for k in ["Honryuu\\Capabilities", &format!("Classes\\{TORRENT}"), &format!("Classes\\{MAGNET}")] {
             also(drop_tree(&self.key(k)));
         }
+        // Goes only if it's empty.
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(&self.key("Honryuu")).as_ptr()) };
         tell_windows();
         r
     }
@@ -247,6 +257,7 @@ mod tests {
         assert_eq!(start(&["C:\\a.torrent", "D:\\b.TORRENT", "C:\\c.exe"]).opened, [file("C:\\a.torrent"), file("D:\\b.TORRENT")].concat());
         assert_eq!(start(&["--quiet"]), Start { quiet: true, ..Start::default() });
         assert!(start(&["--home", "C:\\h", "--quiet"]).quiet && !start(&["--open-magnet", "magnet:?x", "--quiet"]).quiet && !start(&["--quiet", "C:\\a.torrent"]).quiet);
+        assert!(start(&["--quit"]).quit && start(&["--home", "C:\\h", "--quit"]).quit && !start(&["--open-magnet", "magnet:?x", "--quit"]).quit && !start(&["--quit", "x"]).quit);
         let s = start(&["--home", "C:\\h", "--open-magnet", "magnet:?x"]);
         assert_eq!((s.home, s.opened), (Some("C:\\h".into()), link("magnet:?x")));
     }
@@ -293,6 +304,7 @@ mod tests {
         e.remove().unwrap();
         assert!(!e.is_on() && e.get("Classes\\Honryuu.Torrent").is_none() && e.get("Classes\\Honryuu.Magnet").is_none());
         assert!(get(HKEY_CURRENT_USER, &e.key("Honryuu\\Capabilities"), "ApplicationName").is_none());
+        assert_ne!(unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(&e.key("Honryuu")).as_ptr()) }, 0, "nothing of it is left");
         assert!(get(HKEY_CURRENT_USER, &e.key("Classes\\.torrent\\OpenWithProgids"), TORRENT).is_none());
         assert!(get(HKEY_CURRENT_USER, &e.key("Classes\\.torrent\\OpenWithProgids"), "Other.Torrent").is_some());
         assert!(get(HKEY_CURRENT_USER, &e.key("RegisteredApplications"), "Other").is_some());

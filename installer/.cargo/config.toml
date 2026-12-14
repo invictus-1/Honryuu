@@ -1,0 +1,3 @@
+# The window's build cache, so Tauri isn't built twice.
+[build]
+target-dir = "../app/target"

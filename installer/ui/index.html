@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en" data-theme="keiryu">
+<head>
+<meta charset="utf-8">
+<title>Honryuu Setup</title>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="themes.css">
+<link rel="stylesheet" href="setup.css">
+<link rel="stylesheet" href="idea.css">
+</head>
+<body>
+<div id="win0">
+<header id="top" data-tauri-drag-region><div class="brand" data-tauri-drag-region><svg viewBox="0 0 32 32" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M8.5 4.500v10c0 4.500-1.500 7-4.500 9"/><path d="M13 4.500v11c0 5.500-1.800 8.600-5.300 11.500"/><path d="M19 4.500v11c0 5.500 1.800 8.600 5.300 11.500"/><path d="M23.500 4.500v10c0 4.500 1.500 7 4.500 9"/><path d="M16 5v23"/></g><circle cx="16" cy="4.600" r="2.2" fill="var(--shu)" stroke="none"/></svg><b id="cap">Honryuu Setup</b></div>
+<div id="win"><button id="w-min" aria-label="Minimize" tabindex="-1"><svg viewBox="0 0 12 12"><path d="M1.500 6h9"/></svg></button><button id="w-close" aria-label="Close" tabindex="-1"><svg viewBox="0 0 12 12"><path d="m2 2 8 8M10 2l-8 8"/></svg></button></div></header>
+<section id="scene" aria-hidden="true"><canvas class="back"></canvas><canvas class="front"></canvas></section>
+<canvas id="over0" aria-hidden="true"></canvas>
+
+<section class="panel" data-s="welcome" aria-labelledby="h-welcome" inert>
+<h1 id="h-welcome">Honryuu<small lang="ja">奔流</small></h1>
+<p id="hello">A torrent client that only ever flows through your VPN.</p>
+<div class="opts"><label><input type="checkbox" id="desktop" checked>Shortcut on the desktop</label></div>
+<p class="say" role="alert" hidden></p>
+<div class="row0"><button class="go0" id="b-install" aria-describedby="hello">Install</button></div>
+</section>
+
+<section class="panel" data-s="work" inert><div class="pct"><span class="n">0</span><i>%</i></div><p class="line" role="status"></p></section>
+
+<section class="panel" data-s="done" aria-labelledby="h-done" inert>
+<h1 id="h-done">It flows.</h1>
+<p id="done">Honryuu is installed and ready.</p>
+<div class="lock0" id="lock"><span>Extra lock in Windows' firewall<small id="lock-text" role="status">Keeps the download part off your cable and Wi-Fi. Windows asks once. Leave it out if you use OpenVPN.</small></span><button id="b-lock">Add it</button></div>
+<p class="say" role="alert" hidden></p>
+<div class="row0"><button class="go0" id="b-open" aria-describedby="done">Open Honryuu</button><button class="quiet0 shut">Close</button></div>
+</section>
+
+<section class="panel" data-s="ask" aria-labelledby="h-ask" inert>
+<h1 id="h-ask">Remove Honryuu?</h1>
+<p id="ask">Everything you downloaded stays where it is.</p>
+<div class="opts"><label><input type="checkbox" id="everything"><span>Also delete my list, statistics and settings<small>Leave this off if you might come back.</small></span></label></div>
+<p class="say" role="alert" hidden></p>
+<div class="row0"><button class="go0 bad" id="b-remove">Remove</button><button class="quiet0 shut" aria-describedby="h-ask ask">Keep it</button></div>
+</section>
+
+<section class="panel" data-s="removing" inert><div class="pct"><span class="n">0</span><i>%</i></div><p class="line" role="status"></p></section>
+
+<section class="panel" data-s="gone" aria-labelledby="h-gone" inert>
+<h1 id="h-gone">Still water.</h1>
+<p id="gone">Honryuu is gone. Your downloads are still there.</p>
+<div class="lock0" id="unlock" hidden><span>The extra lock in Windows' firewall is still there<small id="unlock-text" role="status">Without Honryuu it does nothing. Keep it if somebody else on this PC uses Honryuu.</small></span><button id="b-unlock">Remove it</button></div>
+<div class="row0"><button class="quiet0 shut" aria-describedby="gone">Close</button></div>
+</section>
+
+<div id="waters0" role="radiogroup" aria-label="Choose your water"></div>
+</div>
+<script src="waters.js"></script>
+<script src="scene.js"></script>
+<script src="idea.js"></script>
+<script src="setup.js"></script>
+</body>
+</html>

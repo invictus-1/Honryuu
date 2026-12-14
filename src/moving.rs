@@ -533,7 +533,7 @@ pub fn tops<'a>(all: impl Iterator<Item = &'a Old>) -> Tops {
 /// No part of it is a link to another place. Asked from the drive down, and
 /// the first link ends it, so nothing behind one is ever touched: it could be
 /// on the network. `known` are folders that were looked at before.
-pub(crate) fn no_links(path: &Path, known: &mut HashSet<PathBuf>) -> bool {
+pub fn no_links(path: &Path, known: &mut HashSet<PathBuf>) -> bool {
     let mut at = PathBuf::new();
     for c in path.components() {
         at.push(c);

@@ -37,6 +37,27 @@ pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The name a running Honryuu holds in Windows while it uses this folder.
+pub fn lock_name(home: &std::path::Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    std::fs::canonicalize(home).unwrap_or_else(|_| home.into()).to_string_lossy().to_lowercase().hash(&mut h);
+    format!("Local\\Honryuu-{:016x}", h.finish())
+}
+
+/// Whether a Honryuu uses this folder right now, whichever copy of it.
+pub fn is_open(home: &std::path::Path) -> bool {
+    use windows_sys::Win32::{Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND}, System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE}};
+    unsafe {
+        let m = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(&lock_name(home)).as_ptr());
+        if m.is_null() {
+            return GetLastError() != ERROR_FILE_NOT_FOUND;
+        }
+        CloseHandle(m);
+        true
+    }
+}
+
 /// Turns a Rust string into a null-terminated UTF-16 string for Windows.
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

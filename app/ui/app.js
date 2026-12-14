@@ -1143,6 +1143,8 @@ listen("looked", ev => { $("over").hidden = true; looked(ev.payload); });
   backdrop();
   try {
     const b = await invoke("boot");
+    const first = !localStorage.getItem("water") && WATERS.find(w => w.id === b.water);
+    if (first) wear(first);
     if (b.problem) toast("bad", b.problem);
     if (b.crashed) toast("info", "Last time Honryuu ended without closing. Your torrents are still here. If it keeps happening, look under Problems" + (b.ready ? " in the settings." : "."), 15000);
     if (!b.ready) troubled = await invoke("problem_log").then(l => l.list.length > 0, () => false);

@@ -21,11 +21,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-    GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W, NO_MULTIPLE_TRUSTEE,
+    GRANT_ACCESS, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W, NO_MULTIPLE_TRUSTEE,
 };
-use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
+use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{
-    DeriveCapabilitySidsFromName, FreeSid, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    DeriveCapabilitySidsFromName, EqualSid, FreeSid, GetAce, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+    PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -122,9 +123,21 @@ impl ContainerSid {
         }
     }
 
+    /// The box's identity without making it: always the same for the same name.
+    pub fn known() -> Result<ContainerSid, String> {
+        let mut sid: PSID = std::ptr::null_mut();
+        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(wide(CONTAINER_NAME).as_ptr(), &mut sid) };
+        if hr == 0 { Ok(ContainerSid(sid)) } else { Err(format!("can't name the box (0x{:08x})", hr as u32)) }
+    }
+
     pub fn ptr(&self) -> PSID {
         self.0
     }
+}
+
+/// Takes the box itself out of Windows, for the uninstaller. Not there: also fine.
+pub fn remove_box() -> bool {
+    unsafe { DeleteAppContainerProfile(wide(CONTAINER_NAME).as_ptr()) == 0 }
 }
 
 impl Drop for ContainerSid {
@@ -160,30 +173,86 @@ pub enum Access {
 
 /// Lets the box use a folder (and everything in it).
 pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), String> {
-    let p = wide(&path.to_string_lossy());
     let rights = match access {
         Access::ReadExecute => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
         Access::Modify => FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD,
     };
-    unsafe {
-        let mut old: *mut ACL = std::ptr::null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        let r = GetNamedSecurityInfoW(
-            p.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut old,
-            std::ptr::null_mut(),
-            &mut sd,
-        );
-        if r != ERROR_SUCCESS {
-            return Err(format!("can't read permissions of {} ({r})", path.display()));
+    change(path, sid, GRANT_ACCESS, rights)
+}
+
+/// Takes the box's rights back, also ones that something inside has of its own. Everybody else's stay.
+pub fn revoke(path: &Path, sid: &ContainerSid) -> Result<(), String> {
+    if has_own(path, sid)? {
+        change(path, sid, REVOKE_ACCESS, 0)?;
+    }
+    if !path.is_dir() {
+        return Ok(());
+    }
+    // Never into a link: what's behind it isn't in this folder.
+    let (mut open, mut failed) = (vec![path.to_path_buf()], None);
+    while let Some(d) = open.pop() {
+        let Ok(inside) = std::fs::read_dir(&d) else { continue };
+        for e in inside.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_symlink() {
+                continue;
+            }
+            let f = e.path();
+            if has_own(&f, sid).unwrap_or(false) {
+                failed = change(&f, sid, REVOKE_ACCESS, 0).err().or(failed);
+            }
+            if kind.is_dir() {
+                open.push(f);
+            }
         }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// Who may do what with this, as Windows keeps it. Freed with LocalFree.
+fn permissions(path: &Path) -> Result<(*mut ACL, PSECURITY_DESCRIPTOR), String> {
+    let p = wide(&path.to_string_lossy());
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let none = std::ptr::null_mut();
+    let r = unsafe { GetNamedSecurityInfoW(p.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, none, none, &mut acl, std::ptr::null_mut(), &mut sd) };
+    if r == ERROR_SUCCESS { Ok((acl, sd)) } else { Err(format!("can't read permissions of {} ({r})", path.display())) }
+}
+
+/// Whether the box was given a right on exactly this, not only through the folder it's in.
+pub fn has_own(path: &Path, sid: &ContainerSid) -> Result<bool, String> {
+    const ALLOWED: u8 = 0;
+    let (acl, sd) = permissions(path)?;
+    unsafe {
+        let n = if acl.is_null() { 0 } else { (*acl).AceCount as u32 };
+        let found = (0..n).any(|i| {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            if GetAce(acl, i, &mut ace) == 0 {
+                return false;
+            }
+            let h = &*(ace as *const ACE_HEADER);
+            h.AceType == ALLOWED && h.AceFlags as u32 & INHERITED_ACE == 0 && EqualSid(&raw mut (*(ace as *mut ACCESS_ALLOWED_ACE)).SidStart as PSID, sid.ptr()) != 0
+        });
+        LocalFree(sd as _);
+        Ok(found)
+    }
+}
+
+fn change(path: &Path, sid: &ContainerSid, mode: i32, rights: u32) -> Result<(), String> {
+    let p = wide(&path.to_string_lossy());
+    let (old, sd) = permissions(path)?;
+    unsafe {
+        // Without any list, everybody may do everything. A list with only the box in it would lock the user out.
+        if old.is_null() {
+            LocalFree(sd as _);
+            return Ok(());
+        }
+        // Somebody may have cut this folder off from what's above it. It stays cut off.
+        let (mut control, mut revision) = (0, 0);
+        let cut = GetSecurityDescriptorControl(sd, &mut control, &mut revision) != 0 && control & SE_DACL_PROTECTED != 0;
         let ea = EXPLICIT_ACCESS_W {
             grfAccessPermissions: rights,
-            grfAccessMode: GRANT_ACCESS,
+            grfAccessMode: mode,
             grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             Trustee: TRUSTEE_W {
                 pMultipleTrustee: std::ptr::null_mut(),
@@ -202,7 +271,7 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Stri
         let r = SetNamedSecurityInfoW(
             p.as_ptr() as *mut u16,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | if cut { PROTECTED_DACL_SECURITY_INFORMATION } else { 0 },
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             new,

@@ -1,0 +1,226 @@
+//! Installs and removes a made-up Honryuu, in a folder and a corner of the registry of its own.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use honryuu::sandbox::{self, ContainerSid};
+use sha2::{Digest, Sha256};
+use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+
+use crate::payload::Payload;
+use crate::place::*;
+use crate::steps::*;
+
+struct Made {
+    root: PathBuf,
+    p: Place,
+    setup: PathBuf,
+}
+
+impl Made {
+    fn new(name: &str) -> Made {
+        let root = std::env::temp_dir().join(format!("hr-setup-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let setup = root.join("Honryuu Setup.exe");
+        fs::write(&setup, pack(&[(EXE, b"the window"), (ENGINE, b"the download part"), ("licenses/a.txt", b"text")])).unwrap();
+        Made { p: Place::made_up(&root), setup, root }
+    }
+    fn install(&self) {
+        install(&self.p, &self.setup, Some(true), false, &|_| ()).unwrap();
+    }
+    fn fill(&self) -> PathBuf {
+        let dl = self.root.join("elsewhere").join("Torrents");
+        fs::create_dir_all(dl.join("Film")).unwrap();
+        fs::write(dl.join("Film").join("film.mkv"), "mine").unwrap();
+        for d in ["torrents", "webview", "Problems", "mine"] {
+            fs::create_dir_all(self.p.home.join(d)).unwrap();
+            fs::write(self.p.home.join(d).join("x.torrent"), "x").unwrap();
+        }
+        for f in ["records.bin", "records.key", "order.txt", "order.txt.tmp", "records.bin.unreadable-1797230000"] {
+            fs::write(self.p.home.join(f), "x").unwrap();
+        }
+        fs::write(self.p.home.join("box-folders.txt"), format!("{}\n{}\n", dl.display(), self.root.join("deleted since").display())).unwrap();
+        fs::create_dir_all(&self.p.window).unwrap();
+        fs::write(self.p.window.join(".window-state.json"), "{}").unwrap();
+        sandbox::grant(&dl, &ContainerSid::known().unwrap(), sandbox::Access::Modify).unwrap();
+        dl
+    }
+}
+impl Drop for Made {
+    fn drop(&mut self) {
+        let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(format!("Software\\Honryuu-test-setup-{}", self.root.file_name().unwrap().to_string_lossy()));
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// One raw block after another: zstd without squeezing, so no packer is needed here.
+fn zstd(data: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58];
+    v.extend(((data.len() as u32) << 3 | 1).to_le_bytes()[..3].iter());
+    v.extend(data);
+    v
+}
+
+fn pack(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let list: Vec<_> = files.iter().map(|(n, d)| serde_json::json!({ "name": n, "size": d.len(), "sha256": Sha256::digest(d).iter().map(|b| format!("{b:02x}")).collect::<String>() })).collect();
+    let list = serde_json::to_vec(&list).unwrap();
+    let own = b"the setup itself";
+    let mut v = own.to_vec();
+    v.extend(zstd(&files.iter().flat_map(|f| f.1).copied().collect::<Vec<u8>>()));
+    v.extend(&list);
+    v.extend((own.len() as u64).to_le_bytes());
+    v.extend((list.len() as u32).to_le_bytes());
+    v.extend(b"HONRYUP1");
+    v
+}
+
+fn rights(p: &Path) -> String {
+    String::from_utf8_lossy(&std::process::Command::new("icacls").arg(p).output().unwrap().stdout).into_owned()
+}
+/// Windows shows the box by its name or, once it's gone, by its number.
+fn box_may(p: &Path) -> bool {
+    let r = rights(p);
+    r.contains("S-1-15-2-") || r.contains("Honryuu download part") || r.to_lowercase().contains("honryuu.engine")
+}
+
+#[test]
+fn installed_updated_and_removed_with_the_list_kept() {
+    let m = Made::new("keep");
+    assert_eq!(installed(&m.p), None);
+    m.install();
+    m.install(); // again, over itself
+    assert_eq!(fs::read(m.p.exe()).unwrap(), b"the window");
+    assert_eq!(fs::read(m.p.program.join("licenses/a.txt")).unwrap(), b"text");
+    assert_eq!(fs::read(m.p.program.join(UNINSTALLER)).unwrap(), b"the setup itself");
+    assert_eq!(installed(&m.p).unwrap(), VERSION);
+    assert!(!newer(&m.p));
+    let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(&m.p.uninstall_key).unwrap();
+    k.set_value("DisplayVersion", &"99.0.0").unwrap();
+    assert_eq!(install(&m.p, &m.setup, None, false, &|_| ()), Err(Stop::Newer));
+    k.set_value("DisplayVersion", &"0.0.9").unwrap();
+    assert!(!newer(&m.p));
+    assert!(m.p.start_menu.is_file() && m.p.desktop.as_ref().unwrap().is_file());
+    // An update leaves the shortcut as it is.
+    fs::remove_file(m.p.desktop.as_ref().unwrap()).unwrap();
+    install(&m.p, &m.setup, None, false, &|_| ()).unwrap();
+    assert!(!m.p.desktop.as_ref().unwrap().is_file());
+
+    let dl = m.fill();
+    m.p.opens().add(&m.p.exe()).unwrap();
+    m.p.startup().add(&m.p.exe()).unwrap();
+    assert!(box_may(&dl) && box_may(&dl.join("Film")));
+    assert_eq!(uninstall(&m.p, false, false, &|_| ()).unwrap(), Left::default());
+    step_aside(&m.p);
+    assert!(!m.p.program.exists() && !m.p.start_menu.exists());
+    assert!(!m.p.opens().is_on() && !m.p.startup().state().on);
+    assert!(RegKey::predef(HKEY_CURRENT_USER).open_subkey(&m.p.uninstall_key).is_err());
+    assert!(!box_may(&dl) && !box_may(&dl.join("Film").join("film.mkv")), "{}", rights(&dl));
+    assert_eq!(fs::read(dl.join("Film").join("film.mkv")).unwrap(), b"mine");
+    assert!(m.p.home.join("records.bin").is_file() && m.p.home.join("torrents").is_dir() && !m.p.home.join("Problems").exists());
+    assert!(fs::read_to_string(m.p.home.join("box-again.txt")).unwrap().contains("Torrents"));
+}
+
+#[test]
+fn removed_with_everything() {
+    let m = Made::new("all");
+    m.install();
+    let dl = m.fill();
+    fs::write(m.p.home.join("torrents").join("a.moving"), "").unwrap();
+    assert_eq!(uninstall(&m.p, true, false, &|_| ()), Err(Stop::Moving));
+    assert!(m.p.exe().is_file() && box_may(&dl), "nothing has happened yet");
+    fs::remove_file(m.p.home.join("torrents").join("a.moving")).unwrap();
+    uninstall(&m.p, true, false, &|_| ()).unwrap();
+    step_aside(&m.p);
+    assert!(!m.p.program.exists() && !m.p.window.exists() && dl.join("Film").join("film.mkv").is_file() && !box_may(&dl));
+    // Somebody else's folder in there stays.
+    let left: Vec<_> = fs::read_dir(&m.p.home).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, ["mine"]);
+    uninstall(&m.p, true, false, &|_| ()).unwrap(); // twice: also fine
+}
+
+#[test]
+fn a_damaged_setup_costs_nothing() {
+    let m = Made::new("bad");
+    m.install();
+    let good = fs::read(&m.setup).unwrap();
+    for (n, change) in [(0usize, "cut"), (30, "byte"), (40, "byte")] {
+        let mut b = good.clone();
+        if change == "cut" { b.truncate(b.len() - 9) } else { b[n] ^= 1 }
+        fs::write(&m.setup, b).unwrap();
+        assert!(matches!(install(&m.p, &m.setup, None, false, &|_| ()), Err(Stop::Other(_))), "{n}");
+        assert_eq!(fs::read(m.p.exe()).unwrap(), b"the window");
+        assert!(!fs::read_dir(&m.p.program).unwrap().flatten().any(|f| f.path().extension().is_some_and(|x| x == "new")));
+    }
+    for bad in ["../x.exe", "C:/x.exe", "a\\..\\b", "/x", "", "x:y"] {
+        fs::write(&m.setup, pack(&[(bad, b"x")])).unwrap();
+        assert!(Payload::open(&m.setup).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn an_open_honryuu_is_never_replaced() {
+    let m = Made::new("open");
+    m.install();
+    let mut held = fs::OpenOptions::new().append(true).open(m.p.exe()).unwrap();
+    held.write_all(b"!").unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    drop(held);
+    let held = fs::OpenOptions::new().read(true).share_mode(1).open(m.p.exe()).unwrap();
+    assert_eq!(install(&m.p, &m.setup, None, false, &|_| ()), Err(Stop::Open));
+    assert_eq!(uninstall(&m.p, true, false, &|_| ()), Err(Stop::Open));
+    drop(held);
+    assert!(!fs::read_dir(&m.p.program).unwrap().flatten().any(|f| f.path().extension().is_some_and(|x| x == "new" || x == "old")));
+    // One file can't be replaced: the others are put back too.
+    let held = fs::OpenOptions::new().read(true).share_mode(1).open(m.p.program.join("licenses/a.txt")).unwrap();
+    assert!(matches!(install(&m.p, &m.setup, None, false, &|_| ()), Err(Stop::Other(_))));
+    assert_eq!((fs::read(m.p.exe()).unwrap(), fs::read(m.p.program.join(ENGINE)).unwrap()), (b"the window!".to_vec(), b"the download part".to_vec()));
+    drop(held);
+    install(&m.p, &m.setup, None, false, &|_| ()).unwrap();
+    assert_eq!(fs::read(m.p.exe()).unwrap(), b"the window");
+    // A copy from another folder that uses the same list.
+    fs::create_dir_all(&m.p.home).unwrap();
+    let other = Held::get(&honryuu::lock_name(&m.p.home)).unwrap();
+    assert!(running(&m.p) && Held::get(&honryuu::lock_name(&m.p.home)).is_none());
+    assert_eq!(uninstall(&m.p, true, false, &|_| ()), Err(Stop::Open));
+    drop(other);
+    assert!(!running(&m.p));
+}
+
+#[test]
+fn a_shortcut_to_another_copy_stays() {
+    let m = Made::new("lnk");
+    m.install();
+    let d = m.p.desktop.clone().unwrap();
+    mslnk::ShellLink::new(&m.setup).unwrap().create_lnk(&d).unwrap();
+    uninstall(&m.p, false, false, &|_| ()).unwrap();
+    assert!(d.is_file() && !m.p.start_menu.exists());
+}
+
+#[test]
+fn an_administrator_takes_no_detour() {
+    let m = Made::new("link");
+    let other = m.root.join("somebody");
+    fs::create_dir_all(other.join("Problems")).unwrap();
+    fs::write(other.join("Problems").join("theirs.txt"), "x").unwrap();
+    let link = |at: &Path| assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(&other).output().unwrap().status.success());
+    link(&m.p.home);
+    assert_eq!(install(&m.p, &m.setup, None, true, &|_| ()), Err(Stop::Link));
+    assert_eq!(uninstall(&m.p, true, true, &|_| ()), Err(Stop::Link));
+    fs::remove_dir(&m.p.home).unwrap();
+    // A link in place of one of our own folders is never followed, whoever asks.
+    fs::create_dir_all(&m.p.home).unwrap();
+    link(&m.p.home.join("Problems"));
+    link(&m.p.home.join("torrents"));
+    uninstall(&m.p, true, false, &|_| ()).unwrap();
+    assert!(other.join("Problems").join("theirs.txt").is_file());
+    let _ = (fs::remove_dir(m.p.home.join("Problems")), fs::remove_dir(m.p.home.join("torrents")));
+}
+
+#[test]
+fn the_firewall_can_be_asked_without_rights() {
+    // Only looks. Whether the rules are there depends on this PC.
+    let _ = crate::firewall::is_on();
+    assert!(crate::firewall::some() || !crate::firewall::is_on());
+}
