@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::rand;
 use crate::adapters::{self, Adapter};
-use crate::config::Config;
+use crate::config::{Config, MOST};
 use crate::log;
 use crate::moving;
 use crate::natpmp::{self, Proto};
@@ -45,8 +45,7 @@ const MAX_WAITING: usize = 128 * 1024 * 1024;
 /// long is frozen. A disk that has to wake up first takes maybe 15 seconds.
 const FROZEN: Duration = Duration::from_secs(45);
 /// So many torrents may run beside the ones that are downloading or sharing
-/// right now. Nobody is asking for these, so they cost almost nothing, but
-/// together they must not be too many: 400 at once made a VPN drop.
+/// right now. Nobody is asking for these, so they cost almost nothing.
 const QUIET_ONES: u32 = 35;
 /// Most log lines a minute that the worker can cause.
 const WORKER_LINES: u32 = 120;
@@ -276,9 +275,10 @@ struct Ask {
 }
 
 /// How many run at the same time. Ones nobody is asking for don't take up a
-/// place, but there's a lid on everything together.
-pub fn queue(c: &Config) -> String {
-    let (d, s) = (c.active_downloads.clamp(1, 100), c.active_seeds.min(200));
+/// place, but there's a lid on everything together. `past`: how many were
+/// started past the queue. libtorrent doesn't count those.
+pub fn queue(c: &Config, past: u32) -> String {
+    let (d, s) = (c.active_downloads.clamp(1, MOST), c.active_seeds.min(MOST));
     format!(
         "active_downloads={d}\n\
          active_seeds={s}\n\
@@ -286,7 +286,7 @@ pub fn queue(c: &Config) -> String {
          active_checking=1\n\
          dont_count_slow_torrents=true\n\
          auto_manage_interval=10\n",
-        d + s + QUIET_ONES
+        (d + s + QUIET_ONES).min(MOST).saturating_sub(past)
     )
 }
 
@@ -505,7 +505,10 @@ pub struct Supervisor {
     window: Option<Receiver<Command>>,
     view: Shared,
     token: u32,
-    adding: HashMap<u32, (PathBuf, Option<Reply<String>>)>,
+    /// The last one: whether it starts past the queue.
+    adding: HashMap<u32, (PathBuf, Option<Reply<String>>, bool)>,
+    /// How many run past the queue, as the worker knows it.
+    past: u32,
     inspecting: HashMap<u32, Reply<Info>>,
     asks: Vec<Ask>,
     /// Waits for libtorrent to let go of the files.
@@ -611,6 +614,7 @@ impl Supervisor {
             view: Shared::default(),
             token: 0,
             adding: HashMap::new(),
+            past: 0,
             inspecting: HashMap::new(),
             asks: Vec::new(),
             to_bin: HashMap::new(),
@@ -708,7 +712,7 @@ impl Supervisor {
              upload_rate_limit={}\n{}",
             bytes(down),
             bytes(up),
-            queue(c),
+            queue(c, self.past),
         )
     }
 
@@ -784,6 +788,7 @@ impl Supervisor {
     /// Whoever waits for an answer from a worker that's gone gets none.
     fn forget_questions(&mut self) {
         self.adding.clear();
+        self.past = self.past_queue(Path::new(""));
         self.inspecting.clear();
         self.asks.clear();
     }
@@ -952,13 +957,18 @@ impl Supervisor {
             return Err("too big".into());
         }
         let bytes = fs::read(&f).map_err(|e| e.to_string())?;
-        let prefs = self.prefs_of(&f);
+        let mut prefs = self.prefs_of(&f);
         let save_path = prefs.folder.to_string_lossy().into_owned();
         self.token = self.token.wrapping_add(1);
         let token = self.token;
         // Cut off in a move, see relocate.rs: it waits.
         let stuck = f.with_extension(relocate::NOTE).exists();
+        if prefs.forced && !prefs.paused && self.past_queue(&f) >= MOST {
+            prefs.forced = false;
+            prefs.save(&f);
+        }
         let flags = prefs.flags() | stuck as u32;
+        let past = flags & 3 == 2;
         let m = if f.extension().is_some_and(|x| x.eq_ignore_ascii_case("magnet")) {
             let uri = String::from_utf8(bytes).map_err(|_| "unreadable")?.trim().to_string();
             ToWorker::AddMagnet { token, uri, save_path, flags }
@@ -986,9 +996,27 @@ impl Supervisor {
             }
             ToWorker::Add { token, torrent: bytes, resume, save_path, flags, prio: prefs.prio, names }
         };
-        self.adding.insert(token, (f, reply));
+        self.adding.insert(token, (f, reply, past));
+        self.tell_past();
         self.send(m);
         Ok(())
+    }
+
+    /// How many were started past the queue, not counting the one of `but`.
+    fn past_queue(&self, but: &Path) -> u32 {
+        let there = self.torrents.values().filter(|t| t.prefs.forced && !t.prefs.paused && !t.stuck).map(|t| t.file.as_path());
+        let coming = self.adding.values().filter(|a| a.2).map(|a| a.0.as_path());
+        there.chain(coming).filter(|f| *f != but).collect::<HashSet<_>>().len() as u32
+    }
+
+    /// They take places away from the queue, so that all together stay below the lid.
+    fn tell_past(&mut self) {
+        let past = self.past_queue(Path::new(""));
+        if past != self.past {
+            self.past = past;
+            let s = queue(&self.cfg, past);
+            self.send(ToWorker::Settings(s));
+        }
     }
 
     fn prefs_of(&self, f: &Path) -> Prefs {
@@ -1096,8 +1124,13 @@ impl Supervisor {
                 if matches!(act, Act::Down | Act::Top) {
                     ids.reverse();
                 }
-                for id in ids {
-                    self.act(&id, act);
+                for id in &ids {
+                    self.act(id, act);
+                }
+                let waits = ids.iter().filter(|i| self.torrents.get(*i).is_some_and(|t| !t.prefs.forced && !t.stuck)).count();
+                if act == Act::Force && waits > 0 {
+                    let who = if waits == 1 { "One waits".into() } else { format!("{waits} wait") };
+                    self.notice("info", format!("At most {MOST} torrents run at once, so your VPN stays up. {who} for a free place."));
                 }
             }
             Command::Priorities { id, prio } => {
@@ -1201,6 +1234,7 @@ impl Supervisor {
     }
 
     fn act(&mut self, id: &str, act: Act) {
+        let room = act == Act::Force && self.torrents.get(id).is_some_and(|t| self.past_queue(&t.file) < MOST);
         let Some(t) = self.torrents.get_mut(id) else { return };
         if t.stuck {
             self.notice("bad", CUT_OFF.into());
@@ -1213,7 +1247,7 @@ impl Supervisor {
             }
             Act::Resume | Act::Force => {
                 t.prefs.paused = false;
-                t.prefs.forced = act == Act::Force;
+                t.prefs.forced = room;
                 t.error.clear();
                 None
             }
@@ -1236,6 +1270,7 @@ impl Supervisor {
             }
         };
         self.changed.insert(id.to_string());
+        self.tell_past(); // before it starts, so that there's never one too many
         self.send(ToWorker::Command { id: id.to_string(), what: what.into(), arg });
     }
 
@@ -1280,6 +1315,7 @@ impl Supervisor {
             self.to_bin.insert(id.to_string(), (Instant::now(), files));
         }
         self.send(ToWorker::Remove { id: id.to_string() });
+        self.tell_past();
         self.changed.remove(id);
         self.view.lock().unwrap_or_else(|e| e.into_inner()).take(id);
     }
@@ -1596,7 +1632,7 @@ impl Supervisor {
     fn handle(&mut self, m: FromWorker) {
         match m {
             FromWorker::Added(token, id) => {
-                if let Some((file, reply)) = self.adding.remove(&token) {
+                if let Some((file, reply, _)) = self.adding.remove(&token) {
                     log!("torrent: added {}", short(&id));
                     let prefs = self.prefs_of(&file);
                     let t = self.torrents.entry(id.clone()).or_default();
@@ -1616,7 +1652,8 @@ impl Supervisor {
                 }
             }
             FromWorker::AddFailed(token, e) => {
-                if let Some((file, reply)) = self.adding.remove(&token) {
+                if let Some((file, reply, _)) = self.adding.remove(&token) {
+                    self.tell_past();
                     log!("torrent: couldn't add {}: {e}", file.file_name().unwrap_or_default().to_string_lossy());
                     if let Some(r) = reply {
                         self.drop_files(&file);
@@ -2712,7 +2749,7 @@ mod attack {
     fn odd_letters_dont_crash_it() {
         let mut s = victim();
         for bad in ["奔流奔流奔流", "aaaaaaa流", "", "\u{202e}x", "🦀🦀🦀"] {
-            s.adding.insert(1, ("x.torrent".into(), None));
+            s.adding.insert(1, ("x.torrent".into(), None, false));
             say(&mut s, &FromWorker::Added(1, bad.into()).encode());
             for kind in ["finished", "torrent", "torrent_error", "listen_ok", "resume", "dht_nodes", "incoming", "peer_end", "name", "metadata", "torrent_file", "files", "trackers", "people", "removed", "tracker_error", "traffic", "about"] {
                 say(&mut s, &ev(kind, bad));
@@ -2915,6 +2952,46 @@ mod attack {
         assert_eq!(lid(&s), 50);
         (s.cfg.active_downloads, s.cfg.active_seeds) = (0, 0);
         assert_eq!(lid(&s), 36);
+        (s.cfg.active_downloads, s.cfg.active_seeds) = (100, 200);
+        assert_eq!(lid(&s), 50);
+        // Started past the queue, they count too, and not even those go over it.
+        for i in 0..60 {
+            s.torrents.insert(format!("{i:040x}"), TorrentInfo { file: s.home.join(format!("torrents\\{i}.torrent")), ..TorrentInfo::default() });
+        }
+        let ids: Vec<String> = (0..60).map(|i| format!("{i:040x}")).collect();
+        let past = |s: &Supervisor| s.torrents.values().filter(|t| t.prefs.flags() == 2).count();
+        s.command(Command::Act { ids: ids[..20].to_vec(), act: Act::Force });
+        assert_eq!((past(&s), lid(&s)), (20, 30));
+        s.command(Command::Act { ids: ids.clone(), act: Act::Force });
+        assert_eq!((past(&s), lid(&s)), (50, 0));
+        assert!(s.view.lock().unwrap().notices.back().unwrap().text.contains("10 wait for"));
+        // Once more changes nothing: each of them already has its place.
+        s.command(Command::Act { ids: ids.clone(), act: Act::Force });
+        assert_eq!((past(&s), lid(&s)), (50, 0));
+        let first: Vec<String> = ids.iter().filter(|i| s.torrents[*i].prefs.forced).cloned().collect();
+        s.command(Command::Act { ids: first[..5].to_vec(), act: Act::Pause });
+        s.command(Command::Act { ids: first[5..15].to_vec(), act: Act::Resume });
+        assert_eq!((past(&s), lid(&s)), (35, 15));
+        s.command(Command::Remove { ids: first[15..20].to_vec(), files: false });
+        assert_eq!((past(&s), lid(&s)), (30, 20));
+    }
+
+    /// More than the lid in the files: from a move, or from an older version.
+    #[test]
+    fn too_many_past_the_queue() {
+        let mut s = victim();
+        fs::create_dir_all(s.torrents_dir()).unwrap();
+        for i in 0..55 {
+            let f = s.torrents_dir().join(format!("{i}.torrent"));
+            fs::write(&f, "d").unwrap();
+            assert!(Prefs { forced: true, ..Prefs::default() }.save(&f));
+            s.add_file(f, None).unwrap();
+        }
+        assert_eq!((s.adding.values().filter(|a| a.2).count(), s.past), (50, 50));
+        for t in s.adding.keys().copied().collect::<Vec<_>>() {
+            s.handle(FromWorker::Added(t, format!("{t:040x}")));
+        }
+        assert_eq!((s.torrents.values().filter(|t| t.prefs.forced).count(), s.past), (50, 50));
     }
 
     /// A whole move with a made-up box: it's asked in the right order, lets go

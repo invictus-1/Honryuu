@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::adapters::Fingerprint;
 
+/// No more torrents than this run at once, whatever the settings say. 50 went
+/// through a VPN for half an hour without trouble, 400 made it drop.
+pub const MOST: u32 = 50;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub vpn: Fingerprint,
@@ -175,6 +179,9 @@ impl Config {
                 },
             }
         }
+        // Older versions allowed more.
+        c.active_downloads = c.active_downloads.min(MOST);
+        c.active_seeds = c.active_seeds.min(MOST);
         if c.vpn.guid.is_empty() {
             return Err("no VPN chosen yet: run `honryuu-engine choose`".into());
         }
@@ -227,13 +234,17 @@ mod tests {
         let mut c = Config { download_dir: "C:\\somewhere\\水".into(), slow_plan: true, watch: true, watch_dir: "D:\\New = 水".into(), watch_start: false, ..Config::default() };
         c.vpn.guid = "{x}".into();
         for (i, k) in NUMBERS.iter().enumerate() {
-            *c.number(k).unwrap() = 100 + i as u32;
+            *c.number(k).unwrap() = 10 + i as u32;
         }
         c.save(&home).unwrap();
         let mut d = Config::load(&home).unwrap();
         for (i, k) in NUMBERS.iter().enumerate() {
-            assert_eq!(*d.number(k).unwrap(), 100 + i as u32);
+            assert_eq!(*d.number(k).unwrap(), 10 + i as u32);
         }
+        (c.active_downloads, c.active_seeds) = (100, 200);
+        c.save(&home).unwrap();
+        let old = Config::load(&home).unwrap();
+        assert_eq!((old.active_downloads, old.active_seeds), (MOST, MOST));
         assert!(d.slow_plan && d.require_vpn && d.download_dir == c.download_dir);
         assert!(d.watch && d.watch_dir == c.watch_dir && !d.watch_start);
         let _ = fs::remove_dir_all(home);

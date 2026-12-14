@@ -141,17 +141,18 @@ fn make_many(data: &Path, torrents: &Path, n: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// The real settings of the queue, but nothing to connect with.
+/// The real settings of the queue, but nothing to connect with. Later 20 that wait are started
+/// past the queue, in the same order as Honryuu does it.
 fn limit_check(dir: &Path, n: usize) -> Result<(), String> {
     make_many(&dir.join("data"), &dir.join("torrents"), n)?;
     let offline = "listen_interfaces=\nenable_upnp=false\nenable_natpmp=false\nenable_lsd=false\nenable_dht=false\nenable_outgoing_utp=false\nenable_incoming_utp=false\nenable_outgoing_tcp=false\nenable_incoming_tcp=false\nalert_mask=64\n";
-    let s = Session::new(&format!("{offline}{}", queue(&Config::default())))?;
+    let s = Session::new(&format!("{offline}{}", queue(&Config::default(), 0)))?;
     for t in torrents_in(&dir.join("torrents")) {
         s.add(&fs::read(&t).map_err(|e| e.to_string())?, None, &dir.join("data").to_string_lossy(), 0, &[], "")?;
     }
     let (mut running, mut whole) = (HashMap::new(), HashMap::new());
-    let (start, mut most, mut said, mut since) = (Instant::now(), 0, usize::MAX, Instant::now());
-    while start.elapsed() < Duration::from_secs(900) && since.elapsed() < Duration::from_secs(150) {
+    let (start, mut most, mut said, mut since, mut past) = (Instant::now(), 0, usize::MAX, Instant::now(), false);
+    while start.elapsed() < Duration::from_secs(900) && since.elapsed() < Duration::from_secs(120) {
         s.report();
         for e in s.poll(500) {
             let f: Vec<&str> = e.text.split(' ').collect();
@@ -162,6 +163,13 @@ fn limit_check(dir: &Path, n: usize) -> Result<(), String> {
         }
         let now = running.values().filter(|r| **r).count();
         most = most.max(now);
+        if !past && since.elapsed() > Duration::from_secs(80) {
+            past = true;
+            s.apply(&queue(&Config::default(), 20))?;
+            let waits: Vec<&String> = running.iter().filter(|r| !*r.1).map(|r| r.0).take(20).collect();
+            println!("{:4} s: {} started past the queue", start.elapsed().as_secs(), waits.iter().filter(|id| s.command(id, "flags", 2)).count());
+            since = Instant::now();
+        }
         if now != said {
             (said, since) = (now, Instant::now());
             println!("{:4} s: {now} run, {} of {n} checked and complete", start.elapsed().as_secs(), whole.values().filter(|w| **w).count());
