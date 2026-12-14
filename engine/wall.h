@@ -32,12 +32,18 @@ int hr_apply_settings(hr_session* s, const char* settings, char* err, size_t err
 #define HR_PAUSED 1     /* stopped by the user */
 #define HR_FORCED 2     /* runs at once, past the queue */
 #define HR_IN_ORDER 4   /* first pieces first */
+#define HR_LOOK 8       /* looks at what's on the disk, then stops before it fetches
+                         * or shares anything. Only for hr_add_torrent, and not with
+                         * HR_PAUSED: a stopped torrent doesn't look. "flags" starts it
+                         * afterwards; while it still looks, "flags" doesn't undo this.
+                         * Missing files of 0 bytes are made while looking. */
 
 /* Adds a torrent from .torrent bytes, with optional resume data.
  * save_path is UTF-8. prio: one byte per file, 0 = don't download, or NULL.
  * names: one line per file that has another name on the disk (relative, with
  * backslashes), empty = its own. NULL or "" = all their own.
- * id_out receives the torrent id (hex, 64+1 bytes). */
+ * id_out receives the torrent id (hex, 64+1 bytes). Every event names the
+ * torrent by this id until it's removed. */
 int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
                    const uint8_t* resume, size_t resume_len, const char* save_path,
                    unsigned flags, const uint8_t* prio, size_t prio_len,
@@ -49,20 +55,29 @@ int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
 int hr_block_special_addresses(hr_session* s, const char* test_exception);
 
 /* Adds a torrent from a magnet link. Only what it is, its name, trackers and
- * web seeds are taken from the link; addresses of people in it are ignored. */
+ * web seeds are taken from the link; addresses of people in it are ignored.
+ * It only fetches what's in the torrent and writes nothing: no file is chosen,
+ * so it counts as "finished" right after "metadata". */
 int hr_add_magnet(hr_session* s, const char* uri, const char* save_path, unsigned flags,
                   char* id_out, char* err, size_t errlen);
 
 /* Looks into a .torrent without adding it: one "info" event whose blob has
  * the lines "id", "name", "total size", "private 0|1", then per file
- * "size path". */
+ * "size path". The error is "too big" if that list is over 30 MB. */
 int hr_inspect(const uint8_t* torrent, size_t len, hr_event_fn fn, void* ctx,
                char* err, size_t errlen);
 
 /* The details of one torrent. Events with the id as text and a blob of lines:
  * "files": "size done prio path"; "trackers": "state people name-of-server message";
- * "people": "ppm down up flags app" (never an address). what = which of them. */
+ * "people": "ppm down up flags app" (never an address). what = which of them.
+ * "files" is empty if the list is over 30 MB. */
 int hr_details(hr_session* s, const char* id, const char* what, hr_event_fn fn, void* ctx);
+
+/* Where these files are now: one "paths" event whose blob has a line per
+ * number, relative to the folder, empty if there's no such file. The numbers
+ * are those of "file_done" events ("id number", a file is complete). */
+int hr_paths(hr_session* s, const char* id, const uint32_t* files, size_t count,
+             hr_event_fn fn, void* ctx);
 
 /* what: "flags" (arg = HR_ flags), "recheck", "top", "up", "down", "bottom",
  * "ask" (trackers and DHT again),

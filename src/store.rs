@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -35,7 +36,12 @@ pub struct Prefs {
     pub had: (u64, u64),
     /// Another name for the list than its own.
     pub name: String,
+    /// New: nobody has looked yet whether its names are taken in the folder.
+    pub look: bool,
 }
+
+/// Beside `Prefs::flags` (HR_LOOK in wall.h): it checks what's there and stops.
+pub const LOOK: u32 = 8;
 
 impl Prefs {
     pub fn flags(&self) -> u32 {
@@ -44,6 +50,10 @@ impl Prefs {
 
     pub fn load(torrent: &Path) -> Option<Prefs> {
         let text = fs::read_to_string(torrent.with_extension("conf")).ok()?;
+        // After a power cut it can be empty.
+        if !text.contains("folder=") {
+            return None;
+        }
         let mut p = Prefs::default();
         for l in text.lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
@@ -56,6 +66,7 @@ impl Prefs {
                 "forced" => p.forced = v == "1",
                 "in_order" => p.in_order = v == "1",
                 "enough" => p.enough = v == "1",
+                "look" => p.look = v == "1",
                 "had" => p.had = v.split_once('\t').map_or((0, 0), |(d, u)| (d.parse().unwrap_or(0), u.parse().unwrap_or(0))),
                 "name" => p.name = v.into(),
                 "labels" => p.labels = v.split('\t').filter(|l| !l.is_empty()).map(String::from).collect(),
@@ -68,7 +79,7 @@ impl Prefs {
 
     fn text(&self) -> Vec<u8> {
         format!(
-            "added={}\nfinished={}\ncreated={}\nhad={}\t{}\nfolder={}\npaused={}\nforced={}\nin_order={}\nenough={}\nprio={}\nlabels={}\nname={}\n",
+            "added={}\nfinished={}\ncreated={}\nhad={}\t{}\nfolder={}\npaused={}\nforced={}\nin_order={}\nenough={}\nlook={}\nprio={}\nlabels={}\nname={}\n",
             self.added,
             self.finished,
             self.created,
@@ -79,6 +90,7 @@ impl Prefs {
             self.forced as u8,
             self.in_order as u8,
             self.enough as u8,
+            self.look as u8,
             self.prio.iter().map(|p| (b'0' + p.min(&7)) as char).collect::<String>(),
             self.labels.join("\t"),
             self.name
@@ -130,7 +142,10 @@ impl Writer {
             let lock = || m.lock().unwrap_or_else(|e| e.into_inner());
             let mut j = lock();
             loop {
-                let Some((path, what)) = j.files.pop_first() else {
+                // What makes it a torrent goes first: cut off in the middle, it must not come back.
+                let first = j.files.iter().find(|(p, w)| w.is_none() && is_torrent(p)).map(|(p, _)| p.clone());
+                let next = first.and_then(|p| j.files.remove_entry(&p)).or_else(|| j.files.pop_first());
+                let Some((path, what)) = next else {
                     if j.end {
                         return;
                     }
@@ -152,12 +167,16 @@ impl Writer {
 
     fn one(path: &Path, what: Option<Vec<u8>>) -> bool {
         match what {
-            None => {
-                let _ = fs::remove_file(path);
-                true
-            }
+            // A backup or a virus scanner may be reading it.
+            None => (0..5).any(|n| {
+                std::thread::sleep(Duration::from_millis(if n == 0 { 0 } else { 100 }));
+                fs::remove_file(path).is_ok() || !path.exists()
+            }),
             // Most of the time nothing is new.
-            Some(b) => fs::read(path).is_ok_and(|old| old == b) || write_whole(path, &b),
+            Some(b) if fs::read(path).is_ok_and(|old| old == b) => true,
+            // Only progress: if it gets lost, the files are checked again. The disk needn't hurry.
+            Some(b) if path.extension().is_some_and(|x| x == "resume") => replace(path, &b, false),
+            Some(b) => write_whole(path, &b),
         }
     }
 
@@ -199,11 +218,25 @@ impl Drop for Writer {
     }
 }
 
-/// Writes a file so that it's never half there.
+fn is_torrent(p: &Path) -> bool {
+    p.extension().is_some_and(|x| x == "torrent" || x == "magnet")
+}
+
+/// Writes a file so that it's never half there, also if the power goes out.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> bool {
+    replace(path, bytes, true)
+}
+
+/// `sure`: it's really on the disk before it takes the old one's place.
+fn replace(path: &Path, bytes: &[u8], sure: bool) -> bool {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, path).is_ok()
+    let write = || {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        if sure { f.sync_all() } else { Ok(()) }
+    };
+    write().is_ok() && fs::rename(&tmp, path).is_ok()
 }
 
 /// Where a file of a torrent lies, if it really lies inside the folder. A link
@@ -249,8 +282,8 @@ pub fn only_ours(dir: &Path, known: &HashSet<String>, depth: u32) -> bool {
 }
 
 /// Moves files or folders to the Recycle Bin. If one doesn't fit, Windows asks
-/// before deleting it for good.
-pub fn recycle(paths: &[PathBuf]) -> bool {
+/// before deleting it for good, and None means that the user said no.
+pub fn recycle(paths: &[PathBuf]) -> Option<bool> {
     type F = unsafe extern "system" fn(*mut SHFILEOPSTRUCTW) -> i32;
     let mut all = true;
     unsafe {
@@ -258,9 +291,9 @@ pub fn recycle(paths: &[PathBuf]) -> bool {
         // of the window system.
         let lib = LoadLibraryW(wide("shell32.dll").as_ptr());
         if lib.is_null() {
-            return false;
+            return Some(false);
         }
-        let Some(f) = GetProcAddress(lib, c"SHFileOperationW".as_ptr() as _) else { return false };
+        let Some(f) = GetProcAddress(lib, c"SHFileOperationW".as_ptr() as _) else { return Some(false) };
         let f: F = std::mem::transmute(f);
         for p in paths {
             let mut from = wide(&p.to_string_lossy());
@@ -270,10 +303,14 @@ pub fn recycle(paths: &[PathBuf]) -> bool {
             op.pFrom = from.as_ptr();
             // undo possible, no questions, silent, no error windows, but warn before a real deletion
             op.fFlags = 0x40 | 0x10 | 0x4 | 0x400 | 0x4000;
-            all &= f(&mut op) == 0 && op.fAnyOperationsAborted == 0 && !p.exists();
+            let r = f(&mut op);
+            if op.fAnyOperationsAborted != 0 && p.exists() {
+                return None;
+            }
+            all &= r == 0 && !p.exists();
         }
     }
-    all
+    Some(all)
 }
 
 /// The same folder, written the usual way (no doubled or trailing slashes).
@@ -392,12 +429,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("honryuu-prefs-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let t = dir.join("x.torrent");
-        let p = Prefs { added: 5, finished: 9, created: 3, had: (4, 1 << 50), folder: "C:\\水\\a b".into(), paused: true, forced: true, in_order: true, enough: true, prio: vec![4, 0, 7], labels: vec!["a b".into(), "水".into()], name: "a=b 水".into() };
+        let p = Prefs { added: 5, finished: 9, created: 3, had: (4, 1 << 50), folder: "C:\\水\\a b".into(), paused: true, forced: true, in_order: true, enough: true, look: true, prio: vec![4, 0, 7], labels: vec!["a b".into(), "水".into()], name: "a=b 水".into() };
         assert!(p.save(&t));
         assert_eq!(Prefs::load(&t).unwrap(), p);
         assert_eq!(p.flags(), 5);
         assert!(Prefs::load(&dir.join("none.torrent")).is_none());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_note_is_none() {
+        let t = std::env::temp_dir().join(format!("honryuu-empty-{}.torrent", std::process::id()));
+        for text in [&b""[..], &[0; 300]] {
+            fs::write(t.with_extension("conf"), text).unwrap();
+            assert!(Prefs::load(&t).is_none());
+        }
+        fs::remove_file(t.with_extension("conf")).unwrap();
     }
 
     #[test]

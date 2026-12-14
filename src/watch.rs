@@ -182,11 +182,11 @@ impl Watch {
         self.save()
     }
 
-    /// It couldn't be opened. True once it isn't worth another try: something else may have held it.
-    pub fn failed(&mut self, n: &New) -> bool {
+    /// It didn't work with this one. True the `most`th time: then it isn't worth another try.
+    pub fn failed(&mut self, n: &New, most: u32) -> bool {
         let t = self.tries.entry(n.key).or_default();
         *t += 1;
-        *t >= 10
+        *t >= most
     }
 }
 
@@ -305,7 +305,7 @@ mod tests {
         fs::write(dir.join("a.torrent"), "d").unwrap();
         w.look().unwrap();
         let n = w.look().unwrap();
-        assert_eq!((1..).find(|_| w.failed(&n[0])), Some(10));
+        assert_eq!((1..).find(|_| w.failed(&n[0], 5)), Some(5));
         clear(&home);
     }
 }

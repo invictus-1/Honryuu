@@ -223,27 +223,34 @@ fn id(s: String) -> Option<String> {
     (matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
 }
 
-/// Reads one line of at most `max` bytes. Returns None at the end.
+/// Reads the next line of at most `max` bytes; a longer one is passed over.
+/// Returns None at the end.
 pub fn read_line<R: std::io::BufRead>(r: &mut R, max: usize) -> std::io::Result<Option<String>> {
     let mut buf = Vec::new();
+    let mut too_long = false;
     loop {
         let chunk = r.fill_buf()?;
         if chunk.is_empty() {
             return Ok(if buf.is_empty() { None } else { Some(String::from_utf8_lossy(&buf).into_owned()) });
         }
-        if let Some(i) = chunk.iter().position(|&b| b == b'\n') {
-            buf.extend_from_slice(&chunk[..i]);
-            r.consume(i + 1);
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        if too_long || buf.len() + part.len() > max {
+            too_long = true;
+            buf = Vec::new();
+        } else {
+            buf.extend_from_slice(part);
         }
-        let n = chunk.len();
-        buf.extend_from_slice(chunk);
+        let n = part.len() + end.is_some() as usize;
         r.consume(n);
-        if buf.len() > max {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+        if end.is_some() {
+            if !too_long {
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+            }
+            too_long = false;
         }
     }
 }
@@ -267,5 +274,13 @@ mod tests {
         assert!(FromWorker::decode("ready extra").is_none());
         let e = FromWorker::Event { kind: "listen_ok".into(), text: "tcp 1.2.3.4 5".into(), blob: Some(vec![9]) };
         assert!(matches!(FromWorker::decode(&e.encode()), Some(FromWorker::Event { .. })));
+    }
+
+    #[test]
+    fn too_long_lines_are_passed_over() {
+        // Read in pieces of 3, so that lines end in and between them.
+        let mut r = std::io::BufReader::with_capacity(3, &b"one\r\n12345678\n123456789\n\ntwo\n123456789012345\r\nthree\n1234567890"[..]);
+        let lines: Vec<String> = std::iter::from_fn(|| read_line(&mut r, 8).unwrap()).collect();
+        assert_eq!(lines, ["one", "12345678", "", "two", "three"]);
     }
 }

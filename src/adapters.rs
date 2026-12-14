@@ -29,6 +29,9 @@ pub struct Adapter {
     pub ipv4: Vec<Ipv4Addr>,
     /// Ready global IPv6 addresses (no link-local).
     pub ipv6: Vec<Ipv6Addr>,
+    /// Every address, also ones that aren't ready or never leave the adapter:
+    /// libtorrent listens on those too.
+    pub all: Vec<IpAddr>,
     pub gateways: Vec<IpAddr>,
     pub dns: Vec<IpAddr>,
 }
@@ -113,6 +116,7 @@ pub fn list() -> Vec<Adapter> {
             let mut u = a.FirstUnicastAddress;
             while !u.is_null() {
                 let ua = &*u;
+                ad.all.extend(sockaddr(&ua.Address));
                 if ua.DadState == IpDadStatePreferred {
                     match sockaddr(&ua.Address) {
                         Some(IpAddr::V4(v4)) => ad.ipv4.push(v4),

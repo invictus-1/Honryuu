@@ -59,7 +59,7 @@ pub fn read(args: &[String]) -> Start {
         [a, link, ..] if a == OPEN_MAGNET => tidy_link(link).map(Opened::Link).into_iter().collect(),
         // Dropped on the program's icon, or chosen by hand under "Open with". Only files on a drive:
         // a link has no business here, and neither has a folder somewhere in the network.
-        files => files.iter().take(200).map(PathBuf::from).filter(|f| on_a_drive(f) && is_torrent(f)).map(Opened::File).collect(),
+        files => files.iter().take(1000).map(PathBuf::from).filter(|f| on_a_drive(f) && is_torrent(f)).map(Opened::File).collect(),
     };
     Start { home, opened, quiet: rest == [QUIET], quit: rest == [QUIT] }
 }

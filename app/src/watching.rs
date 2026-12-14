@@ -21,6 +21,11 @@ use crate::{lock, plain, App, Noted, Res, NOT_RUNNING, NO_ANSWER};
 const EVERY: Duration = Duration::from_secs(3);
 /// So many looks without the folder until we say so: a drive can need a moment after the start.
 const PATIENCE: u32 = 20;
+/// So often a file is tried that can't be read: something else may be holding it.
+const HELD: u32 = 10;
+/// And one the download part gives no answer about. It may have crashed over it, and then everything
+/// stands still each time. But it can also just be busy for a minute.
+const SILENT: u32 = 5;
 
 #[derive(Default)]
 pub struct Watching {
@@ -89,9 +94,11 @@ fn look(app: &App, w: &mut Watching) {
             }
             Ok(None) => {}
             // Not the file's fault. The next look finds it again.
-            Err(e) if e == NOT_YET || e == NOT_RUNNING || e == NO_ANSWER => break,
-            Err(e) if e == CANT_READ && !watch.failed(&n) => continue,
+            Err(e) if e == NOT_YET || e == NOT_RUNNING => break,
+            Err(e) if e == NO_ANSWER && !watch.failed(&n, SILENT) => break,
+            Err(e) if e == CANT_READ && !watch.failed(&n, HELD) => continue,
             Err(e) => {
+                let e = if e == NO_ANSWER { "The download part gave no answer about it several times, so it's left out.".into() } else { e };
                 let file = clean(path.file_name().unwrap_or_default().to_string_lossy().into_owned(), 200);
                 say(app, "bad", format!("{file}, in your watched folder: {}", plain(&e)));
             }

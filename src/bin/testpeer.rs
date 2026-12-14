@@ -14,6 +14,14 @@
 //!       moves the made-up torrents in and lets them finish, on this PC only.
 //!   honryuu-testpeer limit-check <new folder> <how many>
 //!       how many of them run at once? Offline: it opens no connection at all.
+//!   honryuu-testpeer look-check <new folder>
+//!       new torrents whose names are taken already: nothing may be written.
+//!       And a magnet link, fetched from a second one on this PC (127.0.0.1).
+//!   honryuu-testpeer chain-check <new folder> <honryuu-engine.exe> <adapter>
+//!       the same with everything together: taken names, files two torrents
+//!       have, files that are gone. <adapter>: the id of one that stays on this PC.
+//!   honryuu-testpeer caller-check <seconds>
+//!       others call and hang up at once, while the ports open and close.
 //!   honryuu-testpeer close-check <new folder> <honryuu-engine.exe> <how many>
 //!       closes the real download part in its box, also frozen, also in a
 //!       hurry. With a VPN that doesn't exist, so nothing is ever sent.
@@ -177,6 +185,166 @@ fn limit_check(dir: &Path, n: usize) -> Result<(), String> {
     }
     println!("most at once: {most}, at the end: {said}");
     Ok(())
+}
+
+const OFFLINE: &str = "listen_interfaces=\nenable_upnp=false\nenable_natpmp=false\nenable_lsd=false\nenable_dht=false\nenable_outgoing_utp=false\nenable_incoming_utp=false\nenable_outgoing_tcp=false\nenable_incoming_tcp=false\nalert_mask=64\n";
+
+/// Every message about one torrent until `done` is content, or nothing for 15 seconds.
+fn until(s: &Session, seen: &mut Vec<String>, mut done: impl FnMut(&[&str]) -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        s.report();
+        for e in s.poll(200) {
+            let f: Vec<&str> = std::iter::once(e.kind.as_str()).chain(e.text.split(' ')).collect();
+            seen.push(format!("{} {}", e.kind, f.get(1).unwrap_or(&"")));
+            if done(&f) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn look_check(dir: &Path) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let made = dir.join("made").join("t");
+    fs::create_dir_all(&made).map_err(io)?;
+    for (name, size) in [("a.bin", 50_000), ("b.bin", 70_000), ("empty.txt", 0)] {
+        let mut b = vec![0u8; size];
+        honryuu::rand::fill(&mut b);
+        fs::write(made.join(name), b).map_err(io)?;
+    }
+    let torrent = make_torrent(&made.to_string_lossy(), 16384)?;
+    let mut bad = 0;
+    let mut check = |what: String, good: bool| {
+        println!("{} {what}", if good { "ok  " } else { "BAD " });
+        bad += !good as u32;
+    };
+    let s = Session::new(&format!("{OFFLINE}{}", queue(&Config::default(), 0)))?;
+    for paused in [false, true] {
+        for (case, a, b) in [("nothing there", None, None), ("other files there", Some(false), Some(false)), ("one right file", Some(true), None), ("all there", Some(true), Some(true))] {
+            let to = dir.join(format!("{case}{paused}"));
+            fs::create_dir_all(to.join("t")).map_err(io)?;
+            for (name, right) in [("a.bin", a), ("b.bin", b)] {
+                match right {
+                    Some(true) => fs::copy(made.join(name), to.join("t").join(name)).map(|_| ()).map_err(io)?,
+                    Some(false) => fs::write(to.join("t").join(name), "somebody else's").map_err(io)?,
+                    None => {}
+                }
+            }
+            let before = sums(&to);
+            let id = s.add(&torrent, None, &to.to_string_lossy(), 8 + paused as u32, &[], "")?;
+            let mut seen = Vec::new();
+            let stopped = |f: &[&str]| f[0] == "torrent" && f[1] == id && matches!(f[2], "3" | "4" | "5") && f[13] == "1";
+            let mut ready = until(&s, &mut seen, stopped);
+            if paused && !ready {
+                s.command(&id, "flags", 0);
+                ready = until(&s, &mut seen, stopped);
+            }
+            let list = s.details(&id, "files").pop().and_then(|e| e.blob).unwrap_or_default();
+            let list = String::from_utf8_lossy(&list).into_owned();
+            let done: Vec<i64> = honryuu::view::parse_files(list.as_bytes(), 0, true).iter().filter(|f| f.size > 0).map(|f| f.done).collect();
+            let right = match case { "one right file" => done[0] > 0 && done[1] < 70_000, "all there" => done == [50_000, 70_000], _ => done == [0, 0] };
+            let mut after = sums(&to);
+            after.retain(|k, _| before.contains_key(k) || !k.contains("empty"));
+            check(format!("{case}, paused {paused}: stopped {ready}, has {done:?}"), ready && right && before == after);
+            s.command(&id, "flags", 0);
+            check("  then it starts".into(), until(&s, &mut seen, |f| f[0] == "torrent" && f[1] == id && f[13] == "0"));
+            s.remove(&id);
+            until(&s, &mut seen, |f| f[0] == "removed");
+        }
+    }
+    // A magnet link with the older id of a torrent that has both.
+    let here = |port: &str| format!("{}enable_outgoing_tcp=true\nenable_incoming_tcp=true\nallow_multiple_connections_per_ip=true\n", OFFLINE.replace("listen_interfaces=", &format!("listen_interfaces=127.0.0.1:{port}")).replace("enable_outgoing_tcp=false\n", "").replace("enable_incoming_tcp=false\n", ""));
+    let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(io)?.port();
+    let (giver, taker) = (Session::new(&here(&port.to_string()))?, Session::new(&here("0"))?);
+    let full = giver.add(&torrent, None, &dir.join("made").to_string_lossy(), 2, &[], "")?;
+    let mut seen = Vec::new();
+    until(&giver, &mut seen, |f| f[0] == "torrent" && f[2] == "5");
+    let v1 = v1_hash(&torrent).ok_or("no hash")?;
+    let empty = dir.join("magnet");
+    fs::create_dir_all(&empty).map_err(io)?;
+    let id = taker.add_magnet(&format!("magnet:?xt=urn:btih:{v1}"), &empty.to_string_lossy(), 2)?;
+    taker.connect_peer(&id, "127.0.0.1", port);
+    seen.clear();
+    let mut metadata = until(&taker, &mut seen, |f| f[0] == "metadata");
+    metadata &= until(&taker, &mut seen, |f| f[0] == "torrent" && f[2] == "4") || true;
+    std::thread::sleep(Duration::from_secs(3));
+    let count = fs::read_dir(&empty).map_err(io)?.count();
+    taker.command(&id, "torrent", 0);
+    let file = until(&taker, &mut seen, |f| f[0] == "torrent_file");
+    taker.remove(&id);
+    let gone = until(&taker, &mut seen, |f| f[0] == "removed");
+    let ids: std::collections::BTreeSet<&str> = seen.iter().filter_map(|l| l.split(' ').nth(1)).filter(|i| i.len() >= 40).collect();
+    check(format!("magnet link: list {metadata}, .torrent {file}, removed {gone}, {} id, {count} files made, the id changes afterwards: {}", ids.len(), full != id), metadata && file && gone && ids.len() == 1 && count == 0);
+    println!("what it said: {:?}", seen.iter().filter_map(|l| l.split(' ').next()).collect::<std::collections::BTreeSet<_>>());
+    if bad > 0 { Err(format!("{bad} bad")) } else { Ok(()) }
+}
+
+/// The older id of a .torrent.
+fn v1_hash(torrent: &[u8]) -> Option<String> {
+    let at = torrent.windows(6).position(|w| w == b"4:info")? + 6;
+    fn end(b: &[u8], i: usize) -> Option<usize> {
+        match *b.get(i)? {
+            b'i' => Some(i + b[i..].iter().position(|c| *c == b'e')? + 1),
+            b'd' | b'l' => {
+                let mut i = i + 1;
+                while *b.get(i)? != b'e' {
+                    i = end(b, i)?;
+                }
+                Some(i + 1)
+            }
+            _ => {
+                let colon = i + b[i..].iter().position(|c| *c == b':')?;
+                Some(colon + 1 + std::str::from_utf8(&b[i..colon]).ok()?.parse::<usize>().ok()?)
+            }
+        }
+    }
+    let file = std::env::temp_dir().join(format!("honryuu-info-{}", std::process::id()));
+    fs::write(&file, torrent.get(at..end(torrent, at)?)?).ok()?;
+    let out = std::process::Command::new("certutil").arg("-hashfile").arg(&file).arg("SHA1").output().ok()?;
+    let _ = fs::remove_file(&file);
+    String::from_utf8_lossy(&out.stdout).lines().map(str::trim).find(|l| l.len() == 40 && l.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from)
+}
+
+/// The other way round than `hangup_check`: others call us and hang up at once, while
+/// our own ports close. The box's strict handle checks are on.
+fn caller_check(seconds: u64) -> Result<(), String> {
+    use windows_sys::Win32::System::Threading::{ProcessStrictHandleCheckPolicy, SetProcessMitigationPolicy};
+    let strict: u32 = 3;
+    if unsafe { SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy, &strict as *const _ as *const _, 4) } == 0 {
+        return Err("the strict checks can't be switched on".into());
+    }
+    let free: Vec<u16> = (0..8).filter_map(|_| std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).ok()).map(|a| a.port()).collect();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    for port in free.clone() {
+        for _ in 0..2 {
+            let calls = calls.clone();
+            std::thread::spawn(move || loop {
+                let to = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                match std::net::TcpStream::connect_timeout(&to, Duration::from_millis(20)) {
+                    // Dropped at once.
+                    Ok(_) => { calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            });
+        }
+    }
+    let base = OFFLINE.replace("enable_incoming_tcp=false", "enable_incoming_tcp=true");
+    let s = Session::new(&base)?;
+    let all = free.iter().map(|p| format!("127.0.0.1:{p}")).collect::<Vec<_>>().join(",");
+    let (start, mut rounds) = (Instant::now(), 0u32);
+    while start.elapsed() < Duration::from_secs(seconds) {
+        s.apply(&format!("listen_interfaces={all}\n"))?;
+        std::thread::sleep(Duration::from_millis(60 + (rounds % 17) as u64));
+        s.apply("listen_interfaces=\n")?;
+        std::thread::sleep(Duration::from_millis(15));
+        s.poll(1);
+        rounds += 1;
+    }
+    let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
+    println!("still there after {rounds} rounds and {calls} calls");
+    if calls < 500 { Err("hardly any call came through: that tests nothing".into()) } else { Ok(()) }
 }
 
 /// Freezes (or ends) the download part we started, and only that one.
@@ -474,6 +642,91 @@ fn hangup_check(seconds: u64) -> Result<(), String> {
         }
     }
     if calls.load(std::sync::atomic::Ordering::Relaxed) < 100 { Err("hardly any call came through: that tests nothing".into()) } else { println!("still there after {rounds} rounds"); Ok(()) }
+}
+
+fn chain_check(dir: &Path, exe: &Path, adapter: &str) -> Result<(), String> {
+    use honryuu::view::Source;
+    let text = |e: std::io::Error| e.to_string();
+    let (home, down, made) = (dir.join("home"), dir.join("downloads"), dir.join("made"));
+    fs::create_dir_all(home.join("torrents")).map_err(text)?;
+    for d in [down.join("t"), made.join("t"), dir.join("elsewhere")] {
+        fs::create_dir_all(d).map_err(text)?;
+    }
+    make_data(&made.join("t\\a.bin").to_string_lossy(), 1)?;
+    make_data(&made.join("t\\b.bin").to_string_lossy(), 2)?;
+    make_data(&made.join("one.bin").to_string_lossy(), 2)?;
+    let torrent = |p: &str, size| make_torrent(&made.join(p).to_string_lossy(), size);
+    let (folder, one, twin) = (torrent("t", 0)?, torrent("one.bin", 16384)?, torrent("one.bin", 65536)?);
+    fs::write(down.join("t\\a.bin"), "somebody else's").map_err(text)?;
+    fs::write(down.join("t\\mine.txt"), "mine").map_err(text)?;
+    fs::copy(made.join("one.bin"), down.join("one.bin")).map_err(text)?;
+    let mut cfg = Config { download_dir: down.clone(), natpmp: false, manual_port: 41_998, dht: false, ..Config::default() };
+    cfg.vpn = honryuu::adapters::list().iter().find(|a| a.guid.eq_ignore_ascii_case(adapter)).map(honryuu::adapters::Fingerprint::of).ok_or("that adapter isn't there")?;
+    cfg.save(&home).map_err(text)?;
+    grant_box(&home, &cfg, exe)?;
+    let theirs = sums(&down);
+    let add = |r: &Running, b: &[u8]| -> Result<String, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = r.tx.send(Command::Add { source: Source::Torrent(b.to_vec()), paused: false, in_order: false, prio: Vec::new(), reply: tx });
+        rx.recv_timeout(Duration::from_secs(20)).map_err(|e| e.to_string())?
+    };
+    let files = |r: &Running, i: &str| -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = r.tx.send(Command::Files { id: i.into(), reply: tx });
+        rx.recv_timeout(Duration::from_secs(5)).ok().and_then(Result::ok).unwrap_or_default().into_iter().map(|f| f.path).collect()
+    };
+    let r = Running::start(&home, &cfg, exe);
+    let before_up = add(&r, &folder);
+    r.until("it's up", 60, |r| r.view.lock().unwrap().light.state == "silent")?;
+    let a = match before_up {
+        Ok(a) => a,
+        Err(e) => { println!("too early for the first one ({e}), again"); add(&r, &folder)? }
+    };
+    r.until("taken names get a place beside", 60, |r| files(r, &a).iter().any(|f| f.starts_with("t (2)\\")) && matches!(r.row(&a).state, "asking" | "downloading" | "queued"))?;
+    println!("ok: {}", r.said());
+    if sums(&down).into_iter().filter(|(n, _)| !n.starts_with("t (2)")).collect::<std::collections::BTreeMap<_, _>>() != theirs {
+        return Err("the other files were changed".into());
+    }
+    let whole = |r: &Running, i: &str| r.row(i).ppm == 1_000_000 && matches!(r.row(i).state, "sharing" | "queued");
+    let (b, c) = (add(&r, &one)?, add(&r, &twin)?);
+    r.until("what's there already is used", 60, |r| whole(r, &b) && whole(r, &c))?;
+    if fs::metadata(down.join("one (2).bin")).is_ok() || b == c {
+        return Err("it got a second copy".into());
+    }
+    println!("ok: what's there already is used, by two torrents");
+    let _ = r.tx.send(Command::Move { ids: vec![b.clone()], folder: dir.join("elsewhere") });
+    r.until("a move is refused", 20, |r| r.said().contains("same files"))?;
+    println!("ok: {}", r.said());
+    let _ = r.tx.send(Command::Remove { ids: vec![c.clone(), a.clone()], files: true });
+    r.until("both are removed", 20, |r| { let v = r.view.lock().unwrap(); !v.rows.contains_key(&a) && !v.rows.contains_key(&c) })?;
+    std::thread::sleep(Duration::from_secs(6));
+    if sums(&down) != theirs {
+        return Err(format!("not only its own files went away: {:?}", sums(&down).keys()));
+    }
+    println!("ok: removed with their files, and nothing else is gone");
+    r.end(false);
+    fs::rename(down.join("one.bin"), dir.join("away.bin")).map_err(text)?;
+    let r = Running::start(&home, &cfg, exe);
+    r.until("missing files are noticed", 60, |r| r.view.lock().unwrap().light.state == "silent" && r.row(&b).state == "error")?;
+    std::thread::sleep(Duration::from_secs(5));
+    if down.join("one.bin").exists() {
+        return Err("it made the missing file again".into());
+    }
+    let _ = r.tx.send(Command::Act { ids: vec![b.clone()], act: Act::Resume });
+    r.until("Start says why not", 10, |r| r.said().contains("wasn't started"))?;
+    fs::rename(dir.join("away.bin"), down.join("one.bin")).map_err(text)?;
+    let _ = r.tx.send(Command::Act { ids: vec![b.clone()], act: Act::Resume });
+    r.until("the files are back", 60, |r| whole(r, &b))?;
+    println!("ok: missing files are noticed, and it goes on when they're back");
+    fs::rename(down.join("one.bin"), dir.join("away.bin")).map_err(text)?;
+    r.end(true);
+    let r = Running::start(&home, &cfg, exe);
+    r.until("missing again", 60, |r| r.view.lock().unwrap().light.state == "silent" && r.row(&b).state == "error")?;
+    let _ = r.tx.send(Command::Act { ids: vec![b.clone()], act: Act::Recheck });
+    r.until("starts from nothing", 60, |r| r.row(&b).ppm == 0 && matches!(r.row(&b).state, "asking" | "downloading" | "queued"))?;
+    println!("ok: “Check its files again” starts it from nothing");
+    r.end(false);
+    Ok(())
 }
 
 fn relocate_check(dir: &Path, exe: &Path, other: &Path, adapter: &str) -> Result<(), String> {
@@ -912,6 +1165,9 @@ fn main() {
             cycles(&args[1], v[0], &v[1..])
         }
         Some("limit-check") if args.len() == 3 => limit_check(Path::new(&args[1]), args[2].parse().unwrap_or(55)),
+        Some("look-check") if args.len() == 2 => look_check(Path::new(&args[1])),
+        Some("chain-check") if args.len() == 4 => chain_check(Path::new(&args[1]), Path::new(&args[2]), &args[3]),
+        Some("caller-check") if args.len() == 2 => caller_check(args[1].parse().unwrap_or(60)),
         Some("close-check") if args.len() == 4 => close_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(40)),
         Some("relocate-check") if args.len() == 5 => relocate_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4]),
         Some("reopen-check") if args.len() == 4 => reopen_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(60)),

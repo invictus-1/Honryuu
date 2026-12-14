@@ -30,6 +30,7 @@ extern "C" {
     fn hr_add_magnet(s: *mut RawSession, uri: *const c_char, save_path: *const c_char, flags: u32, id_out: *mut c_char, err: *mut c_char, errlen: usize) -> c_int;
     fn hr_inspect(torrent: *const u8, len: usize, f: EventFn, ctx: *mut c_void, err: *mut c_char, errlen: usize) -> c_int;
     fn hr_details(s: *mut RawSession, id: *const c_char, what: *const c_char, f: EventFn, ctx: *mut c_void) -> c_int;
+    fn hr_paths(s: *mut RawSession, id: *const c_char, files: *const u32, count: usize, f: EventFn, ctx: *mut c_void) -> c_int;
     fn hr_command(s: *mut RawSession, id: *const c_char, what: *const c_char, arg: u32) -> c_int;
     fn hr_set_priorities(s: *mut RawSession, id: *const c_char, prio: *const u8, len: usize) -> c_int;
     fn hr_block_special_addresses(s: *mut RawSession, test_exception: *const c_char) -> c_int;
@@ -213,6 +214,16 @@ impl Session {
             unsafe { hr_details(self.0, i.as_ptr(), w.as_ptr(), collect, &mut v as *mut _ as *mut c_void) };
         }
         v
+    }
+
+    /// Where these files are now, in their order. Empty if the torrent is gone.
+    pub fn paths(&self, id: &str, files: &[u32]) -> Vec<String> {
+        let mut v: Vec<Event> = Vec::new();
+        if let Ok(i) = cstr(id) {
+            unsafe { hr_paths(self.0, i.as_ptr(), files.as_ptr(), files.len(), collect, &mut v as *mut _ as *mut c_void) };
+        }
+        let list = v.pop().and_then(|e| e.blob).unwrap_or_default();
+        String::from_utf8_lossy(&list).lines().map(String::from).collect()
     }
 
     pub fn command(&self, id: &str, what: &str, arg: u32) -> bool {

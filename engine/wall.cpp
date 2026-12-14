@@ -28,8 +28,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <sstream>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -37,6 +40,10 @@ namespace lt = libtorrent;
 
 struct hr_session {
 	lt::session ses;
+	// The id each torrent got when it was added, and keeps: what a magnet link
+	// leads to can turn out to have a second hash, and then get_best() changes.
+	// A handle stays a good key after its torrent is gone.
+	std::map<lt::torrent_handle, std::string> ids;
 	explicit hr_session(lt::session_params&& p) : ses(std::move(p)) {}
 };
 
@@ -63,11 +70,14 @@ std::string id_of(lt::info_hash_t const& ih)
 	return os.str();
 }
 
-std::string id_of(lt::torrent_handle const& h)
+void remember(hr_session* s, lt::torrent_handle const& h, char* id_out)
 {
-	return id_of(h.info_hashes());
+	std::string const id = id_of(h.info_hashes());
+	s->ids[h] = id;
+	std::snprintf(id_out, 65, "%s", id.c_str());
 }
 
+// libtorrent finds a torrent by each of its hashes, so also by its first id.
 lt::torrent_handle find(hr_session* s, char const* id)
 {
 	lt::sha1_hash h;
@@ -100,14 +110,20 @@ bool stays_below(std::string const& name)
 // qBittorrent's ending for files that aren't complete yet.
 std::string const unfinished = ".!qB";
 
+// Bigger lists of files don't fit into a message.
+constexpr size_t longest_list = 30 * 1024 * 1024;
+
+// More block hashes than this (v2 torrents) aren't kept in the resume data.
+constexpr size_t most_hashes = 8 * 1024 * 1024;
+
 constexpr lt::torrent_flags_t our_flags = lt::torrent_flags::paused
 	| lt::torrent_flags::auto_managed | lt::torrent_flags::sequential_download;
 
 // "torrent" events: everything the list shows, except the name.
-std::string status_line(lt::torrent_status const& st)
+std::string status_line(std::string const& id, lt::torrent_status const& st)
 {
 	auto const n = [](auto v) { return " " + std::to_string(v); };
-	return id_of(st.info_hashes)
+	return id
 		+ n(static_cast<int>(st.state)) + n(st.progress_ppm) + n(st.num_peers) + n(st.num_seeds)
 		+ n(st.download_payload_rate) + n(st.upload_payload_rate)
 		+ n(st.total_wanted_done) + n(st.total_wanted) + n(st.all_time_upload)
@@ -181,6 +197,10 @@ bool parse_settings(char const* text, lt::settings_pack& pack, std::string& err)
 				return false;
 		}
 	}
+	// Whatever is asked for, "file_done" events always come too.
+	if (pack.has_val(lt::settings_pack::alert_mask))
+		pack.set_int(lt::settings_pack::alert_mask, pack.get_int(lt::settings_pack::alert_mask)
+			| static_cast<int>(static_cast<std::uint32_t>(lt::alert_category::file_progress)));
 	return true;
 }
 
@@ -206,17 +226,16 @@ void emit(hr_event_fn fn, void* ctx, char const* kind, std::string const& text,
 
 // What the list and the history want to know once: private or not, a link to
 // find it again, and the names of its trackers.
-void emit_about(lt::torrent_handle const& h, hr_event_fn fn, void* ctx)
+void emit_about(lt::torrent_handle const& h, std::string const& id, hr_event_fn fn, void* ctx)
 {
-	std::string const id = id_of(h);
 	auto const st = h.status(lt::torrent_handle::query_name | lt::torrent_handle::query_torrent_file);
 	emit(fn, ctx, "name", id + " " + st.name.substr(0, 2000));
 	auto const ti = st.torrent_file.lock();
 	bool const priv = ti && ti->priv();
 	// A private torrent's trackers hold a personal key, and it can't be found
-	// without them: no link.
+	// without them: no link. Nor while nobody knows yet whether it's private.
 	std::string link;
-	if (!priv) {
+	if (ti && !priv) {
 		lt::add_torrent_params p;
 		p.info_hashes = h.info_hashes();
 		p.name = st.name.substr(0, 300);
@@ -237,8 +256,10 @@ void emit_about(lt::torrent_handle const& h, hr_event_fn fn, void* ctx)
 	emit(fn, ctx, "about", id, &blob);
 }
 
-void handle_alert(lt::alert* a, hr_event_fn fn, void* ctx)
+void handle_alert(hr_session* s, lt::alert* a, hr_event_fn fn, void* ctx)
 {
+	// Throws for a torrent that was removed: nobody wants to hear of it any more.
+	auto const id = [s](lt::torrent_handle const& h) -> std::string const& { return s->ids.at(h); };
 	if (auto* la = lt::alert_cast<lt::listen_succeeded_alert>(a)) {
 		emit(fn, ctx, "listen_ok", std::string(sock_name(la->socket_type)) + " "
 			+ la->address.to_string() + " " + std::to_string(la->port));
@@ -270,48 +291,64 @@ void handle_alert(lt::alert* a, hr_event_fn fn, void* ctx)
 		emit(fn, ctx, "peer_end", "blocked: reason " + std::to_string(pb->reason) + ", " + kind + " address");
 	}
 	else if (auto* sr = lt::alert_cast<lt::save_resume_data_alert>(a)) {
-		std::vector<char> buf = lt::write_resume_data_buf(sr->params);
-		emit(fn, ctx, "resume", id_of(sr->handle), &buf);
+		// Up to 64 bytes for every 16 KiB of the files: hundreds of MB for a big
+		// torrent. Without them it goes on with the hashes in the .torrent.
+		auto& trees = sr->params.merkle_trees;
+		size_t hashes = 0;
+		for (auto const& t : trees) hashes += t.size() * 32;
+		std::remove_reference_t<decltype(trees)> aside;
+		if (hashes > most_hashes) std::swap(aside, trees);
+		std::vector<char> const buf = lt::write_resume_data_buf(sr->params);
+		// The .torrent below needs them again.
+		if (hashes > most_hashes) std::swap(aside, trees);
+		emit(fn, ctx, "resume", id(sr->handle), &buf);
 		if (sr->params.ti) {
 			// Only there when asked for: a magnet link turns into a .torrent.
 			try {
 				std::vector<char> t = lt::write_torrent_file_buf(sr->params, lt::write_flags::allow_missing_piece_layer);
-				emit(fn, ctx, "torrent_file", id_of(sr->handle), &t);
+				emit(fn, ctx, "torrent_file", id(sr->handle), &t);
 			}
-			catch (std::exception const& ex) { emit(fn, ctx, "resume_fail", id_of(sr->handle) + " " + ex.what()); }
+			catch (std::exception const& ex) { emit(fn, ctx, "resume_fail", id(sr->handle) + " " + ex.what()); }
 		}
 	}
 	else if (auto* sf = lt::alert_cast<lt::save_resume_data_failed_alert>(a)) {
 		if (sf->error != lt::errors::resume_data_not_modified)
-			emit(fn, ctx, "resume_fail", id_of(sf->handle) + " " + sf->error.message());
+			emit(fn, ctx, "resume_fail", id(sf->handle) + " " + sf->error.message());
 	}
 	else if (auto* tf = lt::alert_cast<lt::torrent_finished_alert>(a)) {
-		emit(fn, ctx, "finished", id_of(tf->handle));
+		emit(fn, ctx, "finished", id(tf->handle));
+	}
+	else if (auto* fc = lt::alert_cast<lt::file_completed_alert>(a)) {
+		emit(fn, ctx, "file_done", id(fc->handle) + " " + std::to_string(static_cast<int>(fc->index)));
 	}
 	else if (auto* te = lt::alert_cast<lt::torrent_error_alert>(a)) {
-		emit(fn, ctx, "torrent_error", id_of(te->handle) + " " + te->error.message());
+		emit(fn, ctx, "torrent_error", id(te->handle) + " " + te->error.message());
 	}
 	else if (auto* fe = lt::alert_cast<lt::file_error_alert>(a)) {
-		emit(fn, ctx, "file_error", id_of(fe->handle) + " " + fe->error.message());
+		emit(fn, ctx, "file_error", id(fe->handle) + " " + fe->error.message());
 	}
 	else if (auto* su = lt::alert_cast<lt::state_update_alert>(a)) {
-		for (auto const& st : su->status) emit(fn, ctx, "torrent", status_line(st));
+		for (auto const& st : su->status) {
+			auto const known = s->ids.find(st.handle);
+			if (known != s->ids.end()) emit(fn, ctx, "torrent", status_line(known->second, st));
+		}
 	}
 	else if (auto* md = lt::alert_cast<lt::metadata_received_alert>(a)) {
-		emit(fn, ctx, "metadata", id_of(md->handle));
-		emit_about(md->handle, fn, ctx);
+		emit(fn, ctx, "metadata", id(md->handle));
+		emit_about(md->handle, id(md->handle), fn, ctx);
 	}
 	else if (auto* rm = lt::alert_cast<lt::torrent_removed_alert>(a)) {
-		emit(fn, ctx, "removed", id_of(rm->info_hashes));
+		emit(fn, ctx, "removed", id(rm->handle));
+		s->ids.erase(rm->handle);
 	}
 	else if (auto* tr = lt::alert_cast<lt::tracker_reply_alert>(a)) {
-		emit(fn, ctx, "tracker_reply", id_of(tr->handle) + " " + std::to_string(tr->num_peers));
+		emit(fn, ctx, "tracker_reply", id(tr->handle) + " " + std::to_string(tr->num_peers));
 	}
 	else if (auto* tq = lt::alert_cast<lt::tracker_error_alert>(a)) {
-		emit(fn, ctx, "tracker_error", id_of(tq->handle) + " " + tq->error.message());
+		emit(fn, ctx, "tracker_error", id(tq->handle) + " " + tq->error.message());
 	}
 	else if (auto* dr = lt::alert_cast<lt::dht_reply_alert>(a)) {
-		emit(fn, ctx, "dht_reply", id_of(dr->handle) + " " + std::to_string(dr->num_peers));
+		emit(fn, ctx, "dht_reply", id(dr->handle) + " " + std::to_string(dr->num_peers));
 	}
 	else if (lt::alert_cast<lt::dht_bootstrap_alert>(a)) {
 		emit(fn, ctx, "dht_bootstrap", "");
@@ -323,7 +360,7 @@ void handle_alert(lt::alert* a, hr_event_fn fn, void* ctx)
 	}
 	else if (auto* ta = lt::alert_cast<lt::add_torrent_alert>(a)) {
 		if (ta->error) emit(fn, ctx, "add_error", ta->error.message());
-		else emit_about(ta->handle, fn, ctx);
+		else emit_about(ta->handle, id(ta->handle), fn, ctx);
 	}
 	else if (auto* ss = lt::alert_cast<lt::session_stats_alert>(a)) {
 		// Everything since this worker started, in and out: all connections,
@@ -430,6 +467,7 @@ int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
 		p.save_path = save_path;
 		p.flags &= ~our_flags;
 		p.flags |= lt::torrent_flags::duplicate_is_error | flags_of(flags);
+		if (flags & HR_LOOK) p.flags |= lt::torrent_flags::stop_when_ready;
 		if (prio != nullptr) {
 			p.file_priorities.clear();
 			for (size_t i = 0; i < prio_len; ++i)
@@ -448,7 +486,7 @@ int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
 
 		lt::torrent_handle h = s->ses.add_torrent(std::move(p), ec);
 		if (ec) { set_err(err, errlen, ec.message()); return -1; }
-		std::snprintf(id_out, 65, "%s", id_of(h).c_str());
+		remember(s, h, id_out);
 		return 0;
 	}
 	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
@@ -472,10 +510,10 @@ int hr_add_magnet(hr_session* s, const char* uri, const char* save_path, unsigne
 		p.url_seeds = m.url_seeds;
 		p.save_path = save_path;
 		p.flags &= ~our_flags;
-		p.flags |= lt::torrent_flags::duplicate_is_error | flags_of(flags);
+		p.flags |= lt::torrent_flags::duplicate_is_error | lt::torrent_flags::default_dont_download | flags_of(flags);
 		lt::torrent_handle h = s->ses.add_torrent(std::move(p), ec);
 		if (ec) { set_err(err, errlen, ec.message()); return -1; }
-		std::snprintf(id_out, 65, "%s", id_of(h).c_str());
+		remember(s, h, id_out);
 		return 0;
 	}
 	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
@@ -583,7 +621,10 @@ int hr_poll(hr_session* s, int wait_ms, hr_event_fn fn, void* ctx)
 		if (wait_ms > 0) s->ses.wait_for_alert(lt::milliseconds(wait_ms));
 		std::vector<lt::alert*> alerts;
 		s->ses.pop_alerts(&alerts);
-		for (lt::alert* a : alerts) handle_alert(a, fn, ctx);
+		for (lt::alert* a : alerts) {
+			// One that fails (its torrent is gone) doesn't take the others with it.
+			try { handle_alert(s, a, fn, ctx); } catch (...) {}
+		}
 		return static_cast<int>(alerts.size());
 	}
 	catch (...) { return -1; }
@@ -612,6 +653,7 @@ int hr_inspect(const uint8_t* torrent, size_t len, hr_event_fn fn, void* ctx, ch
 		for (auto const i : fs.file_range()) {
 			// Filler files keep their place, so that the numbers stay right.
 			out += std::to_string(fs.pad_file_at(i) ? -1 : fs.file_size(i)) + " " + one_line(fs.file_path(i)) + "\n";
+			if (out.size() > longest_list) { set_err(err, errlen, "too big"); return -1; }
 		}
 		std::vector<char> blob(out.begin(), out.end());
 		emit(fn, ctx, "info", "", &blob);
@@ -642,6 +684,7 @@ int hr_details(hr_session* s, const char* id, const char* what, hr_event_fn fn, 
 						+ " " + std::to_string(n < done.size() ? done[n] : 0)
 						+ " " + std::to_string(n < prio.size() ? static_cast<int>(static_cast<std::uint8_t>(prio[n])) : 4)
 						+ " " + one_line(named.file_path(fs, i)) + "\n";
+					if (out.size() > longest_list) { out.clear(); break; }
 				}
 			}
 		}
@@ -688,6 +731,29 @@ int hr_details(hr_session* s, const char* id, const char* what, hr_event_fn fn, 
 	return -1;
 }
 
+int hr_paths(hr_session* s, const char* id, const uint32_t* files, size_t count, hr_event_fn fn, void* ctx)
+{
+	try {
+		lt::torrent_handle h = find(s, id);
+		if (!h.is_valid()) return -1;
+		auto const ti = h.torrent_file();
+		if (!ti) return -1;
+		auto const& fs = ti->layout();
+		auto const named = h.get_renamed_files();
+		std::string out;
+		for (size_t i = 0; i < count; ++i) {
+			if (files[i] < static_cast<uint32_t>(fs.num_files()))
+				out += one_line(named.file_path(fs, lt::file_index_t(static_cast<int>(files[i]))));
+			out += "\n";
+		}
+		std::vector<char> const blob(out.begin(), out.end());
+		emit(fn, ctx, "paths", id, &blob);
+		return 0;
+	}
+	catch (...) {}
+	return -1;
+}
+
 int hr_command(hr_session* s, const char* id, const char* what, unsigned arg)
 {
 	try {
@@ -697,6 +763,7 @@ int hr_command(hr_session* s, const char* id, const char* what, unsigned arg)
 		if (w == "flags") {
 			// Back into the queue: libtorrent decides when it starts. One that
 			// already runs under the queue keeps running.
+			// One that still looks (HR_LOOK) goes on looking and stops then.
 			auto const want = flags_of(arg);
 			if ((want & lt::torrent_flags::auto_managed) && (h.flags() & lt::torrent_flags::auto_managed))
 				h.set_flags(want, lt::torrent_flags::sequential_download);
@@ -756,11 +823,10 @@ int hr_connect_peer(hr_session* s, const char* id, const char* ip, int port)
 		lt::error_code ec;
 		lt::address addr = lt::make_address(ip, ec);
 		if (ec) return -1;
-		for (auto const& h : s->ses.get_torrents()) {
-			if (id_of(h) == id) {
-				h.connect_peer(lt::tcp::endpoint(addr, static_cast<unsigned short>(port)));
-				return 0;
-			}
+		lt::torrent_handle h = find(s, id);
+		if (h.is_valid()) {
+			h.connect_peer(lt::tcp::endpoint(addr, static_cast<unsigned short>(port)));
+			return 0;
 		}
 	}
 	catch (...) {}

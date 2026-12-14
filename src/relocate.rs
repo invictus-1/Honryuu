@@ -163,6 +163,45 @@ fn same_as_ours(j: &Job, files: &[Option<File>]) -> bool {
         })
 }
 
+/// Whether what the box says about its files may be used to take them away.
+pub fn honest(j: &Job, blob: &[u8]) -> bool {
+    open_to_box(j, &j.old) || told(blob).is_some_and(|f| same_as_ours(j, &f))
+}
+
+/// Where a torrent's files are, as our own notes say it. Empty if they can't tell.
+pub fn own_places(torrent: &Path, folder: &Path) -> Vec<PathBuf> {
+    let own = fs::read(torrent).ok().and_then(|b| moving::files_of(&b)).unwrap_or_default();
+    let names = fs::read_to_string(torrent.with_extension("names")).unwrap_or_default();
+    let names: Vec<&str> = names.split('\n').collect();
+    own.iter()
+        .enumerate()
+        .filter(|(_, f)| !f.filler && f.size > 0)
+        .map(|(n, f)| names.get(n).filter(|n| !n.is_empty()).map_or(f.path.as_str(), |n| *n))
+        .filter(|p| name_ok(p))
+        .map(|p| folder.join(p))
+        .collect()
+}
+
+/// Other names for a new torrent whose own are taken in this folder, one for
+/// each of its files: "Film (2)\\film.mkv" or "film (2).mkv". And what it's called then.
+pub fn beside(folder: &Path, files: &[crate::view::FileRow]) -> Option<(Vec<String>, String)> {
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let (stem, end) = match (top(&paths), &paths[..]) {
+        (Some(t), _) => (t, String::new()),
+        (None, [one]) if !one.contains('\\') => {
+            let p = Path::new(one);
+            (p.file_stem()?.to_string_lossy().into_owned(), p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default())
+        }
+        _ => return None,
+    };
+    let new = (2..1000).map(|n| format!("{stem} ({n}){end}")).find(|n| !there(&folder.join(n)))?;
+    let mut names = vec![String::new(); files.last()?.index + 1];
+    for f in files {
+        *names.get_mut(f.index)? = f.path.split_once('\\').map_or(new.clone(), |(_, rest)| format!("{new}\\{rest}"));
+    }
+    names.iter().all(|n| n.is_empty() || name_ok(n)).then_some((names, new))
+}
+
 /// The folder all of them share.
 fn top(paths: &[&str]) -> Option<String> {
     let t = paths.first()?.split_once('\\')?.0;
@@ -390,9 +429,13 @@ fn copy(from: &Path, to: &Path, p: &Progress) -> io::Result<()> {
     let len = fs::metadata(from)?.len();
     ok(unsafe { CopyFileExW(raw(from).as_ptr(), raw(to).as_ptr(), Some(copied), &c as *const _ as _, std::ptr::null_mut(), COPY_FILE_FAIL_IF_EXISTS) })?;
     p.done.store(c.before + len, Relaxed);
-    if !fs::metadata(to)?.permissions().readonly() {
-        fs::OpenOptions::new().write(true).open(to)?.sync_all()?;
-    }
+    let rights = fs::metadata(to)?.permissions();
+    let mut open = rights.clone();
+    #[allow(clippy::permissions_set_readonly_false)] // Windows only
+    open.set_readonly(false);
+    fs::set_permissions(to, open)?;
+    fs::OpenOptions::new().write(true).open(to)?.sync_all()?;
+    fs::set_permissions(to, rights)?;
     if fs::metadata(to)?.len() != len {
         return Err(io::Error::other("it changed while it was copied"));
     }
@@ -493,11 +536,13 @@ impl Plan {
     /// Before that moment: everything back. False if that doesn't work now.
     fn undo(&self) -> bool {
         let mut all = true;
+        // Both folders are there: then a file that's in neither was taken away by somebody else.
+        let drives = self.old.is_dir() && self.folder.is_dir();
         for (from, to) in self.steps.iter().rev() {
             if self.copy {
                 // The old one was never touched.
                 let _ = patient(None, || if there(&part(to)) { fs::remove_file(part(to)) } else { Ok(()) });
-            } else if !there(from) {
+            } else if !there(from) && !(drives && !there(to)) {
                 all &= there(to) && from.parent().is_some_and(|d| fs::create_dir_all(d).is_ok()) && patient(None, || give_name(to, from)).is_ok();
             }
         }
@@ -612,6 +657,19 @@ mod tests {
         Prefs { added: 5, folder: old.clone(), labels: vec!["L".into()], ..Prefs::default() }.save(&torrent);
         let job = Job { home, download_dir: old.clone(), torrent, id: "a".repeat(40), old, to: To::Folder(dir.join("new")), finished: true };
         (dir, job)
+    }
+
+    #[test]
+    fn a_name_beside() {
+        let (dir, job) = set_up("beside");
+        let rows = |b: &[u8]| crate::view::parse_files(b, 0, true);
+        fs::write(job.old.join("film.mkv"), "x").unwrap();
+        fs::create_dir(job.old.join("t (2)")).unwrap();
+        let (names, new) = beside(&job.old, &rows(FILES)).unwrap();
+        assert_eq!((names.join("|").as_str(), new.as_str()), ("t (3)\\a.txt||t (3)\\sub\\b.mp4", "t (3)"));
+        assert_eq!(beside(&job.old, &rows(b"5 0 4 film.mkv\n")).unwrap().0, ["film (2).mkv"]);
+        assert!(beside(&job.old, &rows(b"5 0 4 a\\x\n5 0 4 b\\x\n")).is_none() && beside(&job.old, &[]).is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
     const FILES: &[u8] = b"5 5 4 t\\a.txt\n-1 0 4 t\\.pad\\3\n3 3 4 t\\sub\\b.mp4\n";
 

@@ -1,0 +1,55 @@
+--- a/boost/asio/detail/impl/win_iocp_socket_service_base.ipp
++++ b/boost/asio/detail/impl/win_iocp_socket_service_base.ipp
+@@ -547,6 +547,36 @@
+   }
+ }
+ 
++#if defined(_MSC_VER)
++// Honryuu: the engine runs with Windows' strict handle checks, where using a
++// closed handle ends the program. A caller can hang up at once, and before the
++// accept is started again here, another thread closes the listening socket.
++// Let the call go on, it then fails as it does without the checks. The answer
++// is the one for an accept that was waiting when its socket was closed. Only
++// this one call, and only this one exception.
++inline BOOL accept_closed_is_fine(socket_type s, socket_type new_socket,
++    void* output_buffer, DWORD address_length, DWORD* bytes_read,
++    OVERLAPPED* op, DWORD* last_error)
++{
++  BOOL result = FALSE;
++  volatile bool closed = false;
++  __try
++  {
++    result = ::AcceptEx(s, new_socket, output_buffer,
++        0, address_length, address_length, bytes_read, op);
++    *last_error = ::WSAGetLastError();
++  }
++  __except (GetExceptionCode() == 0xC0000008L // STATUS_INVALID_HANDLE
++      ? (closed = true, EXCEPTION_CONTINUE_EXECUTION)
++      : EXCEPTION_CONTINUE_SEARCH)
++  {
++  }
++  if (closed && !result && *last_error != WSA_IO_PENDING)
++    *last_error = ERROR_OPERATION_ABORTED;
++  return result;
++}
++#endif // defined(_MSC_VER)
++
+ void win_iocp_socket_service_base::restart_accept_op(
+     socket_type s, socket_holder& new_socket, int family, int type,
+     int protocol, void* output_buffer, DWORD address_length,
+@@ -567,9 +597,15 @@
+   else
+   {
+     DWORD bytes_read = 0;
++#if defined(_MSC_VER)
++    DWORD last_error = 0;
++    BOOL result = accept_closed_is_fine(s, new_socket.get(), output_buffer,
++        address_length, &bytes_read, op, &last_error);
++#else
+     BOOL result = ::AcceptEx(s, new_socket.get(), output_buffer,
+         0, address_length, address_length, &bytes_read, op);
+     DWORD last_error = ::WSAGetLastError();
++#endif
+     if (!result && last_error != WSA_IO_PENDING)
+       iocp_service_.on_completion(op, last_error);
+     else

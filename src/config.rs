@@ -1,6 +1,7 @@
 //! Settings of the download part, in a small "name=value" file.
 
 use std::fs;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -139,44 +140,41 @@ impl Config {
         home.join("engine.conf")
     }
 
+    /// A newer Honryuu may have written the file, so one odd line never costs the other settings: an
+    /// unknown name is skipped, and a value it can't read becomes the default, or "on" if it protects.
+    /// Only a missing VPN or folder is an error.
     pub fn load(home: &Path) -> Result<Config, String> {
         let text = fs::read_to_string(Self::path(home))
             .map_err(|e| format!("can't read {}: {e}", Self::path(home).display()))?;
         let mut c = Config::default();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (k, v) = line
-                .split_once('=')
-                .ok_or_else(|| format!("line {}: expected name=value", n + 1))?;
+        for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
-            let bad = || format!("line {}: bad value for {k}", n + 1);
+            let flag = |x: &mut bool| *x = parse_bool(v).unwrap_or(*x);
             match k {
                 "vpn_guid" => c.vpn.guid = v.to_string(),
                 "vpn_name" => c.vpn.friendly_name = v.to_string(),
                 "vpn_description" => c.vpn.description = v.to_string(),
-                "vpn_type" => c.vpn.if_type = v.parse().map_err(|_| bad())?,
-                "require_vpn" => c.require_vpn = parse_bool(v).ok_or_else(bad)?,
-                "natpmp" => c.natpmp = parse_bool(v).ok_or_else(bad)?,
-                "natpmp_gateway" => {
-                    c.natpmp_gateway = if v.is_empty() { None } else { Some(v.parse().map_err(|_| bad())?) }
-                }
-                "manual_port" => c.manual_port = v.parse().map_err(|_| bad())?,
-                "history" => c.history = parse_bool(v).unwrap_or(true),
+                "vpn_type" => c.vpn.if_type = v.parse().unwrap_or_default(),
+                // These two protect.
+                "require_vpn" => c.require_vpn = parse_bool(v).unwrap_or(true),
+                "require_encryption" => c.require_encryption = parse_bool(v).unwrap_or(true),
+                "natpmp" => flag(&mut c.natpmp),
+                "natpmp_gateway" => c.natpmp_gateway = v.parse().ok(),
+                "manual_port" => c.manual_port = v.parse().unwrap_or_default(),
+                "history" => flag(&mut c.history),
                 "download_dir" => c.download_dir = PathBuf::from(v),
-                "watch" => c.watch = parse_bool(v).ok_or_else(bad)?,
+                "watch" => flag(&mut c.watch),
                 "watch_dir" => c.watch_dir = PathBuf::from(v),
-                "watch_start" => c.watch_start = parse_bool(v).ok_or_else(bad)?,
-                "dht" => c.dht = parse_bool(v).ok_or_else(bad)?,
-                "require_encryption" => c.require_encryption = parse_bool(v).ok_or_else(bad)?,
-                "slow_on" => c.slow_on = parse_bool(v).ok_or_else(bad)?,
-                "slow_plan" => c.slow_plan = parse_bool(v).ok_or_else(bad)?,
-                _ => match c.number(k) {
-                    Some(x) => *x = v.parse().map_err(|_| bad())?,
-                    None => return Err(format!("line {}: unknown setting {k}", n + 1)),
-                },
+                "watch_start" => flag(&mut c.watch_start),
+                "dht" => flag(&mut c.dht),
+                "slow_on" => flag(&mut c.slow_on),
+                "slow_plan" => flag(&mut c.slow_plan),
+                _ => {
+                    if let Some(x) = c.number(k) {
+                        *x = v.parse().unwrap_or(*x);
+                    }
+                }
             }
         }
         // Older versions allowed more.
@@ -219,7 +217,11 @@ impl Config {
         fs::create_dir_all(home)?;
         // Never a half-written file, also if the power goes out.
         let tmp = home.join("engine.conf.tmp");
-        fs::write(&tmp, text)?;
+        // Really on the disk first: after a power cut an empty one would be all that's left.
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, Self::path(home))
     }
 }
@@ -247,6 +249,33 @@ mod tests {
         assert_eq!((old.active_downloads, old.active_seeds), (MOST, MOST));
         assert!(d.slow_plan && d.require_vpn && d.download_dir == c.download_dir);
         assert!(d.watch && d.watch_dir == c.watch_dir && !d.watch_start);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn what_it_cant_read_costs_only_that_setting() {
+        let home = std::env::temp_dir().join(format!("honryuu-conf-odd-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let load = |text: &str| {
+            fs::write(Config::path(&home), text).unwrap();
+            Config::load(&home)
+        };
+        let good = "vpn_guid={x}\ndownload_dir=D:\\水\n";
+        // Written by a newer one.
+        let c = load(&format!("{good}something_new=1\nno name\nhistory=false\ndown_limit=300\nactive_seeds=7\n")).unwrap();
+        assert!(!c.history && c.down_limit == 300 && c.active_seeds == 7 && c.vpn.guid == "{x}");
+        let names = ["vpn_type", "require_vpn", "require_encryption", "natpmp", "natpmp_gateway", "manual_port", "history", "watch", "watch_start", "dht", "slow_on", "slow_plan"];
+        for bad in ["", "maybe", "-1", "99999999999"] {
+            let odd: String = names.iter().chain(&NUMBERS).map(|k| format!("{k}={bad}\n")).collect();
+            let mut c = load(&format!("{good}{odd}")).unwrap();
+            assert!(c.require_vpn && c.require_encryption, "{bad}");
+            let mut d = Config::default();
+            assert!(NUMBERS.iter().all(|k| *c.number(k).unwrap() == *d.number(k).unwrap()), "{bad}");
+            assert_eq!((c.natpmp, c.natpmp_gateway, c.manual_port, c.history, c.watch, c.watch_start, c.dht, c.slow_on, c.slow_plan), (d.natpmp, None, 0, d.history, d.watch, d.watch_start, d.dht, d.slow_on, d.slow_plan), "{bad}");
+        }
+        for missing in ["", "vpn_guid={x}\n", "download_dir=D:\\x\n", "vpn_guid=\ndownload_dir=D:\\x\n"] {
+            assert!(load(missing).is_err(), "{missing}");
+        }
         let _ = fs::remove_dir_all(home);
     }
 

@@ -174,6 +174,11 @@ impl Records {
     pub fn about(&mut self, id: &str, private: bool, link: &str) {
         let Some(e) = self.history.get_mut(id) else { return };
         e.private = private;
+        // Saved before it was known to be private: it can hold a personal key.
+        if private && !e.link.is_empty() {
+            e.link.clear();
+            self.changed = true;
+        }
         let good = link.starts_with("magnet:?") && link.len() <= 8192 && !link.contains(char::is_whitespace);
         let link = if private || !good { String::new() } else { clean(link.into(), 8192) };
         if !link.is_empty() && e.link != link {
@@ -197,6 +202,11 @@ impl Records {
             e.finished = finished;
         }
         self.changed |= before != (e.size, e.down, e.up, e.finished);
+    }
+
+    /// It was in the list once, and isn't now.
+    pub fn had(&self, id: &str) -> bool {
+        self.history.get(id).is_some_and(|e| e.removed > 0)
     }
 
     pub fn removed(&mut self, id: &str) {
@@ -373,14 +383,22 @@ mod tests {
         let mut r = Records::open(&d);
         r.here("a", 1, "x", (0, 0));
         r.progress("a", 10, 10, 30, 2);
+        assert!(!r.had("a") && !r.had("b"));
         r.removed("a");
+        assert!(r.had("a"));
         r.here("a", 8, "x", (0, 0));
+        assert!(!r.had("a"));
         r.progress("a", 10, 4, 1, 0);
         let e = &r.history["a"];
         assert_eq!((e.down, e.up, e.finished, e.removed, e.added), (14, 31, 2, 0, 8));
         // Private ones keep no link: it would hold a personal key.
         r.about("a", true, "magnet:?xt=urn:btih:a");
         assert!(r.history["a"].link.is_empty());
+        // Nor one from before it was known to be private.
+        r.about("a", false, "magnet:?xt=urn:btih:a&tr=https://t.example/key");
+        assert!(!r.history["a"].link.is_empty() && r.save());
+        r.about("a", true, "");
+        assert!(r.save() && Records::open(&d).history["a"].link.is_empty());
         r.forget(&["a".into()]);
         assert!(r.history.is_empty());
         fs::remove_dir_all(d).unwrap();

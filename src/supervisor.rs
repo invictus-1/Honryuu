@@ -47,6 +47,8 @@ const FROZEN: Duration = Duration::from_secs(45);
 /// So many torrents may run beside the ones that are downloading or sharing
 /// right now. Nobody is asking for these, so they cost almost nothing.
 const QUIET_ONES: u32 = 35;
+/// So many may be started past the queue: the rest still needs a few places.
+const PAST: u32 = MOST - 5;
 /// Most log lines a minute that the worker can cause.
 const WORKER_LINES: u32 = 120;
 /// Statistics and history are written this often.
@@ -154,11 +156,29 @@ struct TorrentInfo {
     stuck: bool,
     /// Where it was in the queue before it moved.
     back_to: Option<i64>,
+    /// It had arrived, but now its files aren't there. It doesn't run like this.
+    gone: bool,
+    /// The worker lets go of it and gets it again, with what we know now.
+    again: bool,
+    /// It was in the list before, so half a file with its name is its own.
+    known: bool,
+    /// When we asked what's in its place, see `look_around`.
+    looked: Option<Instant>,
 }
 
 impl TorrentInfo {
     fn complete(&self) -> bool {
-        self.seen && self.n[at::META] == 1 && self.n[at::PPM] == 1_000_000
+        self.seen && !self.again && self.n[at::META] == 1 && self.n[at::PPM] == 1_000_000
+    }
+
+    /// It mustn't run now, whatever the user wants.
+    fn held(&self) -> bool {
+        self.stuck || self.gone
+    }
+
+    /// New, and stopped before it wrote anything (store::LOOK).
+    fn waits_for_a_look(&self) -> bool {
+        self.prefs.look && self.seen && !self.again && self.n[at::META] == 1 && self.n[at::PAUSED] == 1 && matches!(self.n[at::STATE], 3..=5)
     }
 
     fn state(&self) -> &'static str {
@@ -166,10 +186,10 @@ impl TorrentInfo {
         if self.moving.is_some() {
             return "moving";
         }
-        if self.stuck {
+        if self.held() {
             return "error";
         }
-        if !self.seen {
+        if !self.seen || self.again {
             return "checking";
         }
         if self.prefs.paused && n[at::ERROR] == 0 {
@@ -179,7 +199,7 @@ impl TorrentInfo {
             return "error";
         }
         if n[at::PAUSED] == 1 {
-            return if self.complete() { "done" } else { "queued" };
+            return "queued";
         }
         match n[at::STATE] {
             1 | 7 => "checking",
@@ -242,6 +262,8 @@ enum Asker {
     Remove,
     /// The same, before moving them to another folder.
     Move,
+    /// The same, before a new one writes into files that were there already.
+    Look,
 }
 
 /// One torrent on its way to another place (relocate.rs).
@@ -266,6 +288,7 @@ enum Step {
 
 const WAS_STOPPED: &str = "That was stopped.";
 const CUT_OFF: &str = "It was being moved when Honryuu was cut off, and its drive isn't there. Connect it, then close Honryuu and open it again.";
+const GONE: &str = "Its files aren't there any more. Connect their drive and press Start. To download them again, choose “Check its files again”.";
 
 struct Ask {
     id: String,
@@ -477,6 +500,10 @@ pub struct Supervisor {
 
     port: Option<u16>,
     natpmp_epoch: Option<u32>,
+    /// How often in a row we got no port.
+    no_ports: u32,
+    /// How often everything's progress was saved.
+    saves: u32,
     last_renew: Instant,
     renewals: u64,
     renew_failures: u32,
@@ -505,8 +532,8 @@ pub struct Supervisor {
     window: Option<Receiver<Command>>,
     view: Shared,
     token: u32,
-    /// The last one: whether it starts past the queue.
-    adding: HashMap<u32, (PathBuf, Option<Reply<String>>, bool)>,
+    /// At the end: whether it starts past the queue, and whether its files are gone.
+    adding: HashMap<u32, (PathBuf, Option<Reply<String>>, bool, bool)>,
     /// How many run past the queue, as the worker knows it.
     past: u32,
     inspecting: HashMap<u32, Reply<Info>>,
@@ -591,6 +618,8 @@ impl Supervisor {
             known_vpn_addrs: HashSet::new(),
             port: None,
             natpmp_epoch: None,
+            no_ports: 0,
+            saves: 0,
             last_renew: old,
             renewals: 0,
             renew_failures: 0,
@@ -790,7 +819,8 @@ impl Supervisor {
         self.adding.clear();
         self.past = self.past_queue(Path::new(""));
         self.inspecting.clear();
-        self.asks.clear();
+        let asks = std::mem::take(&mut self.asks);
+        self.not_removed(&asks);
     }
 
     fn start_worker(&mut self) -> Result<(), String> {
@@ -958,22 +988,43 @@ impl Supervisor {
         }
         let bytes = fs::read(&f).map_err(|e| e.to_string())?;
         let mut prefs = self.prefs_of(&f);
+        let magnet = f.extension().is_some_and(|x| x.eq_ignore_ascii_case("magnet"));
+        // Without our note it's a leftover, or a power cut emptied it: it doesn't start by itself.
+        if self.window.is_some() && Prefs::load(&f).is_none() {
+            (prefs.added, prefs.paused, prefs.look) = (crate::unix_now(), true, true);
+            prefs.save(&f);
+            tell(Problem::TorrentRestore, Detail::None);
+        }
         let save_path = prefs.folder.to_string_lossy().into_owned();
         self.token = self.token.wrapping_add(1);
         let token = self.token;
         // Cut off in a move, see relocate.rs: it waits.
         let stuck = f.with_extension(relocate::NOTE).exists();
-        if prefs.forced && !prefs.paused && self.past_queue(&f) >= MOST {
+        let gone = !stuck && !magnet && prefs.finished > 0 && {
+            let all = relocate::own_places(&f, &prefs.folder);
+            !all.is_empty() && !all.iter().any(|p| p.exists())
+        };
+        if prefs.forced && !prefs.paused && self.past_queue(&f) >= PAST {
             prefs.forced = false;
             prefs.save(&f);
         }
-        let flags = prefs.flags() | stuck as u32;
+        if prefs.look && !magnet && is_free(&bytes, &f, &prefs.folder) {
+            prefs.look = false;
+            prefs.save(&f);
+        }
+        let mut flags = prefs.flags();
+        if stuck || gone {
+            flags = flags & !2 | 1;
+        }
+        if prefs.look && !magnet {
+            flags |= store::LOOK;
+        }
         let past = flags & 3 == 2;
-        let m = if f.extension().is_some_and(|x| x.eq_ignore_ascii_case("magnet")) {
+        let m = if magnet {
             let uri = String::from_utf8(bytes).map_err(|_| "unreadable")?.trim().to_string();
             ToWorker::AddMagnet { token, uri, save_path, flags }
         } else {
-            let resume = fs::read(f.with_extension("resume")).ok().filter(|r| r.len() <= 32 * 1024 * 1024);
+            let mut resume = fs::read(f.with_extension("resume")).ok().filter(|r| r.len() <= 32 * 1024 * 1024);
             let names = f.with_extension("names");
             let names = match fs::read_to_string(&names) {
                 Ok(text) => {
@@ -990,13 +1041,16 @@ impl Supervisor {
                 Err(_) => String::new(),
             };
             // It goes over as one line, two letters for each byte.
-            let long = bytes.len() + resume.as_ref().map_or(0, Vec::len) + names.len() + prefs.prio.len() + save_path.len();
-            if long * 2 + 1024 > MAX_LINE {
+            let long = bytes.len() + names.len() + prefs.prio.len() + save_path.len();
+            let fits = |n: usize| (long + n) * 2 + 1024 <= MAX_LINE;
+            if !fits(0) {
                 return Err("It's too big for Honryuu.".into());
             }
+            // Without its progress it checks its files once.
+            resume = resume.filter(|r| fits(r.len()));
             ToWorker::Add { token, torrent: bytes, resume, save_path, flags, prio: prefs.prio, names }
         };
-        self.adding.insert(token, (f, reply, past));
+        self.adding.insert(token, (f, reply, past, gone));
         self.tell_past();
         self.send(m);
         Ok(())
@@ -1004,7 +1058,7 @@ impl Supervisor {
 
     /// How many were started past the queue, not counting the one of `but`.
     fn past_queue(&self, but: &Path) -> u32 {
-        let there = self.torrents.values().filter(|t| t.prefs.forced && !t.prefs.paused && !t.stuck).map(|t| t.file.as_path());
+        let there = self.torrents.values().filter(|t| t.prefs.forced && !t.prefs.paused && !t.held()).map(|t| t.file.as_path());
         let coming = self.adding.values().filter(|a| a.2).map(|a| a.0.as_path());
         there.chain(coming).filter(|f| *f != but).collect::<HashSet<_>>().len() as u32
     }
@@ -1105,7 +1159,7 @@ impl Supervisor {
                     Source::Torrent(b) => (file.with_extension("torrent"), b),
                     Source::Magnet(m) => (file.with_extension("magnet"), m.into_bytes()),
                 };
-                let prefs = Prefs { added: crate::unix_now(), folder: self.cfg.download_dir.clone(), paused, in_order, prio, ..Prefs::default() };
+                let prefs = Prefs { added: crate::unix_now(), folder: self.cfg.download_dir.clone(), paused, in_order, prio, look: true, ..Prefs::default() };
                 self.take_in(&file, &bytes, &prefs, &[], reply);
             }
             Command::Bring { torrent, magnet, resume, names, prefs, reply } => {
@@ -1124,13 +1178,20 @@ impl Supervisor {
                 if matches!(act, Act::Down | Act::Top) {
                     ids.reverse();
                 }
+                // What's at the edge already stays there, or the next one would jump over it.
+                let last = self.torrents.values().map(|t| t.n[at::PLACE]).max().unwrap_or(0);
+                let (mut edge, inwards) = if act == Act::Down { (last, -1) } else { (0, 1) };
                 for id in &ids {
+                    if matches!(act, Act::Up | Act::Down) && self.torrents[id].n[at::PLACE] == edge {
+                        edge += inwards;
+                        continue;
+                    }
                     self.act(id, act);
                 }
-                let waits = ids.iter().filter(|i| self.torrents.get(*i).is_some_and(|t| !t.prefs.forced && !t.stuck)).count();
+                let waits = ids.iter().filter(|i| self.torrents.get(*i).is_some_and(|t| !t.prefs.forced && !t.held())).count();
                 if act == Act::Force && waits > 0 {
-                    let who = if waits == 1 { "One waits".into() } else { format!("{waits} wait") };
-                    self.notice("info", format!("At most {MOST} torrents run at once, so your VPN stays up. {who} for a free place."));
+                    let who = if waits == 1 { "One waits for its".into() } else { format!("{waits} wait for their") };
+                    self.notice("info", format!("At most {PAST} torrents can start past the queue, so that the others get a place too. {who} turn."));
                 }
             }
             Command::Priorities { id, prio } => {
@@ -1189,7 +1250,11 @@ impl Supervisor {
                         self.notice("bad", format!("“{}” is being moved right now. Stop that first, or wait.", t.name));
                         continue;
                     }
-                    if files && t.n[at::META] == 1 && self.worker.is_some() {
+                    if files && t.n[at::META] == 1 {
+                        if self.worker.is_none() {
+                            self.notice("bad", format!("“{}” is still in your list. {NOT_YET}", t.name));
+                            continue;
+                        }
                         self.ask(id, "files", Asker::Remove);
                     } else {
                         self.remove(&id, Vec::new());
@@ -1234,12 +1299,16 @@ impl Supervisor {
     }
 
     fn act(&mut self, id: &str, act: Act) {
-        let room = act == Act::Force && self.torrents.get(id).is_some_and(|t| self.past_queue(&t.file) < MOST);
+        let room = act == Act::Force && self.torrents.get(id).is_some_and(|t| self.past_queue(&t.file) < PAST);
         let Some(t) = self.torrents.get_mut(id) else { return };
         if t.stuck {
             self.notice("bad", CUT_OFF.into());
             return;
         }
+        if t.gone && !self.come_back(id, act) {
+            return;
+        }
+        let Some(t) = self.torrents.get_mut(id) else { return };
         let simple = match act {
             Act::Pause => {
                 t.prefs.paused = true;
@@ -1266,12 +1335,138 @@ impl Supervisor {
             Some(w) => (w, 0),
             None => {
                 t.prefs.save_soon(&t.file, &self.writer);
-                ("flags", t.prefs.flags())
+                ("flags", t.prefs.flags() | (t.held() || t.waits_for_a_look()) as u32)
             }
         };
         self.changed.insert(id.to_string());
         self.tell_past(); // before it starts, so that there's never one too many
         self.send(ToWorker::Command { id: id.to_string(), what: what.into(), arg });
+    }
+
+    /// Its files weren't there. False if nothing else is to be done.
+    fn come_back(&mut self, id: &str, act: Act) -> bool {
+        let Some(t) = self.torrents.get_mut(id) else { return false };
+        match act {
+            Act::Resume | Act::Force => {
+                if !relocate::own_places(&t.file, &t.prefs.folder).iter().any(|p| p.exists()) {
+                    let text = format!("“{}” wasn't started. {GONE}", t.name);
+                    self.notice("bad", text);
+                    return false;
+                }
+            }
+            Act::Recheck => t.prefs.finished = 0,
+            _ => return true,
+        }
+        (t.prefs.paused, t.prefs.forced) = (false, false);
+        t.prefs.save_soon(&t.file, &self.writer);
+        self.get_again(id);
+        false
+    }
+
+    /// Takes it out of the worker and adds it once more ("removed" goes on with it).
+    fn get_again(&mut self, id: &str) {
+        let Some(t) = self.torrents.get_mut(id) else { return };
+        let place = t.n[at::PLACE];
+        (t.again, t.looked, t.back_to) = (true, None, (place >= 0).then_some(place));
+        self.changed.insert(id.into());
+        self.send(ToWorker::Remove { id: id.into() });
+    }
+
+    /// A new torrent that found its names taken has checked those files and stopped
+    /// before it wrote anything. Now we look whose they are.
+    fn look_around(&mut self) {
+        let ready = |t: &TorrentInfo| {
+            t.waits_for_a_look() && !t.held() && t.error.is_empty() && t.looked.is_none_or(|l| l.elapsed() > Duration::from_secs(20))
+        };
+        let ids: Vec<String> = self.torrents.iter().filter(|(_, t)| ready(t)).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            if let Some(t) = self.torrents.get_mut(&id) {
+                t.looked = Some(Instant::now());
+            }
+            self.ask(id, "files", Asker::Look);
+        }
+    }
+
+    /// Files with its names that have nothing right in them belong to something
+    /// else: then it gets a place of its own, and nothing is overwritten.
+    fn look_at(&mut self, id: &str, files: &[FileRow]) {
+        let Some(t) = self.torrents.get_mut(id).filter(|t| t.prefs.look && !t.again) else { return };
+        let foreign = |f: &FileRow| {
+            f.size > 0 && f.done == 0 && {
+                let len = store::inside(&t.prefs.folder, &f.path).and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len());
+                len > if t.known { f.size as u64 } else { 0 }
+            }
+        };
+        if !files.is_empty() && !files.iter().any(foreign) {
+            t.prefs.look = false;
+            t.prefs.save_soon(&t.file, &self.writer);
+            let arg = t.prefs.flags();
+            self.changed.insert(id.into());
+            self.send(ToWorker::Command { id: id.into(), what: "flags".into(), arg });
+            return;
+        }
+        let new = relocate::beside(&t.prefs.folder, files).filter(|(names, _)| store::write_whole(&t.file.with_extension("names"), names.join("\n").as_bytes()));
+        let Some((_, new)) = new else {
+            t.error = "Your folder already has something with the same name, so it wasn't started.".into();
+            self.changed.insert(id.into());
+            return;
+        };
+        t.prefs.look = false;
+        t.prefs.save(&t.file);
+        let text = format!("Your folder already has something called “{}”. That stays as it is: the new one goes into “{new}”.", t.name);
+        // What it found in other files isn't its progress.
+        self.writer.put(t.file.with_extension("resume"), None);
+        self.get_again(id);
+        self.notice("info", text);
+    }
+
+    /// Which of these files another torrent in the list has too, in small letters.
+    fn used_by_others(&self, id: &str, folder: &Path, files: &[FileRow]) -> HashSet<String> {
+        let low = |p: &Path| p.to_string_lossy().to_lowercase();
+        let top = |p: &str| p.split('\\').next().unwrap_or("").to_lowercase();
+        let mine: HashSet<String> = files.iter().map(|f| low(&folder.join(&f.path))).collect();
+        let tops: HashSet<String> = files.iter().map(|f| top(&f.path)).collect();
+        // Reading every .torrent would take long: first by the name of the folder or the file.
+        let maybe = |t: &TorrentInfo| tops.contains(&t.own.to_lowercase()) || fs::read_to_string(t.file.with_extension("names")).is_ok_and(|n| n.lines().any(|l| tops.contains(&top(l))));
+        self.torrents
+            .iter()
+            .filter(|(i, t)| *i != id && maybe(t))
+            .flat_map(|(_, t)| relocate::own_places(&t.file, &t.prefs.folder))
+            .map(|p| low(&p))
+            .filter(|p| mine.contains(p))
+            .collect()
+    }
+
+    /// The files to throw away with it: only its own, and none that another one has too.
+    fn to_throw_away(&self, id: &str, blob: &[u8]) -> Vec<PathBuf> {
+        let Some(t) = self.torrents.get(id) else { return Vec::new() };
+        let folder = &t.prefs.folder;
+        if !relocate::honest(&self.job(id, t, To::Folder(folder.clone())), blob) {
+            self.notice("bad", format!("“{}” was removed, but its files are still there. Other things are in that folder too, and it isn't certain which files belong to it.", t.name));
+            return Vec::new();
+        }
+        let mut files = view::parse_files(blob, 0, true);
+        if files.is_empty() {
+            self.notice("bad", format!("“{}” was removed, but its files are still there: the list of them is too long. Delete them in the Explorer.", t.name));
+        }
+        let used = self.used_by_others(id, folder, &files);
+        if !used.is_empty() {
+            files.retain(|f| !used.contains(&folder.join(&f.path).to_string_lossy().to_lowercase()));
+            self.notice("info", format!("“{}” was removed. Files that another torrent in your list uses too are still there.", t.name));
+        }
+        store::to_remove(folder, &files)
+    }
+
+    fn job(&self, id: &str, t: &TorrentInfo, to: To) -> relocate::Job {
+        relocate::Job {
+            home: self.home.clone(),
+            download_dir: self.cfg.download_dir.clone(),
+            torrent: t.file.clone(),
+            id: id.into(),
+            old: t.prefs.folder.clone(),
+            to,
+            finished: t.prefs.finished > 0,
+        }
     }
 
     fn ask(&mut self, id: String, what: &'static str, to: Asker) {
@@ -1290,9 +1485,9 @@ impl Supervisor {
                 Asker::Trackers(r) => drop(r.send(Ok(view::parse_trackers(blob)))),
                 Asker::People(r) => drop(r.send(Ok(view::parse_people(blob)))),
                 Asker::Move => self.plan_move(id, blob),
+                Asker::Look => self.look_at(id, &view::parse_files(blob, 0, true)),
                 Asker::Remove => {
-                    let folder = self.torrents.get(id).map(|t| t.prefs.folder.clone()).unwrap_or_default();
-                    let paths = store::to_remove(&folder, &view::parse_files(blob, 0, true));
+                    let paths = self.to_throw_away(id, blob);
                     self.remove(id, paths);
                 }
             }
@@ -1309,6 +1504,7 @@ impl Supervisor {
             self.last_book = self.last_book.min(Instant::now().checked_sub(BOOK_EVERY - Duration::from_secs(2)).unwrap_or(self.last_book));
         }
         let Some(t) = self.torrents.remove(id) else { return };
+        self.adding.retain(|_, a| a.0 != t.file);
         log!("torrent: {} removed{}", short(id), if files.is_empty() { "" } else { ", its files go to the Recycle Bin" });
         self.drop_files(&t.file);
         if !files.is_empty() {
@@ -1388,6 +1584,8 @@ impl Supervisor {
         let why = match t.state() {
             _ if self.worker.is_none() => NOT_YET,
             _ if t.stuck => CUT_OFF,
+            _ if t.gone => "Its files aren't there any more. Is the drive connected?",
+            _ if t.prefs.look || t.again => "It has only just been added. Try again in a moment.",
             _ if t.n[at::META] == 0 => "Its files aren't known yet.",
             "checking" => "It's still checking its files. Try again when that's done.",
             _ => "",
@@ -1410,20 +1608,19 @@ impl Supervisor {
 
     /// The box has told the files. Looking at them can take a moment.
     fn plan_move(&mut self, id: &str, blob: &[u8]) {
-        let (Some(t), Some(m)) = (self.torrents.get(id), self.moving.as_mut().filter(|m| m.id == id && matches!(m.step, Step::Asking))) else { return };
-        let job = relocate::Job {
-            home: self.home.clone(),
-            download_dir: self.cfg.download_dir.clone(),
-            torrent: t.file.clone(),
-            id: id.into(),
-            old: t.prefs.folder.clone(),
-            to: m.to.clone(),
-            finished: t.prefs.finished > 0,
-        };
+        let (Some(t), Some(m)) = (self.torrents.get(id), self.moving.as_ref().filter(|m| m.id == id && matches!(m.step, Step::Asking))) else { return };
+        let job = self.job(id, t, m.to.clone());
+        if !self.used_by_others(id, &t.prefs.folder, &view::parse_files(blob, 0, true)).is_empty() {
+            self.no_move(id, &job.to, "Another torrent in your list uses the same files.");
+            self.moving = None;
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let blob = blob.to_vec();
         std::thread::spawn(move || tx.send(relocate::plan(&job, &blob)));
-        m.step = Step::Planning(rx);
+        if let Some(m) = self.moving.as_mut() {
+            m.step = Step::Planning(rx);
+        }
     }
 
     fn save_first(&mut self, id: String, to: To, progress: Arc<Progress>, plan: Plan) {
@@ -1446,7 +1643,10 @@ impl Supervisor {
 
     fn go(&mut self) {
         let Some(m) = self.moving.as_mut() else { return };
-        let Some(t) = self.torrents.get(&m.id) else { return };
+        let Some(t) = self.torrents.get(&m.id) else {
+            self.moving = None;
+            return;
+        };
         let Step::LettingGo(plan) = std::mem::replace(&mut m.step, Step::Asking) else { return };
         let (plan, (tx, rx)) = (Arc::new(plan), mpsc::channel());
         let (p, home, file, progress) = (plan.clone(), self.home.clone(), t.file.clone(), m.progress.clone());
@@ -1518,12 +1718,17 @@ impl Supervisor {
             for wait in [100, 400, 1500, 4000] {
                 std::thread::sleep(Duration::from_millis(wait));
                 let left: Vec<PathBuf> = files.iter().filter(|f| f.exists()).cloned().collect();
-                if left.is_empty() || store::recycle(&left) {
+                // None: Windows asked, and the user said no.
+                if left.is_empty() || store::recycle(&left).is_none_or(|all| all) {
                     return;
                 }
             }
             tell(Problem::RecycleBin, Detail::None);
-            let text = "Some files couldn't be moved to the Recycle Bin. Another program may be using them.";
+            let text = if files.iter().any(|f| f.exists() && f.to_string_lossy().encode_utf16().count() >= 260) {
+                "Some files are still there: their names are too long for the Recycle Bin."
+            } else {
+                "Some files couldn't be moved to the Recycle Bin. Another program may be using them."
+            };
             view.lock().unwrap_or_else(|e| e.into_inner()).notice("bad", text.into());
         });
     }
@@ -1623,7 +1828,7 @@ impl Supervisor {
 
     fn save_resume_blob(&mut self, id: &str, blob: &[u8]) {
         // Without its drive it looks as if nothing were there.
-        let Some(info) = self.torrents.get(id).filter(|t| !t.stuck) else { return };
+        let Some(info) = self.torrents.get(id).filter(|t| !t.held() && !t.again) else { return };
         self.writer.put(info.file.with_extension("resume"), Some(blob.to_vec()));
     }
 
@@ -1632,13 +1837,21 @@ impl Supervisor {
     fn handle(&mut self, m: FromWorker) {
         match m {
             FromWorker::Added(token, id) => {
-                if let Some((file, reply, _)) = self.adding.remove(&token) {
+                if let Some((file, reply, _, gone)) = self.adding.remove(&token) {
                     log!("torrent: added {}", short(&id));
                     let prefs = self.prefs_of(&file);
+                    self.known_by_another_id(&file, &id);
+                    let known = self.book.as_ref().is_some_and(|b| b.lock().unwrap_or_else(|e| e.into_inner()).had(&id));
                     let t = self.torrents.entry(id.clone()).or_default();
                     t.stuck = file.with_extension(relocate::NOTE).exists();
-                    if t.stuck {
-                        t.error = CUT_OFF.into();
+                    t.gone = gone;
+                    t.known |= known;
+                    if t.again {
+                        (t.again, t.seen) = (false, false);
+                        t.error.clear();
+                    }
+                    if t.held() {
+                        t.error = if t.stuck { CUT_OFF } else { GONE }.into();
                     }
                     t.file = file;
                     t.prefs = prefs;
@@ -1649,10 +1862,11 @@ impl Supervisor {
                     if let Some(r) = reply {
                         let _ = r.send(Ok(id));
                     }
+                    self.tell_past();
                 }
             }
             FromWorker::AddFailed(token, e) => {
-                if let Some((file, reply, _)) = self.adding.remove(&token) {
+                if let Some((file, reply, _, _)) = self.adding.remove(&token) {
                     self.tell_past();
                     log!("torrent: couldn't add {}: {e}", file.file_name().unwrap_or_default().to_string_lossy());
                     if let Some(r) = reply {
@@ -1661,7 +1875,8 @@ impl Supervisor {
                     } else {
                         tell(Problem::TorrentRestore, Detail::None);
                         // One that had moved is in the list already.
-                        if let Some((id, t)) = self.torrents.iter_mut().find(|(_, t)| t.file == file && !t.seen) {
+                        if let Some((id, t)) = self.torrents.iter_mut().find(|(_, t)| t.file == file && (!t.seen || t.again)) {
+                            t.again = false;
                             (t.seen, t.n[at::ERROR], t.error) = (true, 1, "It couldn't be started again. Close Honryuu and open it again.".into());
                             self.changed.insert(id.clone());
                         }
@@ -1678,6 +1893,19 @@ impl Supervisor {
             FromWorker::Error(e) => self.worker_log(format!("worker says: {e}")),
             FromWorker::Ready | FromWorker::Started => {}
         }
+    }
+
+    /// A magnet link can know a torrent by its older id only. Once the files are
+    /// known it goes by the other one.
+    fn known_by_another_id(&mut self, file: &Path, id: &str) {
+        let Some(old) = self.torrents.iter().find(|(i, t)| *i != id && t.file == file).map(|(i, _)| i.clone()) else { return };
+        let Some(t) = self.torrents.remove(&old) else { return };
+        self.view.lock().unwrap_or_else(|e| e.into_inner()).take(&old);
+        if let Some(b) = &self.book {
+            b.lock().unwrap_or_else(|e| e.into_inner()).forget(std::slice::from_ref(&old));
+        }
+        self.changed.remove(&old);
+        self.torrents.entry(id.into()).or_insert(t);
     }
 
     /// Writes a line the worker caused, but only so many a minute.
@@ -1750,20 +1978,31 @@ impl Supervisor {
             }
             // Only torrents we gave it ourselves, here and below.
             "finished" => {
+                // A magnet link only gets its list of files, and is "finished" then.
+                if self.torrents.get(f[0]).is_none_or(|t| t.again || !is_torrent(&t.file)) {
+                    return;
+                }
                 self.worker_log(format!("torrent: {} finished", short(f[0])));
                 if self.torrents.get(f[0]).is_some_and(|t| t.file.with_extension("names").exists()) {
                     self.send(ToWorker::Command { id: f[0].to_string(), what: "name".into(), arg: 0 });
                 }
                 if let Some(t) = self.torrents.get_mut(f[0]).filter(|t| t.prefs.finished == 0) {
                     t.prefs.finished = crate::unix_now();
+                    // It only had to arrive soon. Now it shares when it's its turn, like the others.
+                    let back = std::mem::take(&mut t.prefs.forced);
                     t.prefs.save_soon(&t.file, &self.writer);
-                    let name = t.name.clone();
+                    let (name, arg) = (t.name.clone(), t.prefs.flags());
                     self.notice("good", name);
+                    if back {
+                        self.changed.insert(f[0].into());
+                        self.send(ToWorker::Command { id: f[0].into(), what: "flags".into(), arg });
+                        self.tell_past();
+                    }
                 }
             }
             "torrent" if f.len() == 1 + at::COUNT => {
                 let up = self.state == State::Up && !self.sleep_announced;
-                if let Some(t) = self.torrents.get_mut(f[0]) {
+                if let Some(t) = self.torrents.get_mut(f[0]).filter(|t| !t.again) {
                     let before = t.n[at::DONE];
                     for (to, from) in t.n.iter_mut().zip(&f[1..]) {
                         *to = if *from == "error" { 1 } else { from.parse().unwrap_or(0) };
@@ -1804,19 +2043,29 @@ impl Supervisor {
                 }
             }
             "metadata" => {
-                if self.torrents.contains_key(f[0]) {
+                if let Some(t) = self.torrents.get_mut(f[0]).filter(|t| !is_torrent(&t.file)) {
+                    t.again = true;
+                    self.changed.insert(f[0].into());
                     self.send(ToWorker::Command { id: f[0].to_string(), what: "torrent".into(), arg: 0 });
                 }
             }
             "torrent_file" => {
-                // A magnet link knows its files now: from here on it's a .torrent.
+                // A magnet link knows its files now. From here on it's a .torrent and gets
+                // added like one: only then does it write anything.
                 if let (Some(t), Some(b)) = (self.torrents.get_mut(f[0]), blob) {
                     let new = t.file.with_extension("torrent");
-                    if new != t.file && b.len() <= 32 * 1024 * 1024 && store::write_whole(&new, &b) {
+                    if new == t.file {
+                        return;
+                    }
+                    if b.len() <= 32 * 1024 * 1024 && store::write_whole(&new, &b) {
                         let _ = fs::remove_file(&t.file);
                         self.added_files.remove(&t.file);
                         self.added_files.insert(new.clone());
                         t.file = new;
+                        self.get_again(f[0]);
+                    } else {
+                        (t.again, t.seen, t.error) = (false, true, "Its list of files couldn't be saved. Is the disk full? Close Honryuu and open it again.".into());
+                        self.changed.insert(f[0].into());
                     }
                 }
             }
@@ -1824,6 +2073,18 @@ impl Supervisor {
             "files" | "trackers" | "people" => self.answer(f[0], kind, &blob.unwrap_or_default()),
             "removed" => {
                 self.bin(f[0]);
+                let file = self.torrents.get(f[0]).filter(|t| t.again && is_torrent(&t.file)).map(|t| t.file.clone());
+                if let Some(file) = file {
+                    self.save_files(Duration::from_secs(5), Duration::from_millis(300));
+                    if let Err(e) = self.add_file(file, None) {
+                        log!("torrent: {} couldn't be added again ({e})", short(f[0]));
+                        tell(Problem::TorrentRestore, Detail::None);
+                        if let Some(t) = self.torrents.get_mut(f[0]) {
+                            (t.again, t.seen, t.error) = (false, true, e);
+                            self.changed.insert(f[0].into());
+                        }
+                    }
+                }
                 if self.moving.as_ref().is_some_and(|m| m.id == f[0] && matches!(m.step, Step::LettingGo(_))) {
                     self.go();
                 }
@@ -1840,7 +2101,14 @@ impl Supervisor {
                     tell(Problem::DownloadWrite, Detail::None);
                 }
             }
-            "resume_fail" | "add_error" => self.worker_log(format!("{kind}: {text}")),
+            "resume_fail" | "add_error" => {
+                self.worker_log(format!("{kind}: {text}"));
+                // The .torrent of a magnet link was asked for, and won't come.
+                if let Some(t) = self.torrents.get_mut(f[0]).filter(|t| t.again && !is_torrent(&t.file)) {
+                    (t.again, t.seen, t.error) = (false, true, "Its list of files couldn't be read. Close Honryuu and open it again.".into());
+                    self.changed.insert(f[0].into());
+                }
+            }
             _ => {}
         }
     }
@@ -1850,6 +2118,7 @@ impl Supervisor {
             log!("check: {what} — the connection works ({} after it came up)", ago(self.state_since));
         }
         self.last_answer = Some(Instant::now());
+        self.answer_restarts = 0;
     }
 
     // ---------- the VPN ----------
@@ -1861,11 +2130,11 @@ impl Supervisor {
     /// Addresses a socket may use: the VPN's own, plus earlier VPN addresses
     /// that no other adapter has now (a socket left on one of those can't send).
     fn allowed_addrs(&self) -> Vec<IpAddr> {
-        let mut v = self.vpn_addrs();
+        let mut v = self.vpn.as_ref().map(|a| a.all.clone()).unwrap_or_default();
         let others: HashSet<IpAddr> = adapters::list()
             .iter()
             .filter(|a| !a.guid.eq_ignore_ascii_case(&self.cfg.vpn.guid))
-            .flat_map(|a| a.addresses())
+            .flat_map(|a| a.all.clone())
             .collect();
         v.extend(self.known_vpn_addrs.iter().filter(|a| !others.contains(a)));
         v
@@ -1972,6 +2241,12 @@ impl Supervisor {
         self.dht_nodes = 0;
     }
 
+    /// Most VPNs have no ports and never answer, and waiting for them holds everything
+    /// up for seconds: without a port we ask less and less often, at last every 12 minutes.
+    fn renew_every(&self) -> Duration {
+        if self.port.is_some() { RENEW_EVERY } else { RENEW_EVERY * (1 << self.no_ports.saturating_sub(1).min(4)) }
+    }
+
     fn natpmp_round(&mut self, a: &Adapter) -> Result<u16, natpmp::Error> {
         let local = a.ipv4[0];
         let gw = self.gateway(a);
@@ -1992,6 +2267,7 @@ impl Supervisor {
             }
         }
         self.natpmp_epoch = Some(tcp.epoch);
+        self.no_ports = 0;
         if self.test_endpoint {
             if let Ok(ip) = natpmp::public_address(&sock, gw, &self.leaving) {
                 let _ = fs::write(self.home.join("test-endpoint.txt"), format!("{ip}:{}", tcp.public_port));
@@ -2030,10 +2306,17 @@ impl Supervisor {
         }
         let server = self.name_server(a);
         let mut nodes = Vec::new();
+        let asked = Instant::now();
         for (name, port) in DHT_BOOTSTRAP {
             match dns::resolve(name, server, a.ipv4[0], a.if_index, &self.leaving) {
                 Ok(ips) => nodes.extend(ips.iter().take(2).map(|ip| format!("{ip}:{port}"))),
-                Err(e) => log!("DHT: couldn't look up a start node through the VPN: {e}"),
+                Err(e) => {
+                    log!("DHT: couldn't look up a start node through the VPN: {e}");
+                    // A name server that's silent is silent for the others too.
+                    if asked.elapsed() > Duration::from_secs(5) {
+                        break;
+                    }
+                }
             }
         }
         log!("DHT: {} start nodes looked up through the VPN", nodes.len());
@@ -2064,7 +2347,9 @@ impl Supervisor {
         let pid = w.boxed.pid;
         let allowed = self.allowed_addrs();
         let socks = sockets::of_process(pid);
-        let own = sockets::of_process(std::process::id());
+        // We open none outside. But a window of Windows can load other people's parts into
+        // our process, and what those do isn't the worker's fault: only tests look.
+        let own = if log::TESTING { sockets::of_process(std::process::id()) } else { Vec::new() };
         let mut outside = Vec::new();
         for s in socks.iter().chain(own.iter()) {
             if sockets::classify(s, &allowed) == Where::Outside {
@@ -2267,6 +2552,7 @@ impl Supervisor {
         // Between "going to sleep" and the wake: stay quiet, open nothing.
         if self.sleep_announced {
             if self.sleep_at.elapsed() < Duration::from_secs(60) {
+                self.watch_sockets();
                 return;
             }
             log!("power: the PC didn't go to sleep after all; carrying on");
@@ -2310,7 +2596,7 @@ impl Supervisor {
         let usable = found.as_ref().map(Self::vpn_usable).unwrap_or(false);
         if let Some(a) = &found {
             if usable {
-                self.known_vpn_addrs.extend(a.addresses());
+                self.known_vpn_addrs.extend(a.all.iter().copied());
                 if !a.guid.eq_ignore_ascii_case(&self.cfg.vpn.guid) {
                     log!("VPN: found it again by its name; its Windows id changed");
                     self.cfg.vpn.guid = a.guid.clone();
@@ -2318,9 +2604,11 @@ impl Supervisor {
                 }
             }
         }
-        let addr_changed = usable && self.vpn.as_ref().map(|v| v.ipv4 != found.as_ref().unwrap().ipv4).unwrap_or(false);
+        let addr_changed = usable && self.vpn.as_ref().zip(found.as_ref()).is_some_and(|(v, f)| (&v.ipv4, &v.guid, v.if_index) != (&f.ipv4, &f.guid, f.if_index));
         self.vpn = if usable { found.clone() } else { None };
 
+        // Watch every socket, in every state, above all without a VPN.
+        let (tcp_ok, udp_ok) = self.watch_sockets();
         if !usable {
             if self.state != State::NoVpn {
                 let why = match &found {
@@ -2342,9 +2630,6 @@ impl Supervisor {
             self.go_quiet();
             self.set_state(State::Starting, "VPN address changed");
         }
-
-        // Watch every socket, in every state.
-        let (tcp_ok, udp_ok) = self.watch_sockets();
         if self.worker.is_none() {
             return;
         }
@@ -2378,11 +2663,17 @@ impl Supervisor {
                                 self.port_error_logged = true;
                             }
                             // A "no" is an answer too: no need to wait long.
-                            let grace = if matches!(e, natpmp::Error::Refused(_)) { Duration::from_secs(6) } else { NO_PORT_GRACE };
+                            // And one that has been silent all the time will stay it.
+                            let grace = match e {
+                                natpmp::Error::Refused(_) => Duration::from_secs(6),
+                                _ if self.no_ports > 2 => Duration::from_secs(3),
+                                _ => NO_PORT_GRACE,
+                            };
                             if self.state_since.elapsed() < grace {
                                 return;
                             }
-                            log!("port: none for now; going on without (others can't reach us) and asking again every minute");
+                            log!("port: none for now; going on without (others can't reach us) and asking again later");
+                            self.no_ports = self.no_ports.saturating_add(1);
                             self.last_renew = Instant::now();
                             self.renew_failures = 0;
                             self.port = None;
@@ -2405,7 +2696,6 @@ impl Supervisor {
                     self.last_answer = None;
                     let port = self.listen_tcp.map(|l| l.1).unwrap_or(0);
                     log!("check: listening on the VPN, port {port}, TCP and UDP (seen by Windows itself)");
-                    self.answer_restarts = 0;
                     self.set_state(State::Up, "working");
                 } else if self.state_since.elapsed() > CHECK_TIMEOUT
                     || (self.listen_failed && self.state_since.elapsed() > Duration::from_secs(1))
@@ -2441,7 +2731,7 @@ impl Supervisor {
             }
             State::Up => {
                 // Keep the port.
-                if self.cfg.natpmp && self.last_renew.elapsed() >= RENEW_EVERY {
+                if self.cfg.natpmp && self.last_renew.elapsed() >= self.renew_every() {
                     let here = self.local_port;
                     match self.natpmp_round(&a) {
                         Ok(p) => {
@@ -2465,6 +2755,7 @@ impl Supervisor {
                         }
                         Err(e) => {
                             self.renew_failures += 1;
+                            self.no_ports = self.no_ports.saturating_add(1);
                             self.last_renew = Instant::now();
                             // Without a port it runs fine too: just ask again later.
                             if self.port.is_some() {
@@ -2536,6 +2827,7 @@ impl Supervisor {
             self.send(ToWorker::Report);
             if self.worker.is_some() {
                 self.stop_sharing();
+                self.look_around();
             }
             if self.slow_check() {
                 log!("speed: {}", if self.slow { "the slower one from here on" } else { "back to normal" });
@@ -2545,7 +2837,11 @@ impl Supervisor {
         }
         if self.last_resume_save.elapsed() > Duration::from_secs(60) {
             self.last_resume_save = Instant::now();
-            self.send(ToWorker::SaveResume { only_if_needed: true });
+            // For libtorrent the time something is shared is no change worth saving. If
+            // that time counts, everything is saved twice an hour.
+            self.saves = self.saves.wrapping_add(1);
+            let all = self.cfg.stop_minutes > 0 && self.saves % 30 == 0;
+            self.send(ToWorker::SaveResume { only_if_needed: !all });
             self.save_order();
         }
         if self.last_book.elapsed() > BOOK_EVERY {
@@ -2563,10 +2859,19 @@ impl Supervisor {
                 self.notice("bad", "Some progress couldn't be saved. Is the disk full?".into());
             }
         }
-        self.asks.retain(|a| a.since.elapsed() < Duration::from_secs(15));
+        let (late, rest) = std::mem::take(&mut self.asks).into_iter().partition(|a: &Ask| a.since.elapsed() >= Duration::from_secs(15));
+        self.asks = rest;
+        self.not_removed(&late);
         let late: Vec<String> = self.to_bin.iter().filter(|(_, (t, _))| t.elapsed() > Duration::from_secs(8)).map(|(id, _)| id.clone()).collect();
         for id in late {
             self.bin(&id);
+        }
+    }
+
+    /// The worker never said which files they have.
+    fn not_removed(&self, asks: &[Ask]) {
+        for t in asks.iter().filter(|a| matches!(a.to, Asker::Remove)).filter_map(|a| self.torrents.get(&a.id)) {
+            self.notice("bad", format!("“{}” is still in your list, because the download part didn't answer. Try again in a moment.", t.name));
         }
     }
 
@@ -2628,6 +2933,31 @@ impl Supervisor {
     }
 }
 
+fn is_torrent(file: &Path) -> bool {
+    file.extension().is_some_and(|x| x == "torrent")
+}
+
+/// Whether a new torrent's names are certainly free in this folder. The worker says the
+/// rest: which names it really uses, and what's in the files.
+fn is_free(torrent: &[u8], file: &Path, folder: &Path) -> bool {
+    let plain = |p: &str| moving::name_ok(p) && !p.contains(crate::proto::is_hidden);
+    !file.with_extension("names").exists()
+        && moving::files_of(torrent).is_some_and(|l| l.iter().filter(|f| !f.filler).all(|f| plain(&f.path) && fs::symlink_metadata(folder.join(&f.path)).is_err()))
+}
+
+/// The list itself remembers, also after a restart, and an emptied one notes it again.
+fn noted_this_week(p: Problem) -> bool {
+    // Days since a March long ago, so that leap days come last.
+    let day = |when: &str| {
+        let mut n = when.get(..10)?.split('-').map(|n| n.parse::<i64>().ok());
+        let (y, m, d) = (n.next()??, n.next()??, n.next()??);
+        let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+        Some(y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d)
+    };
+    let today = day(&log::stamp());
+    crate::problems::list().iter().any(|e| e.code == p as u16 && day(&e.when).zip(today).is_some_and(|(a, b)| (b - a).abs() < 7))
+}
+
 /// Notes a problem, at most once in 10 minutes each. What fails for one torrent
 /// often fails for all of them, and the log mustn't tell how many there are.
 #[track_caller]
@@ -2635,6 +2965,11 @@ pub fn tell(p: Problem, d: impl Into<Detail>) {
     static LAST: Mutex<Vec<(Problem, Instant)>> = Mutex::new(Vec::new());
     if cfg!(test) {
         return; // the log's own tests count every entry
+    }
+    // What happens without the user would otherwise say how long the PC was on.
+    use Problem::*;
+    if matches!(p, EngineStart | EngineSilent | Connection | DownloadWrite | ProgressSave | BookSave | TorrentRestore | WatchedFolder) && noted_this_week(p) {
+        return;
     }
     let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
     l.retain(|(_, t)| t.elapsed() < Duration::from_secs(600));
@@ -2749,7 +3084,7 @@ mod attack {
     fn odd_letters_dont_crash_it() {
         let mut s = victim();
         for bad in ["奔流奔流奔流", "aaaaaaa流", "", "\u{202e}x", "🦀🦀🦀"] {
-            s.adding.insert(1, ("x.torrent".into(), None, false));
+            s.adding.insert(1, ("x.torrent".into(), None, false, false));
             say(&mut s, &FromWorker::Added(1, bad.into()).encode());
             for kind in ["finished", "torrent", "torrent_error", "listen_ok", "resume", "dht_nodes", "incoming", "peer_end", "name", "metadata", "torrent_file", "files", "trackers", "people", "removed", "tracker_error", "traffic", "about"] {
                 say(&mut s, &ev(kind, bad));
@@ -2889,7 +3224,7 @@ mod attack {
             say(&mut s, &ev("traffic", t));
         }
         say(&mut s, &ev("name", &format!("{id} a\tname")));
-        for about in ["0\nmagnet:?xt=a\nt.example", "0\nfile:///c:/x\n", "1\nmagnet:?secret\nx", "", "0\nmagnet:?a b"] {
+        for about in ["1\nmagnet:?secret\nx", "0\nmagnet:?xt=a\nt.example", "0\nfile:///c:/x\n", "", "0\nmagnet:?a b"] {
             s.handle(FromWorker::Event { kind: "about".into(), text: id.clone(), blob: Some(about.as_bytes().to_vec()) });
         }
         say(&mut s, &ev("name", &format!("{} not ours", "b".repeat(40))));
@@ -2963,17 +3298,127 @@ mod attack {
         s.command(Command::Act { ids: ids[..20].to_vec(), act: Act::Force });
         assert_eq!((past(&s), lid(&s)), (20, 30));
         s.command(Command::Act { ids: ids.clone(), act: Act::Force });
-        assert_eq!((past(&s), lid(&s)), (50, 0));
-        assert!(s.view.lock().unwrap().notices.back().unwrap().text.contains("10 wait for"));
+        assert_eq!((past(&s), lid(&s)), (45, 5));
+        assert!(s.view.lock().unwrap().notices.back().unwrap().text.contains("15 wait for"));
         // Once more changes nothing: each of them already has its place.
         s.command(Command::Act { ids: ids.clone(), act: Act::Force });
-        assert_eq!((past(&s), lid(&s)), (50, 0));
+        assert_eq!((past(&s), lid(&s)), (45, 5));
         let first: Vec<String> = ids.iter().filter(|i| s.torrents[*i].prefs.forced).cloned().collect();
         s.command(Command::Act { ids: first[..5].to_vec(), act: Act::Pause });
         s.command(Command::Act { ids: first[5..15].to_vec(), act: Act::Resume });
-        assert_eq!((past(&s), lid(&s)), (35, 15));
-        s.command(Command::Remove { ids: first[15..20].to_vec(), files: false });
         assert_eq!((past(&s), lid(&s)), (30, 20));
+        s.command(Command::Remove { ids: first[15..20].to_vec(), files: false });
+        assert_eq!((past(&s), lid(&s)), (25, 25));
+    }
+
+    /// "t" with a.txt (5 bytes) and sub\\b.mp4 (3), in the list and in the folder.
+    fn with_files(s: &mut Supervisor, id: &str, stem: &str) -> PathBuf {
+        fs::create_dir_all(s.torrents_dir()).unwrap();
+        let (file, folder) = (s.torrents_dir().join(format!("{stem}.torrent")), s.cfg.download_dir.clone());
+        fs::write(&file, TWO_FILES).unwrap();
+        fs::create_dir_all(folder.join("t\\sub")).unwrap();
+        fs::write(folder.join("t\\a.txt"), "aaaaa").unwrap();
+        fs::write(folder.join("t\\sub\\b.mp4"), "bbb").unwrap();
+        let prefs = Prefs { added: 5, folder, ..Prefs::default() };
+        assert!(prefs.save(&file));
+        s.torrents.insert(id.into(), TorrentInfo { file: file.clone(), prefs, name: "t".into(), own: "t".into(), seen: true, ..TorrentInfo::default() });
+        file
+    }
+    const TWO_FILES: &str = "d4:infod5:filesld6:lengthi5e4:pathl5:a.txteed6:lengthi3e4:pathl3:sub5:b.mp4eee4:name1:t12:piece lengthi8e6:pieces0:ee";
+
+    #[test]
+    fn a_new_one_never_writes_over_other_files() {
+        let mut s = victim();
+        let id = "c".repeat(40);
+        let file = with_files(&mut s, &id, "x");
+        let folder = s.cfg.download_dir.clone();
+        assert!(!is_free(TWO_FILES.as_bytes(), &file, &folder) && is_free(TWO_FILES.as_bytes(), &file, &folder.join("t")));
+        let look = |s: &mut Supervisor, blob: &[u8]| {
+            let t = s.torrents.get_mut(&id).unwrap();
+            (t.prefs.look, t.again) = (true, false);
+            s.look_at(&id, &view::parse_files(blob, 0, true));
+            (s.torrents[&id].prefs.look, s.torrents[&id].again)
+        };
+        // Each of them has something right in it: they're its own.
+        assert_eq!(look(&mut s, b"5 5 4 t\\a.txt\n3 3 4 t\\sub\\b.mp4\n"), (false, false));
+        // One that isn't there yet is no problem.
+        assert_eq!(look(&mut s, b"5 5 4 t\\a.txt\n9 0 4 t\\c.txt\n"), (false, false));
+        assert!(!file.with_extension("names").exists());
+        // Half a file of one that was in the list before, but nothing longer than it could be.
+        s.torrents.get_mut(&id).unwrap().known = true;
+        assert_eq!(look(&mut s, b"9 0 4 t\\a.txt\n"), (false, false));
+        assert_eq!(look(&mut s, b"4 0 4 t\\a.txt\n"), (false, true));
+        s.torrents.get_mut(&id).unwrap().known = false;
+        assert_eq!(look(&mut s, b"5 5 4 t\\a.txt\n-1 0 4 t\\.pad\\3\n3 0 4 t\\sub\\b.mp4\n"), (false, true));
+        assert_eq!(fs::read_to_string(file.with_extension("names")).unwrap(), "t (2)\\a.txt\n\nt (2)\\sub\\b.mp4");
+        assert!(!Prefs::load(&file).unwrap().look);
+        // If it can't be said which files those are, it doesn't start.
+        assert_eq!(look(&mut s, b""), (true, false));
+        assert!(!s.torrents[&id].error.is_empty());
+        assert_eq!(fs::read(folder.join("t\\a.txt")).unwrap(), b"aaaaa");
+    }
+
+    #[test]
+    fn a_magnet_link_becomes_a_torrent() {
+        let mut s = victim();
+        let (old, new) = ("d".repeat(40), "e".repeat(40));
+        fs::create_dir_all(s.torrents_dir()).unwrap();
+        let file = s.torrents_dir().join("m.magnet");
+        fs::write(&file, "magnet:?xt=urn:btih:d").unwrap();
+        assert!(Prefs { added: 5, look: true, paused: true, ..Prefs::default() }.save(&file));
+        s.add_file(file.clone(), None).unwrap();
+        s.handle(FromWorker::Added(s.token, old.clone()));
+        let ev = |kind: &str, blob: Option<&[u8]>| FromWorker::Event { kind: kind.into(), text: old.clone(), blob: blob.map(<[u8]>::to_vec) };
+        for e in [ev("metadata", None), ev("finished", None), ev("torrent_file", Some(TWO_FILES.as_bytes())), ev("finished", None)] {
+            s.handle(e);
+        }
+        assert!(s.torrents[&old].again && s.torrents[&old].prefs.finished == 0 && !file.exists());
+        s.handle(ev("removed", None));
+        s.handle(FromWorker::Added(s.token, new.clone()));
+        assert_eq!(s.torrents.keys().collect::<Vec<_>>(), [&new]);
+        let t = &s.torrents[&new];
+        assert!(!t.again && t.prefs.paused && !t.prefs.look && t.file == file.with_extension("torrent"));
+    }
+
+    #[test]
+    fn files_two_torrents_have_stay() {
+        let mut s = victim();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let blob = b"5 5 4 t\\a.txt\n3 3 4 t\\sub\\b.mp4\n";
+        with_files(&mut s, &a, "x");
+        let top = s.cfg.download_dir.join("t");
+        assert_eq!(s.to_throw_away(&a, blob), [top.clone()]);
+        let file = with_files(&mut s, &b, "y");
+        assert!(s.to_throw_away(&a, blob).is_empty());
+        // The other one calls one of them something else.
+        fs::write(file.with_extension("names"), "t\\other.txt\n").unwrap();
+        assert_eq!(s.to_throw_away(&a, blob), [top.join("a.txt")]);
+        // In a folder with other things, the worker's word alone isn't enough.
+        s.cfg.download_dir = s.home.join("elsewhere");
+        assert_eq!(s.to_throw_away(&a, blob), [top.join("a.txt")]);
+        assert!(s.to_throw_away(&a, b"5 5 4 t\\a.txt\n3 3 4 taxes.pdf\n").is_empty());
+    }
+
+    #[test]
+    fn missing_files_arent_fetched_again_by_themselves() {
+        let mut s = victim();
+        let id = "a".repeat(40);
+        let file = with_files(&mut s, &id, "x");
+        let mut prefs = Prefs::load(&file).unwrap();
+        (prefs.finished, prefs.forced) = (7, true);
+        assert!(prefs.save(&file));
+        let again = |s: &mut Supervisor| {
+            s.add_file(file.clone(), None).unwrap();
+            s.handle(FromWorker::Added(s.token, id.clone()));
+            s.torrents[&id].gone
+        };
+        assert!(!again(&mut s));
+        fs::rename(s.cfg.download_dir.join("t"), s.cfg.download_dir.join("away")).unwrap();
+        assert!(again(&mut s) && s.torrents[&id].state() == "error" && s.past == 0);
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::Resume });
+        assert!(s.torrents[&id].gone && !s.torrents[&id].again);
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::Recheck });
+        assert!(s.torrents[&id].again && s.torrents[&id].prefs.finished == 0);
     }
 
     /// More than the lid in the files: from a move, or from an older version.
@@ -2987,11 +3432,11 @@ mod attack {
             assert!(Prefs { forced: true, ..Prefs::default() }.save(&f));
             s.add_file(f, None).unwrap();
         }
-        assert_eq!((s.adding.values().filter(|a| a.2).count(), s.past), (50, 50));
+        assert_eq!((s.adding.values().filter(|a| a.2).count(), s.past), (45, 45));
         for t in s.adding.keys().copied().collect::<Vec<_>>() {
             s.handle(FromWorker::Added(t, format!("{t:040x}")));
         }
-        assert_eq!((s.torrents.values().filter(|t| t.prefs.forced).count(), s.past), (50, 50));
+        assert_eq!((s.torrents.values().filter(|t| t.prefs.forced).count(), s.past), (45, 45));
     }
 
     /// A whole move with a made-up box: it's asked in the right order, lets go
