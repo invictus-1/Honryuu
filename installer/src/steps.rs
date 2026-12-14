@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use honryuu::{config::Config, moving::no_links, opens, sandbox, store::write_whole, supervisor::take_back};
+use honryuu::{config::Config, moving::no_links, opens, sandbox, store::write_whole, supervisor::{new_place, take_back}};
 use windows::{core::HSTRING, Win32::{Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE}, System::Threading::CreateMutexW}};
 use winreg::{enums::*, RegKey};
 
@@ -141,8 +141,8 @@ pub fn newer(p: &Place) -> bool {
     installed(p).is_some_and(|v| numbers(&v) > numbers(VERSION))
 }
 
-/// `desktop`: None leaves it as it is.
-pub fn install(p: &Place, setup: &Path, desktop: Option<bool>, admin: bool, at: &dyn Fn(f32)) -> Result<(), Stop> {
+/// `desktop`: None leaves it as it is. False if a shortcut couldn't be made.
+pub fn install(p: &Place, setup: &Path, desktop: Option<bool>, admin: bool, at: &dyn Fn(f32)) -> Result<bool, Stop> {
     no_detour(p, admin)?;
     if newer(p) {
         return Err(Stop::Newer);
@@ -164,22 +164,22 @@ pub fn install(p: &Place, setup: &Path, desktop: Option<bool>, admin: bool, at: 
     at(CLOSING + 0.05);
     ready.swap().map_err(other("Honryuu's files couldn't be replaced"))?;
     if first {
-        // The box needs its right on this new folder, whatever an earlier one had.
-        let _ = fs::remove_file(p.home.join("box-granted.txt"));
+        new_place(&p.home, &p.program);
     }
     at(0.9);
-    link(p, &p.start_menu).map_err(other("The entry in the start menu couldn't be made"))?;
+    register(p, (total + own) / 1024).map_err(other("Windows' list of apps couldn't be changed"))?;
+    at(0.95);
+    // Windows can forbid a program to write there. Honryuu is installed all the same.
+    let mut linked = link(p, &p.start_menu).is_ok();
     if let (Some(d), Some(on)) = (&p.desktop, desktop) {
         if on {
-            link(p, d).map_err(other("The shortcut couldn't be made"))?;
+            linked &= link(p, d).is_ok();
         } else {
             unlink(p, d);
         }
     }
-    at(0.95);
-    register(p, (total + own) / 1024).map_err(other("Windows' list of apps couldn't be changed"))?;
     at(1.0);
-    Ok(())
+    Ok(linked)
 }
 
 fn link(p: &Place, at: &Path) -> io::Result<()> {
@@ -331,7 +331,14 @@ pub fn step_aside(p: &Place) {
 }
 
 /// What earlier setups and uninstallers couldn't take with them, because they were still running.
+/// And if the power failed while one was replacing the program, the old one is put back.
 pub fn sweep(p: &Place) {
+    for f in [EXE, ENGINE, UNINSTALLER] {
+        let (f, old) = (p.program.join(f), p.program.join(format!("{f}.old")));
+        if !f.exists() && old.is_file() {
+            let _ = fs::rename(old, f);
+        }
+    }
     let number = |n: &str, before: &str, after: &str| n.strip_prefix(before).and_then(|n| n.strip_suffix(after)).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let beside = p.program.parent().map(Path::to_path_buf);
     for f in [Some(std::env::temp_dir()), beside].into_iter().flatten().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten() {

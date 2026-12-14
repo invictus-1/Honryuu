@@ -120,7 +120,7 @@ $("#waters0").append(...WATERS.map(w => {
 }));
 $$(".shut, #w-close").forEach(b => { b.onclick = () => invoke("quit"); });
 $("#w-min").onclick = () => window.__TAURI__.window.getCurrentWindow().minimize();
-$("#b-install").onclick = () => work("welcome", "work", () => { open = false; go("done"); }, "install", { desktop: $("#desktop").checked, water: water.id });
+$("#b-install").onclick = () => work("welcome", "work", linked => { open = false; if (linked === false) $("#done").textContent += " Windows didn't allow the shortcut. You find Honryuu in the folder AppData\\Local\\Programs."; go("done"); }, "install", { desktop: $("#desktop").checked, water: water.id });
 $("#b-remove").onclick = () => work("ask", "removing", r => {
   if (r.missed) $("#gone").textContent += ` ${r.missed === 1 ? "One folder" : `${r.missed} folders`} couldn't be reached, so a Windows permission for Honryuu is left on ${r.missed === 1 ? "it" : "them"}. It does nothing unless you install Honryuu again.`;
   if (r.files) $("#gone").textContent += " Some of its own files are in use and stayed. Restart the PC, then delete the folder “Honryuu” in AppData\\Local.";

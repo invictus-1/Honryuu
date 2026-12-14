@@ -181,20 +181,26 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Stri
 }
 
 /// Takes the box's rights back, also ones that something inside has of its own. Everybody else's stay.
+///
+/// From the inside out: the folder's own right goes last, so what was cut off can be seen and done again.
 pub fn revoke(path: &Path, sid: &ContainerSid) -> Result<(), String> {
-    if has_own(path, sid)? {
-        change(path, sid, REVOKE_ACCESS, 0)?;
+    let (mut open, mut failed) = (Vec::new(), None);
+    if path.is_dir() {
+        open.push(path.to_path_buf());
     }
-    if !path.is_dir() {
-        return Ok(());
-    }
-    // Never into a link: what's behind it isn't in this folder.
-    let (mut open, mut failed) = (vec![path.to_path_buf()], None);
     while let Some(d) = open.pop() {
-        let Ok(inside) = std::fs::read_dir(&d) else { continue };
+        let inside = match std::fs::read_dir(&d) {
+            Ok(i) => i,
+            Err(e) => {
+                failed = Some(format!("can't look into {} ({e})", d.display()));
+                continue;
+            }
+        };
         for e in inside.flatten() {
             let Ok(kind) = e.file_type() else { continue };
-            if kind.is_symlink() {
+            // Never into a link: what's behind it isn't in this folder. And Windows takes "a." for "a",
+            // so a name like that, which only a hostile program makes, could lead into one after all.
+            if kind.is_symlink() || e.file_name().to_string_lossy().ends_with(['.', ' ']) {
                 continue;
             }
             let f = e.path();
@@ -205,6 +211,9 @@ pub fn revoke(path: &Path, sid: &ContainerSid) -> Result<(), String> {
                 open.push(f);
             }
         }
+    }
+    if has_own(path, sid)? {
+        change(path, sid, REVOKE_ACCESS, 0)?;
     }
     failed.map_or(Ok(()), Err)
 }

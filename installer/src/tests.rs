@@ -199,6 +199,36 @@ fn a_shortcut_to_another_copy_stays() {
 }
 
 #[test]
+fn a_power_cut_while_replacing_is_put_right() {
+    let m = Made::new("cut");
+    m.install();
+    fs::rename(m.p.exe(), m.p.program.join(format!("{EXE}.old"))).unwrap();
+    fs::write(m.p.program.join(format!("{EXE}.new")), "half").unwrap();
+    sweep(&m.p);
+    assert_eq!(fs::read(m.p.exe()).unwrap(), b"the window");
+    // Shortcuts that Windows doesn't allow: installed all the same, and in Windows' list.
+    let d = m.p.desktop.clone().unwrap();
+    fs::remove_file(&d).unwrap();
+    fs::create_dir(&d).unwrap();
+    RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&m.p.uninstall_key).unwrap();
+    assert!(!install(&m.p, &m.setup, Some(true), false, &|_| ()).unwrap());
+    assert_eq!(installed(&m.p).unwrap(), VERSION);
+    assert!(!m.p.program.join(format!("{EXE}.new")).exists());
+}
+
+#[test]
+fn the_box_leaves_the_folder_it_was_started_from_before() {
+    let m = Made::new("before");
+    let before = m.root.join("bin");
+    fs::create_dir_all(&before).unwrap();
+    fs::create_dir_all(&m.p.home).unwrap();
+    sandbox::grant(&before, &ContainerSid::known().unwrap(), sandbox::Access::ReadExecute).unwrap();
+    fs::write(m.p.home.join("box-granted.txt"), format!("{}\nC:\\x\n", before.display())).unwrap();
+    m.install();
+    assert!(!box_may(&before) && !m.p.home.join("box-granted.txt").exists());
+}
+
+#[test]
 fn an_administrator_takes_no_detour() {
     let m = Made::new("link");
     let other = m.root.join("somebody");

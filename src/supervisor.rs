@@ -347,7 +347,17 @@ pub fn take_back(home: &Path, download_dir: Option<&Path>, for_good: bool, at: &
     let of_torrents = of_torrents.filter_map(|e| fs::read_to_string(e.path()).ok()?.lines().find_map(|l| l.strip_prefix("folder=").map(PathBuf::from)));
     let mut seen = HashSet::new();
     let all = box_places(home).into_iter().chain(again.iter().cloned()).chain(granted.iter().cloned()).chain(download_dir.map(PathBuf::from)).chain(of_torrents);
-    let all: Vec<PathBuf> = all.filter(|p| p.is_absolute() && seen.insert(p.to_string_lossy().to_lowercase())).collect();
+    // The box got the two usual ones even if they lie behind a link. Only its own rights change there,
+    // so following it does no harm.
+    let mut known = HashSet::new();
+    let mut real = |p: PathBuf| {
+        let usual = granted.contains(&p) || download_dir == Some(p.as_path());
+        if !usual || store::on_the_network(&p.to_string_lossy()) || crate::moving::no_links(&p, &mut known) {
+            return p;
+        }
+        fs::canonicalize(&p).ok().and_then(|r| r.to_string_lossy().strip_prefix(r"\\?\").filter(|r| !r.starts_with("UNC")).map(PathBuf::from)).unwrap_or(p)
+    };
+    let all: Vec<PathBuf> = all.map(&mut real).filter(|p| p.is_absolute() && seen.insert(p.to_string_lossy().to_lowercase())).collect();
 
     let (mut mine, mut missed, mut known) = (Vec::new(), Vec::new(), HashSet::new());
     for p in all {
@@ -362,7 +372,8 @@ pub fn take_back(home: &Path, download_dir: Option<&Path>, for_good: bool, at: &
         }
     }
     // Only what the box really had comes back one day. The two it gets at every first start needn't be in there.
-    let usual = |p: &PathBuf| granted.first() == Some(p) || download_dir == Some(p.as_path());
+    let two: Vec<PathBuf> = granted.first().cloned().into_iter().chain(download_dir.map(PathBuf::from)).map(&mut real).collect();
+    let usual = |p: &PathBuf| two.contains(p);
     let mut back: Vec<&PathBuf> = again.iter().collect();
     back.extend(mine.iter().chain(&missed).filter(|p| !usual(p) && !again.contains(p)));
     let text: String = back.iter().map(|p| format!("{}\n", p.display())).collect();
@@ -382,6 +393,19 @@ pub fn take_back(home: &Path, download_dir: Option<&Path>, for_good: bool, at: &
         at((i + 1) as f32 / n as f32);
     }
     Ok(missed)
+}
+
+/// Honryuu was installed where it wasn't before. The box needs its rights on the new folder, and no
+/// longer on the one it was started from last. A copy that's still used there gets them back by itself.
+pub fn new_place(home: &Path, now: &Path) {
+    let marker = home.join("box-granted.txt");
+    let before = fs::read_to_string(&marker).ok().and_then(|m| m.lines().next().map(PathBuf::from));
+    if let (Some(b), Ok(sid)) = (before, ContainerSid::known()) {
+        if b != now && b.is_absolute() && !store::on_the_network(&b.to_string_lossy()) && crate::moving::no_links(&b, &mut HashSet::new()) {
+            let _ = sandbox::revoke(&b, &sid);
+        }
+    }
+    let _ = fs::remove_file(marker);
 }
 
 /// After Honryuu was removed and installed again. Looks at every place anew: much can have happened
@@ -3019,7 +3043,14 @@ mod box_rights {
         sandbox::grant(&own.join("Inside").join("a.bin"), &sid, sandbox::Access::Modify).unwrap();
         assert!(may(&own.join("Inside").join("a.bin")) && may(&film) && !may(&private));
 
-        assert_eq!(take_back(&home, Some(&old_dl), false, &|_| ()).unwrap().len(), 2, "the network and the drive that isn't here");
+        // The box makes a name that Windows takes for another one, with a link behind it.
+        let odd = format!(r"\\?\{}\a.", own.display());
+        fs::create_dir(&odd).unwrap();
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(own.join("a")).arg(&own).output().unwrap().status.success());
+        // And the download folder is reached through a link.
+        let via = root.join("via");
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&via).arg(&old_dl).output().unwrap().status.success());
+        assert_eq!(take_back(&home, Some(&via), false, &|_| ()).unwrap().len(), 2, "the network and the drive that isn't here");
         for p in [&own, &own.join("Inside").join("a.bin"), &film, &other, &earlier, &older, &old_dl] {
             assert!(!may(p), "{}", p.display());
         }
@@ -3040,6 +3071,9 @@ mod box_rights {
         let left = fs::read_to_string(home.join(AGAIN)).unwrap();
         assert!(left.contains("Other") && left.contains("B:\\") && !left.contains("Own") && !left.contains("film") && !may(&private), "{left}");
         fs::remove_dir(&other).unwrap();
+        fs::remove_dir(&odd).unwrap();
+        fs::remove_dir(&via).unwrap();
+        fs::remove_dir(own.join("a")).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 

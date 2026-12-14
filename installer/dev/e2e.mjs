@@ -2,6 +2,7 @@
 // Everything happens in that folder. A normal setup is refused: it would touch the real Honryuu.
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const [setup, root] = process.argv.slice(2);
@@ -59,7 +60,24 @@ a.close();
 p = start(setup, '--silent');
 check('the silent update works while Honryuu is open', (await ended(p)) === 0);
 check('Honryuu is open again', !!(await page(9377).then((x) => (x.close(), true), () => false)));
-check('nothing half done is left', !readdirSync(program).some((f) => f.endsWith('.new')));
+const half = () => readdirSync(program).some((f) => /\.(new|old)$/.test(f));
+check('nothing half done is left', !half());
+
+// 3b. an update in the window, with Honryuu open, then only Close: it still comes back
+p = start(setup);
+w = await page(9378);
+await shows(w, 'welcome');
+check('it says that Honryuu closes', /closes for a moment/.test(await w.run(`document.querySelector('#hello').textContent`)));
+check('no water to choose for an update', await w.run(`document.querySelector('#waters0').hidden`));
+const second = start(setup, '--silent');
+check('a second setup is refused', (await ended(second)) === 7);
+await w.run(`document.querySelector('#b-install').click()`);
+check('updated', await shows(w, 'done', 60), await w.run(`document.querySelector('.panel[data-s=welcome] .say').textContent`));
+check('the picture and the focus are right', (await w.run(`document.activeElement.id`)) === 'b-open');
+check('Honryuu is closed meanwhile', !(await fetch('http://127.0.0.1:9377/json').then(() => true, () => false)));
+await w.run(`document.querySelector('.panel[data-s=done] .shut').click()`);
+check('the setup closes', (await ended(p)) === 0);
+check('and Honryuu is open again', !!(await page(9377).then((x) => (x.close(), true), () => false)));
 
 // 4. removing from the window, with Honryuu open, and everything deleted
 p = start(join(program, 'Uninstall Honryuu.exe'), '--uninstall');
@@ -78,10 +96,26 @@ check('the shortcuts are gone', !existsSync(join(root, 'start menu', 'Honryuu.ln
 
 // 5. without any window, the list stays
 check('installed silently', (await ended(start(setup, '/S'))) === 0 && existsSync(join(program, 'Honryuu.exe')));
+// with a real download part this time, but a VPN that doesn't exist, so nothing ever goes out
+const loads = join(root, 'Torrents');
 mkdirSync(join(home, 'torrents'), { recursive: true });
-writeFileSync(join(home, 'records.bin'), 'x');
+mkdirSync(join(loads, 'Film'), { recursive: true });
+writeFileSync(join(loads, 'Film', 'film.mkv'), 'mine');
+writeFileSync(join(home, 'engine.conf'), `vpn_guid={00000000-0000-0000-0000-000000000000}\nvpn_name=No such VPN\nvpn_description=None\nvpn_type=53\nrequire_vpn=true\nnatpmp=false\ndht=false\ndownload_dir=${loads}\n`);
+spawn(join(program, 'Honryuu.exe'), ['--home', home, '--quiet'], { env, stdio: 'ignore' });
+const may = (f) => /S-1-15-2-|honryuu/i.test(execFileSync('icacls', [f], { encoding: 'latin1' }).replaceAll(f, ''));
+check('the download part gets its rights', await until(() => existsSync(join(home, 'box-granted.txt')) && may(join(loads, 'Film', 'film.mkv')), 30));
+await sleep(3);
 check('removed silently', (await ended(start(join(program, 'Uninstall Honryuu.exe'), '--silent'))) === 0 && (await until(() => !existsSync(program))));
-check('the list is still there', existsSync(join(home, 'records.bin')));
+check('the list is still there', existsSync(join(home, 'records.bin')) && existsSync(join(home, 'engine.conf')));
+check('the rights are gone, the download is not', !may(join(loads, 'Film', 'film.mkv')) && !may(loads) && readFileSync(join(loads, 'Film', 'film.mkv'), 'utf8') === 'mine');
+// and installed once more: everything as before
+check('installed again', (await ended(start(setup, '/S'))) === 0);
+spawn(join(program, 'Honryuu.exe'), ['--home', home, '--quiet'], { env, stdio: 'ignore' });
+check('the rights are back', await until(() => existsSync(join(home, 'box-granted.txt')) && may(join(loads, 'Film', 'film.mkv')), 30));
+check('removed for good, silently asked to close', (await ended(start(join(program, 'Uninstall Honryuu.exe'), '--silent'))) === 0 && (await until(() => !existsSync(program))));
+const temp = readdirSync(tmpdir()).filter((f) => /^honryuu-(setup|removed)-\d+/.test(f));
+console.log('left in Temp:', temp.join() || 'nothing');
 const key = `HKCU\\Software\\Honryuu-test-setup-${root.split(/[\\/]/).pop()}`;
 let left = '';
 try { left = execFileSync('reg', ['query', key, '/s'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { /* gone */ }

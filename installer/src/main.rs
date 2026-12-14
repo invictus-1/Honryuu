@@ -103,12 +103,12 @@ fn progress(app: &AppHandle) -> impl Fn(f32) + '_ {
 }
 
 #[tauri::command]
-async fn install(app: AppHandle, desktop: bool, water: String) -> Result<(), String> {
+async fn install(app: AppHandle, desktop: bool, water: String) -> Result<bool, String> {
     work(app, move |a, s| {
         s.reopen.fetch_or(steps::running(&s.place), Ordering::SeqCst);
-        steps::install(&s.place, &me(), Some(desktop), is_admin(), &progress(a))?;
+        let linked = steps::install(&s.place, &me(), Some(desktop), is_admin(), &progress(a))?;
         steps::first_water(&s.place, &water);
-        Ok(())
+        Ok(linked)
     })
     .await
 }
