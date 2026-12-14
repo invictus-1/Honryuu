@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::windows::process::CommandExt;
+use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -49,6 +49,13 @@ fn other(what: &str) -> impl FnOnce(io::Error) -> Stop + '_ {
 /// Windows doesn't let anybody write to a program that's running.
 fn in_use(exe: &Path) -> bool {
     matches!(OpenOptions::new().write(true).open(exe), Err(e) if matches!(e.raw_os_error(), Some(5 | 32)))
+}
+
+/// For as long as this is kept, nobody can change the file or put another one in its place. Reading and
+/// starting it still work.
+pub fn hold(file: &Path) -> io::Result<fs::File> {
+    const ONLY_READ: u32 = 1;
+    OpenOptions::new().read(true).share_mode(ONLY_READ).open(file)
 }
 
 pub fn running(p: &Place) -> bool {

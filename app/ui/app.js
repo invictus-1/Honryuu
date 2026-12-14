@@ -88,7 +88,7 @@ function says(r) {
   switch (r.state) {
     case "error": return r.error ? `Problem: ${r.error}` : "There's a problem with its files";
     case "paused": return r.hasFiles ? `Paused, ${part}` : "Paused";
-    case "queued": return r.place >= 0 ? `Waiting its turn, number ${r.place + 1} in the queue` : "Waiting its turn";
+    case "queued": return r.ppm >= 1e6 ? "Finished, waiting its turn to share" : r.place >= 0 ? `Waiting its turn, number ${r.place + 1} in the queue` : "Waiting its turn";
     case "checking": return "Checking its files";
     case "moving": return "Moving its files, then it goes on from there";
     case "asking": return r.people ? `Asking ${people(r.people)} what's in it` : "Looking for people who know what's in it";
@@ -202,6 +202,11 @@ function arrange() {
     $("e-move").hidden = rows.size > 0;
     text($("e-text"), !rows.size ? "Drop a torrent file anywhere on this window, or paste a magnet link with Ctrl+V." : q.length ? "No torrent has that in its name." : "");
   }
+  // What isn't shown any more can't stay chosen.
+  if (picked.size) {
+    const here = new Set(shown.map(r => r.id)), some = [...picked].filter(id => here.has(id));
+    if (some.length < picked.size) { picked = new Set(some); side(); }
+  }
   redraw();
 }
 
@@ -266,6 +271,12 @@ function toggle(ids) {
   if (off.length) act(off.map(x => x.id), "resume");
   else act(r.map(x => x.id), "pause");
 }
+/** Only the ones that are off: the others would lose their place past the queue. */
+const start = ids => act(ids.filter(id => rows.has(id) && isOff(rows.get(id))), "resume");
+function recheck(ids) {
+  act(ids, "recheck");
+  if (ids.some(id => ["paused", "done"].includes(rows.get(id)?.state))) toast("info", "Paused torrents are checked once you start them. Until then they may show 0%, but nothing is lost.", 9000);
+}
 const showFiles = id => invoke("show_files", { id }).catch(bad);
 
 // ---------- small windows ----------
@@ -316,7 +327,7 @@ function rowMenu(x, y) {
     return;
   }
   menu(x, y, [
-    some(off) && { name: "Start", run: () => act(ids, "resume"), key: "Space" },
+    some(off) && { name: "Start", run: () => start(ids), key: "Space" },
     some(r => !off(r)) && { name: "Pause", run: () => act(ids, "pause"), key: some(off) ? null : "Space" },
     some(r => !r.forced || off(r)) && { name: "Start now, past the queue", run: () => act(ids, "force") },
     one && { name: "Show in folder", run: () => showFiles(ids[0]), key: "Enter" },
@@ -326,7 +337,7 @@ function rowMenu(x, y) {
     queue && { name: "Later", run: () => act(ids, "down") },
     queue && { name: "Last in the queue", run: () => act(ids, "bottom") },
     queue && "-",
-    some(r => r.hasFiles) && { name: "Check its files again", run: () => act(ids, "recheck") },
+    some(r => r.hasFiles) && { name: "Check its files again", run: () => recheck(ids) },
     { name: "Labels…", run: () => labelMenu(x, y, ids) },
     one && { name: "Rename…", run: () => askName(ids[0]), key: "F2" },
     some(r => r.hasFiles) && { name: "Move to another folder…", run: () => moveTo(ids) },
@@ -337,8 +348,9 @@ function rowMenu(x, y) {
 }
 
 const boxes = [];
-/** A window inside the window. `make(close)` returns its content. */
-function box(make, { wide = false, onclose } = {}) {
+/** A window inside the window. `make(close)` returns its content.
+ *  `outside`: it came by itself, so an Enter meant for another program must do nothing in here. */
+function box(make, { wide = false, outside = false, onclose } = {}) {
   closeFloat();
   const back = document.activeElement;
   const shade = h("div.shade");
@@ -358,7 +370,7 @@ function box(make, { wide = false, onclose } = {}) {
   boxes.push(entry);
   $("layer").append(shade);
   inert();
-  (b.querySelector("[autofocus]") || b.querySelector("footer .go, footer .bad") || b).focus({ preventScroll: true });
+  (outside ? b : b.querySelector("[autofocus]") || b.querySelector("footer .go, footer .bad") || b).focus({ preventScroll: true });
   return { close, box: b };
 }
 function inert() {
@@ -466,11 +478,12 @@ async function pickTorrents() {
 }
 const waiting = [];
 let looking = false;
-function looked(all) {
+function looked(all, outside = false) {
   for (const a of all) {
     if (a.problem) toast("bad", `${a.file}: ${a.problem}`);
     else if (a.there) { toast("info", `Already in your list: ${a.name}`); invoke("forget", { tokens: [a.token] }); }
-    else if (!waiting.some(w => w.id === a.id)) waiting.push(a);
+    else if (waiting.some(w => w.id === a.id)) invoke("forget", { tokens: [a.token] });
+    else waiting.push(Object.assign(a, { outside }));
   }
   if (waiting.length && !looking && !document.body.classList.contains("first")) lookAt(waiting.splice(0));
 }
@@ -482,6 +495,7 @@ function lookAt(found) {
     if (!taken) invoke("forget", { tokens: found.map(f => f.token) }).catch(() => {});
     if (waiting.length) lookAt(waiting.splice(0));
   };
+  const how = { wide: true, outside: found.some(f => f.outside), onclose: done };
   const later = h("input", { type: "checkbox" }), inOrder = h("input", { type: "checkbox" });
   const add = async (close, which) => {
     taken = true;
@@ -517,7 +531,7 @@ function lookAt(found) {
         f.files.length > 1 && h("label.allfiles", {}, every, "All files"), files.e, extras,
         h("footer", {}, sum, h("button.plain", { onclick: close }, "Cancel"), go),
       ];
-    }, { wide: true, onclose: done });
+    }, how);
     refresh();
     return;
   }
@@ -538,34 +552,38 @@ function lookAt(found) {
   box(close => {
     go.addEventListener("click", () => add(close, found.filter((_, i) => asFiles[i][3] > 0)));
     return [h("h2", {}, `Add ${found.length} torrents`), files.e, extras, h("footer", {}, sum, h("button.plain", { onclick: close }, "Cancel"), go)];
-  }, { wide: true, onclose: done });
+  }, how);
   refresh();
 }
 
 let linkBox = null;
-function magnet(start = "") {
+const words = t => t.split(/\s+/).filter(Boolean);
+/** `outside`: see `box`. */
+function magnet(given = "", outside = false) {
   // One window for all of them, however many a website sends.
   if (linkBox) {
-    const had = linkBox.value.split(/\s+/).filter(Boolean);
-    linkBox.value = [...had, ...start.split(/\s+/).filter(l => l && !had.includes(l))].join("\n");
+    linkBox.value = [...new Set([...words(linkBox.value), ...words(given)])].join("\n");
+    if (outside) linkBox.closest(".box").focus({ preventScroll: true });
     return;
   }
-  const link = h("textarea", { autofocus: true, spellcheck: false, placeholder: "magnet:?xt=urn:btih:…", value: start, "aria-label": "Magnet links" });
+  const link = h("textarea", { autofocus: !outside, spellcheck: false, placeholder: "magnet:?xt=urn:btih:…", value: given, "aria-label": "Magnet links" });
   const wrong = h("p.wrong", { role: "alert" }), later = h("input", { type: "checkbox" }), go = h("button.go", {}, "Add");
   box(close => {
     go.addEventListener("click", async () => {
-      const links = link.value.split(/\s+/).filter(Boolean), left = [];
+      const links = words(link.value), now = new Set(links.slice(0, 100)), left = [];
       if (!links.length) return;
       go.disabled = true;
       let why = "";
-      for (const l of links.slice(0, 100)) {
+      for (const l of now) {
         try { await invoke("add_magnet", { link: l, paused: later.checked }); Scene.drop(); } catch (e) { left.push(l); why = String(e); }
       }
       go.disabled = false;
       news();
-      if (!left.length) { close(); return; }
-      link.value = left.join("\n");
-      text(wrong, left.length === 1 ? why : `${left.length} links didn't work. ${why}`);
+      // Also what came in meanwhile. The broken ones go last, so they never block the others.
+      const rest = words(link.value).filter(l => !now.has(l));
+      if (!left.length && !rest.length) { close(); return; }
+      link.value = [...rest, ...left].join("\n");
+      text(wrong, [left.length === 1 ? why : left.length && `${left.length} links didn't work. ${why}`, rest.length && `${count(rest.length, "link is", "links are")} still in here. Press Add again for ${rest.length === 1 ? "it" : "them"}.`].filter(Boolean).join(" "));
     });
     link.addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); go.click(); } });
     return [
@@ -573,7 +591,7 @@ function magnet(start = "") {
       h("div.inside", {}, link, wrong, h("label.check", {}, later, "Add it paused")),
       h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Cancel"), go),
     ];
-  }, { onclose: () => { linkBox = null; } });
+  }, { outside, onclose: () => { linkBox = null; } });
   linkBox = link;
 }
 
@@ -589,8 +607,9 @@ async function opened() {
     await new Promise(ok => setTimeout(ok, 300));
     try {
       const o = await invoke("opened");
-      looked(o.torrents);
-      if (o.links.length) magnet(o.links.join("\n"));
+      looked(o.torrents, true);
+      if (o.links.length) magnet(o.links.join("\n"), true);
+      if (o.more) toast("bad", `That was too much at once. ${count(o.more, "file or link was", "files or links were")} left out: open ${o.more === 1 ? "it" : "them"} again.`);
     } catch (e) { bad(e); }
   } while (moreOpened);
   fetching = false;

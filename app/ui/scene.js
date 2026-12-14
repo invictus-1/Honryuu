@@ -342,7 +342,7 @@ void main(){
   function run() {
     cancelAnimationFrame(raf);
     if (calm) { still = stillTo; flow = flowTo; draw(0); return; }
-    if (!document.hidden) { last = performance.now(); raf = requestAnimationFrame(frame); }
+    if (!document.hidden) { last = performance.now(); draw(0); raf = requestAnimationFrame(frame); }
   }
 
   return {
@@ -367,7 +367,11 @@ void main(){
       connect();
       new ResizeObserver(size).observe(box);
       size();
-      document.addEventListener("visibilitychange", run);
+      document.addEventListener("visibilitychange", () => {
+        // After days, these get too big for the graphics card and the river stutters. Nobody sees it start over now.
+        if (document.hidden && t > 3600) { t = 40; phase = 3; }
+        run();
+      });
       run();
     },
     wear, prepare, build,

@@ -123,9 +123,7 @@ fn add_all() -> Result<()> {
 pub fn ask(what: &str) -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
     // While Windows asks, nobody can put another program in our place.
-    use std::os::windows::fs::OpenOptionsExt;
-    const ONLY_READ: u32 = 1;
-    let Ok(_held) = std::fs::OpenOptions::new().read(true).share_mode(ONLY_READ).open(&me) else { return false };
+    let Ok(_held) = crate::steps::hold(&me) else { return false };
     let (me, what) = (HSTRING::from(me.as_os_str()), HSTRING::from(what));
     unsafe {
         let mut i = SHELLEXECUTEINFOW {

@@ -78,10 +78,6 @@ function choose(part, value) {
   if (place !== "list") go("list");
   list.scrollTop = 0;
   arrange();
-  // What isn't shown any more can't stay chosen.
-  const here = new Set(shown.map(r => r.id));
-  picked = new Set([...picked].filter(id => here.has(id)));
-  side();
   drawMenu();
 }
 
@@ -179,7 +175,7 @@ const QUICK = [
   ["link", "Add a magnet link", () => magnet(), null],
   ["remove", "Remove", ids => askRemove(ids), () => true],
   "-",
-  ["play", "Start", ids => act(ids, "resume"), r => isOff(r)],
+  ["play", "Start", ids => start(ids), r => isOff(r)],
   ["pause", "Pause", ids => act(ids, "pause"), r => !isOff(r)],
   ["folder", "Show in folder", ids => showFiles(ids[0]), () => picked.size === 1],
   ["label", "Labels", (ids, b) => { const r = b.getBoundingClientRect(); labelMenu(r.left, r.bottom + 6, ids); }, () => true],

@@ -167,6 +167,10 @@ fn main() {
     unsafe {
         let _ = windows::Win32::System::LibraryLoader::SetDefaultDllDirectories(windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
+    let uninstaller = me().file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(UNINSTALLER));
+    // Kept until the end: this file is read again for installing, and started again as administrator. In
+    // some folders others could swap it meanwhile. The uninstaller has to move itself away.
+    let own = if uninstaller { None } else { Some(payload::patient(|| steps::hold(&me()))) };
     let _ = std::env::set_current_dir(std::env::temp_dir());
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -184,8 +188,14 @@ fn main() {
     let Some(place) = Place::get() else {
         std::process::exit(2);
     };
-    let removing = has("--uninstall") || me().file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(UNINSTALLER));
+    let removing = has("--uninstall") || uninstaller;
     let silent = has("--silent") || has("/S");
+    if matches!(own, Some(Err(_))) {
+        if !silent {
+            tell("Another program is using this setup file. Close it, or copy the file to another folder, then try again.", false);
+        }
+        std::process::exit(1);
+    }
     if raised() {
         if !silent {
             tell("Start this normally, not as administrator. Honryuu is only for your own Windows account and needs no special rights.", false);

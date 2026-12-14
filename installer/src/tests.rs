@@ -189,6 +189,18 @@ fn an_open_honryuu_is_never_replaced() {
 }
 
 #[test]
+fn a_held_setup_cant_be_swapped_but_still_installs() {
+    let m = Made::new("held");
+    let held = hold(&m.setup).unwrap();
+    assert!(fs::write(&m.setup, "another").is_err() && fs::rename(&m.setup, m.root.join("away.exe")).is_err() && fs::remove_file(&m.setup).is_err());
+    let again = hold(&m.setup).unwrap(); // as `firewall::ask` does
+    m.install();
+    assert_eq!(fs::read(m.p.program.join(UNINSTALLER)).unwrap(), b"the setup itself");
+    drop((held, again));
+    fs::rename(&m.setup, m.root.join("away.exe")).unwrap();
+}
+
+#[test]
 fn a_shortcut_to_another_copy_stays() {
     let m = Made::new("lnk");
     m.install();

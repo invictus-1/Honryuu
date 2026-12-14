@@ -36,6 +36,9 @@ use tauri::{window::Color, AppHandle, DragDropEvent, Emitter, Manager, State, We
 use tauri_plugin_dialog::DialogExt;
 
 const BIGGEST: u64 = 32 * 1024 * 1024;
+/// So many torrents, or so many bytes of them, wait at most to be added.
+const MANY: usize = 1000;
+const MUCH: usize = 512 * 1024 * 1024;
 
 struct App {
     home: PathBuf,
@@ -65,6 +68,9 @@ type Res<T> = Result<T, String>;
 const NOT_RUNNING: &str = "The download part isn't running.";
 const STILL_SAVING: &str = "The download part is still saving. Try again in a moment.";
 const NO_ANSWER: &str = "No answer from the download part. Try again in a moment.";
+const TOO_MANY: &str = "That's too many at once. Add the others first, then try again.";
+/// The light says it for as long as `App::look_for_drive` looks.
+const NO_DRIVE: &str = "Waiting for the drive of your download folder. Connect or unlock it, and Honryuu goes on by itself. Or choose another folder in the settings.";
 
 /// For looking at many files at once: a kind of problem is noted once, so the
 /// log doesn't tell how many there were.
@@ -76,7 +82,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl App {
     fn start(&self) {
-        let mut engine = lock(&self.engine);
+        self.start_in(&mut lock(&self.engine));
+    }
+
+    fn start_in(&self, engine: &mut Option<Engine>) {
         if self.closing.load(Ordering::SeqCst) || engine.as_ref().is_some_and(|e| !e.thread.is_finished()) {
             return;
         }
@@ -93,6 +102,23 @@ impl App {
             }
         });
         *engine = Some(Engine { tx, leaving, thread });
+    }
+
+    fn runs(&self) -> bool {
+        lock(&self.engine).as_ref().is_some_and(|e| !e.thread.is_finished())
+    }
+
+    /// Starts again if it only waited for the drive, and that's there now.
+    fn look_for_drive(&self) {
+        let waits = lock(&self.view).light.problem == NO_DRIVE;
+        if !waits || self.config().is_none_or(|c| !drive_there(&c.download_dir)) {
+            return;
+        }
+        let mut engine = lock(&self.engine);
+        // None: somebody is changing the settings and starts it right after.
+        if engine.is_some() {
+            self.start_in(&mut engine);
+        }
     }
 
     /// Saves everything and stops, in a few seconds at most. False if it still
@@ -185,23 +211,43 @@ impl App {
         r
     }
 
+    fn full(&self) -> bool {
+        let l = lock(&self.looked);
+        l.len() >= MANY || l.values().map(Vec::len).sum::<usize>() >= MUCH
+    }
+
     /// The same for the page, which adds it later, or not.
     fn look(&self, path: &Path, noted: &mut Noted) -> Value {
         let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        match self.read(path, noted) {
+        let read = if self.full() { Err(TOO_MANY.into()) } else { self.read(path, noted) };
+        match read {
             Ok((bytes, info)) => {
                 let token = self.next.fetch_add(1, Ordering::Relaxed);
-                let mut looked = lock(&self.looked);
-                if looked.len() > 200 {
-                    looked.clear();
-                }
-                looked.insert(token, bytes);
+                lock(&self.looked).insert(token, bytes);
                 json!({
                     "token": token, "id": info.id, "name": info.name, "size": info.size, "private": info.private,
                     "there": lock(&self.view).rows.contains_key(&info.id), "files": files_json(&info.files),
                 })
             }
             Err(e) => json!({ "file": clean(file, 200), "problem": plain(&e) }),
+        }
+    }
+
+    /// Many, in groups, so the first ones can be shown already. What doesn't fit any more gets one
+    /// line together. `give` is always called: the window waits for it.
+    fn look_all(&self, paths: &[PathBuf], mut give: impl FnMut(Vec<Value>)) {
+        const GROUP: usize = 200;
+        let mut noted = Noted::new();
+        if paths.is_empty() {
+            give(vec![]);
+        }
+        for (i, some) in paths.chunks(GROUP).enumerate() {
+            if self.full() {
+                let n = paths.len() - i * GROUP;
+                give(vec![json!({ "file": format!("{n} more file{}", if n == 1 { "" } else { "s" }), "problem": TOO_MANY })]);
+                return;
+            }
+            give(some.iter().map(|p| self.look(p, &mut noted)).collect());
         }
     }
 }
@@ -230,11 +276,38 @@ fn supervise(home: PathBuf, rx: Receiver<Command>, view: Shared, book: Book, lea
         return Err("honryuu-engine.exe is missing next to the program. Your antivirus may have moved it. Installing Honryuu again brings it back.".into());
     }
     noted(Problem::Folder, store::folder_ok(&cfg.download_dir))?;
+    if !drive_there(&cfg.download_dir) {
+        note(Problem::Folder, Detail::None);
+        return Err(NO_DRIVE.into());
+    }
     noted(Problem::EngineBox, grant_box(&home, &cfg, &exe))?;
     let mut s = noted(Problem::EngineBox, Supervisor::new(home, cfg, exe, cfg!(feature = "testing"), None))?;
     s.connect(rx, view, book, leaving);
     s.run();
     Ok(())
+}
+
+/// Also false if the letter belongs to the network by now: even asking would go past the VPN.
+fn drive_there(folder: &Path) -> bool {
+    !store::on_the_network(&folder.to_string_lossy()) && folder.ancestors().last().is_some_and(Path::is_dir)
+}
+
+/// The drive of the download folder can come long after the start.
+fn watch_for_drive(handle: &AppHandle) {
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetThreadErrorMode(mode: u32, before: *mut u32) -> i32;
+        }
+        // Otherwise Windows may show a message of its own each time, if the drive has no disk in it.
+        const NO_MESSAGES: u32 = 1;
+        unsafe { SetThreadErrorMode(NO_MESSAGES, std::ptr::null_mut()) };
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            handle.state::<App>().look_for_drive();
+        }
+    });
 }
 
 /// libtorrent's messages in plain words, where we know better ones.
@@ -259,6 +332,8 @@ fn files_json(f: &[FileRow]) -> Vec<Value> {
 
 #[tauri::command]
 fn boot(app: State<App>) -> Value {
+    // A page that was loaded again doesn't know them any more.
+    lock(&app.looked).clear();
     // Chosen in the setup, and only for the very first start.
     let water = app.home.join("water.txt");
     let first = std::fs::read_to_string(&water).ok().filter(|w| w.len() < 20);
@@ -339,12 +414,15 @@ fn choose(app: State<App>, vpn: String, folder: String) -> Res<()> {
     let folder = store::tidy(Path::new(&folder));
     store::folder_ok(&folder)?;
     watching::not_around_watched(app.config().as_ref(), &folder)?;
-    std::fs::create_dir_all(&folder).map_err(|e| {
-        note(Problem::Folder, &e);
-        "That folder can't be made. Choose another one."
-    })?;
     let mut c = app.config().unwrap_or_default();
-    if c.vpn.guid == a.guid && c.download_dir == folder && lock(&app.engine).is_some() {
+    // If the same folder as before was deleted, `grant_box` makes it, and gives the box its rights again.
+    if c.download_dir != folder || !drive_there(&folder) {
+        std::fs::create_dir_all(&folder).map_err(|e| {
+            note(Problem::Folder, &e);
+            "That folder can't be made. Choose another one."
+        })?;
+    }
+    if c.vpn.guid == a.guid && c.download_dir == folder && app.runs() {
         return Ok(());
     }
     c.vpn = Fingerprint::of(&a);
@@ -361,9 +439,11 @@ fn choose(app: State<App>, vpn: String, folder: String) -> Res<()> {
 
 #[tauri::command(async)]
 fn pick_torrents(handle: AppHandle, window: tauri::WebviewWindow, app: State<App>) -> Vec<Value> {
-    let mut noted = Noted::new();
     let picked = handle.dialog().file().set_parent(&window).set_title("Choose torrents").add_filter("Torrents", &["torrent"]).blocking_pick_files().unwrap_or_default();
-    picked.into_iter().take(200).filter_map(|p| p.into_path().ok()).map(|p| app.look(&p, &mut noted)).collect()
+    let picked: Vec<PathBuf> = picked.into_iter().filter_map(|p| p.into_path().ok()).collect();
+    let mut all = Vec::new();
+    app.look_all(&picked, |some| all.extend(some));
+    all
 }
 
 /// Only in test builds: what a dropped file does, without dropping one.
@@ -412,13 +492,20 @@ fn add_magnet(app: State<App>, link: String, paused: bool) -> Res<String> {
 
 /// Files and links Windows gave us and the page hasn't fetched yet.
 static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
+/// How many more there were than fit in there.
+static LEFT_OUT: AtomicU32 = AtomicU32::new(0);
 
 fn opened_with(args: &[String]) -> opens::Start {
     let s = opens::read(args);
     let mut o = lock(&OPENED);
     for x in &s.opened {
-        if o.len() < 200 && !o.contains(x) {
+        if o.contains(x) {
+            continue;
+        }
+        if o.len() < 200 {
             o.push(x.clone());
+        } else {
+            LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         }
     }
     s
@@ -444,7 +531,7 @@ fn opened(app: State<App>) -> Value {
             },
         }
     }
-    json!({ "torrents": torrents, "links": links })
+    json!({ "torrents": torrents, "links": links, "more": LEFT_OUT.swap(0, Ordering::Relaxed) })
 }
 
 /// Whether Windows may offer Honryuu for torrent files and magnet links, and whether it's chosen.
@@ -975,6 +1062,7 @@ fn main() {
                     tray::go_away(app.handle());
                 }
             }
+            watch_for_drive(app.handle());
             watching::start(app.handle());
             if tray::start(app.handle()).is_err() {
                 note(Problem::ClockIcon, Detail::None);
@@ -1002,13 +1090,10 @@ fn main() {
                     let _ = window.emit("hover", -1);
                 }
                 DragDropEvent::Drop { paths, .. } => {
-                    let paths: Vec<PathBuf> = paths.iter().filter(|p| is_torrent(p)).take(200).cloned().collect();
+                    let paths: Vec<PathBuf> = paths.iter().filter(|p| is_torrent(p)).cloned().collect();
                     let window = window.clone();
                     std::thread::spawn(move || {
-                        let app = window.state::<App>();
-                        let mut noted = Noted::new();
-                        let all: Vec<Value> = paths.iter().map(|p| app.look(p, &mut noted)).collect();
-                        let _ = window.emit("looked", all);
+                        window.state::<App>().look_all(&paths, |some| drop(window.emit("looked", some)));
                     });
                 }
                 _ => {}
