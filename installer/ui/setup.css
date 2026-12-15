@@ -34,4 +34,5 @@ body{display:block;overflow:hidden}
 .lock0 button{flex:none;height:32px;padding:0 14px;border-radius:16px;background:rgb(var(--tint)/.1);white-space:nowrap}
 .lock0 button:hover{background:rgb(var(--tint)/.18)}.lock0 button:disabled{opacity:.6}
 button:disabled{cursor:default}
+[data-theme=hana] #hello,[data-theme=hana] .opts label{font-weight:600;text-shadow:0 0 2px var(--halo),0 0 5px var(--halo),0 1px 10px var(--halo)}
 [data-theme=nami] .panel::before{content:"";position:absolute;z-index:-1;inset:-34px -60px -46px -60px;background:radial-gradient(closest-side,rgb(250 243 224/.93),rgb(250 243 224/.8) 55%,transparent)}
