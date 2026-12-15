@@ -46,6 +46,7 @@ crate::problems! {
 
     Folder = 40, "The download folder", "The folder can't be used.", "Check that its drive is connected, or choose another folder in the settings.";
     DownloadWrite = 41, "Saving a download", "A file couldn't be read or written.", "Check that the disk isn't full and that no other program is using the file.";
+    Unmarked = 43, "Saving a download", "Downloaded files couldn't be marked as coming from the internet on this drive.", "Some drives, like many USB sticks, can't keep that mark, so Windows doesn't warn when such a file is opened. Be careful with programs from there.";
     RecycleBin = 42, "Removing files", "Files couldn't be moved to the Recycle Bin.", "Another program may be using them. Close it and delete them by hand.";
 
     ProgressSave = 50, "Saving the list", "Some progress couldn't be saved.", "Check that the disk isn't full. At the next start some torrents may be checked again.";

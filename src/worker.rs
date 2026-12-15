@@ -1,7 +1,8 @@
 //! The worker: libtorrent inside the box. It reads commands on its own input
 //! pipe and writes events on its output pipe. It refuses to run outside the box.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io::{BufReader, Write};
 use std::path::{Component, Path};
 use std::sync::mpsc;
@@ -67,23 +68,48 @@ fn added(out: &mut impl Write, folders: &mut HashMap<String, String>, token: u32
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Mark {
+    /// Marked now or before. A mark that was there already stays as it is.
+    Done,
+    /// The file isn't there (yet).
+    NotThere,
+    /// Windows didn't take the mark: a drive like FAT32 or exFAT can't keep it.
+    Refused,
+}
+
 /// Tells Windows that a file came from the internet, as a browser does, so
-/// that its own checks work when somebody opens it. False: it isn't there.
-fn mark(folder: &str, path: &str) -> bool {
+/// that its own checks work when somebody opens it.
+fn mark(folder: &str, path: &str) -> Mark {
+    mark_with(folder, path, &mut |stream| std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n"))
+}
+
+fn mark_with(folder: &str, path: &str, write: &mut dyn FnMut(&OsStr) -> std::io::Result<()>) -> Mark {
     let rel = Path::new(path);
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-        return true;
+        return Mark::Done;
     }
     let file = Path::new(folder).join(rel);
     if !file.is_file() {
-        return false;
+        return Mark::NotThere;
     }
     let mut stream = file.into_os_string();
     stream.push(":Zone.Identifier");
-    if std::fs::metadata(&stream).is_err() {
-        let _ = std::fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    if std::fs::metadata(&stream).is_ok() {
+        return Mark::Done;
     }
-    true
+    match write(&stream) {
+        Ok(()) => Mark::Done,
+        Err(_) => Mark::Refused,
+    }
+}
+
+/// The drive of a folder, only that: "E:". Never a name or a path.
+fn drive_of(folder: &str) -> String {
+    match Path::new(folder).components().next() {
+        Some(Component::Prefix(p)) => p.as_os_str().to_string_lossy().chars().take(3).collect::<String>().to_uppercase(),
+        _ => "?".into(),
+    }
 }
 
 /// A complete file that isn't marked yet. Its last piece may still be on the
@@ -95,8 +121,35 @@ struct Unmarked {
     at: Instant,
 }
 
+/// Files the mark was refused for, and the drives that refuse it. Each drive is
+/// said once only (event "unmarked"), and on such a drive a file is tried once.
+#[derive(Default)]
+struct Refusals {
+    drives: HashSet<String>,
+    new: Vec<String>,
+}
+
+impl Refusals {
+    /// How often one is tried again after a refusal, after 2, 4 and 8 seconds.
+    const TRIES: u32 = 3;
+
+    /// Whether to try this one again.
+    fn again(&mut self, folder: &str, tries: u32) -> bool {
+        let drive = drive_of(folder);
+        if self.drives.contains(&drive) {
+            return false;
+        }
+        if tries < Self::TRIES {
+            return true;
+        }
+        self.drives.insert(drive.clone());
+        self.new.push(drive);
+        false
+    }
+}
+
 /// All files of a torrent that just finished.
-fn mark_all(s: &Session, id: &str, folder: &str, unmarked: &mut Vec<Unmarked>) {
+fn mark_all(s: &Session, id: &str, folder: &str, unmarked: &mut Vec<Unmarked>, refused: &mut Refusals) {
     let list = s.details(id, "files").pop().and_then(|e| e.blob).unwrap_or_default();
     if list.is_empty() {
         return;
@@ -105,15 +158,22 @@ fn mark_all(s: &Session, id: &str, folder: &str, unmarked: &mut Vec<Unmarked>) {
     for (n, line) in String::from_utf8_lossy(&list).lines().enumerate() {
         let mut f = line.splitn(4, ' ');
         let (Some(size), Some(_), Some(prio), Some(path)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
-        if size != "-1" && prio != "0" && !mark(folder, path) {
-            unmarked.push(Unmarked { id: id.into(), file: n as u32, tries: 0, at: Instant::now() });
+        if size == "-1" || prio == "0" {
+            continue;
         }
+        let at = match mark(folder, path) {
+            Mark::Done => continue,
+            Mark::NotThere => Instant::now(),
+            Mark::Refused if refused.again(folder, 0) => Instant::now() + Duration::from_secs(2),
+            Mark::Refused => continue,
+        };
+        unmarked.push(Unmarked { id: id.into(), file: n as u32, tries: 0, at });
     }
 }
 
 /// Single files that are complete, whether or not the rest ever will be. Not
 /// too many at once: the messages wait meanwhile.
-fn mark_some(s: &Session, folders: &HashMap<String, String>, unmarked: &mut Vec<Unmarked>) {
+fn mark_some(s: &Session, folders: &HashMap<String, String>, unmarked: &mut Vec<Unmarked>, refused: &mut Refusals) {
     let now = Instant::now();
     let mut due: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
     let mut room = 300;
@@ -129,8 +189,13 @@ fn mark_some(s: &Session, folders: &HashMap<String, String>, unmarked: &mut Vec<
         let Some(folder) = folders.get(&id) else { continue };
         let numbers: Vec<u32> = files.iter().map(|f| f.0).collect();
         for ((file, tries), path) in files.into_iter().zip(s.paths(&id, &numbers)) {
-            // 2 seconds, then 4, and so on for about 8 minutes.
-            if !mark(folder, &path) && tries < 8 {
+            // Not there: 2 seconds, then 4, and so on for about 8 minutes. Refused: a few times only.
+            let again = match mark(folder, &path) {
+                Mark::Done => false,
+                Mark::NotThere => tries < 8,
+                Mark::Refused => refused.again(folder, tries + 1),
+            };
+            if again {
                 unmarked.push(Unmarked { id: id.clone(), file, tries: tries + 1, at: now + Duration::from_secs(2 << tries) });
             }
         }
@@ -168,6 +233,7 @@ pub fn run() -> i32 {
     let mut test_allow = None;
     let mut folders: HashMap<String, String> = HashMap::new();
     let mut unmarked: Vec<Unmarked> = Vec::new();
+    let mut refused = Refusals::default();
     let mut last_marks = Instant::now();
     let mut last_command = Instant::now();
     loop {
@@ -185,14 +251,17 @@ pub fn run() -> i32 {
                     }
                     if ev.kind == "finished" {
                         if let Some(dir) = folders.get(&ev.text) {
-                            mark_all(s, &ev.text, dir, &mut unmarked);
+                            mark_all(s, &ev.text, dir, &mut unmarked, &mut refused);
                         }
                     }
                     send(&mut out, FromWorker::Event { kind: ev.kind, text: ev.text, blob: ev.blob });
                 }
                 if last_marks.elapsed() >= Duration::from_secs(1) {
                     last_marks = Instant::now();
-                    mark_some(s, &folders, &mut unmarked);
+                    mark_some(s, &folders, &mut unmarked, &mut refused);
+                }
+                for drive in refused.new.drain(..) {
+                    send(&mut out, FromWorker::Event { kind: "unmarked".into(), text: drive, blob: None });
                 }
             }
             None => std::thread::sleep(Duration::from_millis(50)),
@@ -302,5 +371,64 @@ pub fn run() -> i32 {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> (std::path::PathBuf, String) {
+        let d = std::env::temp_dir().join(format!("honryuu-mark-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("film.mkv"), "x").unwrap();
+        let s = d.to_string_lossy().into_owned();
+        (d, s)
+    }
+
+    #[test]
+    fn a_refused_mark_is_tried_again() {
+        let (d, f) = folder("again");
+        let mut calls = 0;
+        // Windows says no the first time, then yes.
+        let mut flaky = |s: &OsStr| {
+            calls += 1;
+            if calls == 1 { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::write(s, "[ZoneTransfer]\r\nZoneId=3\r\n") }
+        };
+        assert_eq!(mark_with(&f, "film.mkv", &mut flaky), Mark::Refused);
+        let mut r = Refusals::default();
+        assert!(r.again(&f, 1));
+        assert_eq!(mark_with(&f, "film.mkv", &mut flaky), Mark::Done);
+        assert!(r.new.is_empty());
+        assert!(std::fs::read_to_string(d.join("film.mkv:Zone.Identifier")).unwrap().contains("ZoneId=3"));
+        // A mark that is there stays as it is.
+        let mut never = |_: &OsStr| -> std::io::Result<()> { panic!("written over") };
+        assert_eq!(mark_with(&f, "film.mkv", &mut never), Mark::Done);
+        assert_eq!(mark_with(&f, "gone.mkv", &mut never), Mark::NotThere);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_drive_that_never_takes_it_is_said_once() {
+        let (d, f) = folder("never");
+        let mut no = |_: &OsStr| -> std::io::Result<()> { Err(std::io::ErrorKind::Unsupported.into()) };
+        let mut r = Refusals::default();
+        // One file: tried, then again three times, then it's given up and said.
+        let mut tries = 0;
+        let mut attempts = 1;
+        while mark_with(&f, "film.mkv", &mut no) == Mark::Refused && r.again(&f, tries) {
+            tries += 1;
+            attempts += 1;
+            assert!(attempts < 10, "it doesn't stop");
+        }
+        assert_eq!((attempts, r.new.len()), (4, 1));
+        assert!(!r.new[0].contains("honryuu") && r.new[0].len() <= 3, "{}", r.new[0]);
+        // A thousand more files on that drive: tried once each, and nothing more is said.
+        for _ in 0..1000 {
+            assert_eq!(mark_with(&f, "film.mkv", &mut no), Mark::Refused);
+            assert!(!r.again(&f, 0));
+        }
+        assert_eq!(r.new.len(), 1);
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

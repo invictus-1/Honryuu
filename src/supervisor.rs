@@ -530,6 +530,8 @@ pub struct Supervisor {
     dht_at: Instant,
     incoming: u64,
     incoming_by: BTreeMap<String, u64>,
+    /// Drives that didn't keep the mark "from the internet", said once each.
+    unmarked: HashSet<String>,
     /// Why connections ended, counted. Reasons only, no addresses.
     ends: BTreeMap<String, u64>,
     outside_total: u64,
@@ -642,6 +644,7 @@ impl Supervisor {
             dht_at: now,
             incoming: 0,
             incoming_by: BTreeMap::new(),
+            unmarked: HashSet::new(),
             ends: BTreeMap::new(),
             outside_total: 0,
             torrents: BTreeMap::new(),
@@ -1998,6 +2001,13 @@ impl Supervisor {
                 self.answered("someone connected to us");
             }
             "peer_end" => count(&mut self.ends, text.chars().take(200).collect(), 500),
+            // The worker's word is only used to say it once per drive, not more than 30 times at all.
+            "unmarked" => {
+                if self.unmarked.len() < 30 && self.unmarked.insert(text.chars().take(3).collect()) {
+                    tell(Problem::Unmarked, Detail::None);
+                    self.notice("bad", "Downloaded files couldn't be marked as coming from the internet on one of your drives. Windows then doesn't warn when such a file is opened: be careful with programs from there.".into());
+                }
+            }
             "dht_nodes" => {
                 let n = f.first().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
                 if n > 0 && self.dht_nodes == 0 {
