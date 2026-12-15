@@ -8,6 +8,8 @@ pub mod adapters;
 pub mod config;
 pub mod crypto;
 pub mod dns;
+pub mod feeds;
+pub mod feedxml;
 pub mod hex;
 pub mod log;
 pub mod moving;
