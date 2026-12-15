@@ -13,8 +13,8 @@ pub const APP: &str = "Honryuu";
 /// The app's own source files, the only names an entry may give as its place. A test compares them
 /// with the folders in `SOURCES`.
 pub const FILES: &[&str] = &[
-    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "firewall.rs", "gate.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "opens.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
-    "records.rs", "relocate.rs", "sandbox.rs", "sockets.rs", "startup.rs", "store.rs", "supervisor.rs", "tray.rs", "view.rs", "wall.rs", "watch.rs", "watching.rs", "worker.rs",
+    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "feeds.rs", "feedxml.rs", "fetch.rs", "firewall.rs", "gate.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "opens.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
+    "records.rs", "relocate.rs", "sandbox.rs", "sockets.rs", "startup.rs", "store.rs", "supervisor.rs", "tls.rs", "tray.rs", "view.rs", "wall.rs", "watch.rs", "watching.rs", "worker.rs",
 ];
 #[cfg(test)]
 pub const SOURCES: &[&str] = &["src", "app/src"];
