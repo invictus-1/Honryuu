@@ -1577,14 +1577,14 @@ impl Supervisor {
             None => return,
         };
         let Some(t) = self.torrents.get_mut(id).filter(|t| t.prefs.look && !t.again) else { return };
-        // Not its own: a file another torrent in the list has (or will have), and a file that's there
-        // but isn't all right. Only one that was in the list before may find half a file of its own.
+        // Not its own: a file another torrent in the list has (or will have) that isn't whole and right
+        // for this one too, and a file that's there but isn't all right. Only one that was in the list
+        // before may find half a file of its own. A whole, right file two of them share is never written.
         let foreign = |f: &FileRow| {
             f.size > 0 && {
-                let place = store::inside(&t.prefs.folder, &f.path);
-                let len = place.as_ref().and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len());
-                others.contains(&t.prefs.folder.join(&f.path).to_string_lossy().to_lowercase())
-                    || if t.known { f.done == 0 && len > f.size as u64 } else { len > 0 && f.done < f.size }
+                let len = store::inside(&t.prefs.folder, &f.path).and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len());
+                let shared = others.contains(&t.prefs.folder.join(&f.path).to_string_lossy().to_lowercase());
+                if shared || !t.known { (shared || len > 0) && f.done < f.size } else { f.done == 0 && len > f.size as u64 }
             }
         };
         if !files.is_empty() && !files.iter().any(foreign) {
@@ -3931,6 +3931,11 @@ mod attack {
         assert!(Prefs { added: 6, folder: empty.clone(), look: true, ..Prefs::default() }.save(&other));
         assert!(is_free(TWO_FILES.as_bytes(), &other, &empty, &s.others_places(&other)));
         assert!(!is_free(TWO_FILES.as_bytes(), &file, &empty, &s.others_places(&file)));
+        // Whole and right for both (the other one finished there): they share it, nothing is written.
+        let t = s.torrents.get_mut(&id).unwrap();
+        (t.prefs.folder, t.prefs.look, t.again) = (empty.clone(), true, false);
+        s.look_at(&id, &view::parse_files(b"5 5 4 t\\a.txt\n3 3 4 t\\sub\\b.mp4\n", 0, true));
+        assert!(!s.torrents[&id].prefs.look && !file.with_extension("names").exists());
         // This one then wants the same folder: it gets a place of its own.
         let t = s.torrents.get_mut(&id).unwrap();
         (t.prefs.folder, t.prefs.look, t.again) = (empty.clone(), true, false);
