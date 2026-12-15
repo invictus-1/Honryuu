@@ -55,7 +55,13 @@ pub enum Act {
 
 pub enum Command {
     Inspect { torrent: Vec<u8>, reply: Reply<Info> },
-    Add { source: Source, paused: bool, in_order: bool, prio: Vec<u8>, reply: Reply<String> },
+    /// `choose`: it waits, paused and with every file left out, until the user has chosen
+    /// its files (`Chosen`). A magnet link always does once its files are known.
+    Add { source: Source, paused: bool, in_order: bool, prio: Vec<u8>, choose: bool, reply: Reply<String> },
+    /// The .torrent of one that waits for the user's choice, and whether it was meant to stay paused.
+    Choosing { id: String, reply: Reply<(Vec<u8>, bool)> },
+    /// What the user chose for one that waited. `prio` empty = everything.
+    Chosen { id: String, paused: bool, in_order: bool, prio: Vec<u8> },
     /// One that another app had, with everything known about it (moving.rs).
     /// Its folder was checked and the box may use it.
     Bring { torrent: Vec<u8>, magnet: String, resume: Vec<u8>, names: Vec<String>, prefs: Prefs, reply: Reply<String> },
@@ -124,7 +130,8 @@ pub struct Row {
     pub rev: u64,
     pub name: String,
     /// "error", "paused", "queued", "checking", "asking" (a magnet link that
-    /// doesn't know its files yet), "downloading", "sharing", "done", "moving"
+    /// doesn't know its files yet), "choose" (they're known, and it waits for
+    /// the user to choose them), "downloading", "sharing", "done", "moving"
     /// (then `ppm` says how much of that is done).
     pub state: &'static str,
     pub error: String,

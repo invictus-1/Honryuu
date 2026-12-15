@@ -81,7 +81,7 @@ fn look(app: &App, w: &mut Watching) {
             if lock(&app.view).rows.contains_key(&info.id) {
                 return Ok(None);
             }
-            match app.ask(|reply| Command::Add { source: Source::Torrent(bytes), paused: !c.watch_start, in_order: false, prio: vec![], reply }) {
+            match app.ask(|reply| Command::Add { source: Source::Torrent(bytes), paused: !c.watch_start, in_order: false, prio: vec![], choose: true, reply }) {
                 Ok(_) => Ok(Some(info)),
                 Err(e) if e.to_lowercase().contains("already") => Ok(None),
                 Err(e) => Err(e),
@@ -115,8 +115,8 @@ fn look(app: &App, w: &mut Watching) {
     };
     match &names[..] {
         [] => {}
-        [one] => say(app, if dangers > 0 { "bad" } else { "info" }, format!("Added from your watched folder: {one}.{harm}")),
-        all => say(app, if dangers > 0 { "bad" } else { "info" }, format!("{} torrents were added from your watched folder.{harm}", all.len())),
+        [one] => say(app, if dangers > 0 { "bad" } else { "info" }, format!("From your watched folder: {one}. It waits until you've chosen its files.{harm}")),
+        all => say(app, if dangers > 0 { "bad" } else { "info" }, format!("{} torrents came from your watched folder. They wait until you've chosen their files.{harm}", all.len())),
     }
 }
 

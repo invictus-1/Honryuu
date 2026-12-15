@@ -277,6 +277,40 @@ fn look_check(dir: &Path) -> Result<(), String> {
     let gone = until(&taker, &mut seen, |f| f[0] == "removed");
     let ids: std::collections::BTreeSet<&str> = seen.iter().filter_map(|l| l.split(' ').nth(1)).filter(|i| i.len() >= 40).collect();
     check(format!("magnet link: list {metadata}, .torrent {file}, removed {gone}, {} id, {count} files made, the id changes afterwards: {}", ids.len(), full != id), metadata && file && gone && ids.len() == 1 && count == 0);
+    // Its files are known: it waits for the user's choice, paused and with every file left
+    // out, as Honryuu adds it again. Nothing may be written, however often somebody calls.
+    let chooser = Session::new(&here("0"))?;
+    let chosen = dir.join("chosen");
+    fs::create_dir_all(&chosen).map_err(io)?;
+    let n = honryuu::moving::file_count(&torrent).unwrap_or(0);
+    let id = chooser.add(&torrent, None, &chosen.to_string_lossy(), 1, &vec![0; n], "")?;
+    seen.clear();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        chooser.connect_peer(&id, "127.0.0.1", port);
+        until(&chooser, &mut seen, |_| start.elapsed() > Duration::from_secs(8));
+    }
+    let count = fs::read_dir(&chosen).map_err(io)?.count();
+    check(format!("waiting for a choice: {count} files made in 8 seconds"), count == 0);
+    // Chosen: the first file only.
+    let mut prio = vec![0; n];
+    prio[0] = 4;
+    // As in Honryuu: first the files, then it may start.
+    chooser.set_priorities(&id, &prio);
+    chooser.command(&id, "flags", 0);
+    chooser.connect_peer(&id, "127.0.0.1", port);
+    let right = || fs::read(chosen.join("t").join("a.bin")).ok() == fs::read(made.join("a.bin")).ok();
+    // Asked again: right after the choice it may not have wanted anybody yet.
+    let got = until(&chooser, &mut seen, |f| {
+        if f[0] == "torrent" && f[1] == id && f[4] == "0" {
+            chooser.connect_peer(&id, "127.0.0.1", port);
+        }
+        right()
+    });
+    let a = right();
+    let b = fs::metadata(chosen.join("t").join("b.bin")).map_or(0, |m| m.len());
+    check(format!("then chosen: arrived {got}, the chosen file is right {a}, of the other one {b} bytes"), got && a && b < 70_000);
+    chooser.remove(&id);
     println!("what it said: {:?}", seen.iter().filter_map(|l| l.split(' ').next()).collect::<std::collections::BTreeSet<_>>());
     if bad > 0 { Err(format!("{bad} bad")) } else { Ok(()) }
 }
@@ -667,7 +701,7 @@ fn chain_check(dir: &Path, exe: &Path, adapter: &str) -> Result<(), String> {
     let theirs = sums(&down);
     let add = |r: &Running, b: &[u8]| -> Result<String, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let _ = r.tx.send(Command::Add { source: Source::Torrent(b.to_vec()), paused: false, in_order: false, prio: Vec::new(), reply: tx });
+        let _ = r.tx.send(Command::Add { source: Source::Torrent(b.to_vec()), paused: false, in_order: false, prio: Vec::new(), choose: false, reply: tx });
         rx.recv_timeout(Duration::from_secs(20)).map_err(|e| e.to_string())?
     };
     let files = |r: &Running, i: &str| -> Vec<String> {

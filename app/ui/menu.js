@@ -7,6 +7,7 @@ const ICONS = {
   all: "M3 6c2.300-2 4.700-2 7 0s4.700 2 7 0M3 10c2.300-2 4.700-2 7 0s4.700 2 7 0M3 14c2.300-2 4.700-2 7 0s4.700 2 7 0",
   down: "M10 3v11M5.500 9.500 10 14l4.500-4.500M4 17h12", share: "M10 17V6M5.500 10.500 10 6l4.500 4.500M4 3h12",
   full: "M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14M6.800 10.200l2.200 2.200 4.300-4.600", rest: "M7 5v10M13 5v10", wait: "M6 3h8M6 17h8M7 3c0 4 6 5 6 7s-6 3-6 7M13 3c0 4-6 5-6 7s6 3 6 7",
+  choose: "M3.500 6.200 5.300 8 8.500 4.500M3.500 13.200 5.300 15 8.500 11.500M11 6.500h5.500M11 13.500h5.500",
   check: "M9 15A6 6 0 1 0 9 3a6 6 0 0 0 0 12M13.500 13.500 17 17M6.500 9l1.800 1.800 3-3.400", active: "M2.500 10H6l2.200-5.500 3.600 11L14 10h3.500",
   stuck: "M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14M10 6v4l2.500 2", bad: "M10 3.500 17.500 16h-15zM10 8.500v3.500M10 14v.1",
   stats: "M4 16v-5M8 16V6M12 16V9M16 16V4", history: "M4 5.500V9h3.500M4.500 9a6 6 0 1 1 .6 4M10 7v3.500l2.300 1.400",
@@ -18,7 +19,7 @@ const ICONS = {
   flow: "M3 4.500h14v4H3zM3 11.500h14v4H3z", table: "M3 4.500h14v11H3zM3 8h14M3 11.700h14M8 8v7.500",
 };
 const icon = n => shape("0 0 20 20", ICONS[n]);
-const isOff = r => ["paused", "done", "error"].includes(r.state);
+const isOff = r => ["paused", "done", "error", "choose"].includes(r.state);
 const moves = r => r.down > 0 || r.up > 0;
 
 // ---------- what to show ----------
@@ -32,6 +33,7 @@ const KINDS = [
   ["active", "Active now", moves],
   ["rest", "Stopped", r => r.state === "paused" || r.state === "done"],
   ["wait", "Waiting", r => r.state === "queued", true],
+  ["choose", "Waiting for you", r => r.state === "choose", true],
   ["check", "Checking", r => r.state === "checking", true],
   ["stuck", "Standing still", r => (r.state === "downloading" || r.state === "asking") && !(r.down > 0), true],
   ["bad", "Problems", r => r.state === "error", true],

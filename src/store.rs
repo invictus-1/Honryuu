@@ -38,6 +38,10 @@ pub struct Prefs {
     pub name: String,
     /// New: nobody has looked yet whether its names are taken in the folder.
     pub look: bool,
+    /// Its files are known, and it waits until the user has seen and chosen them:
+    /// 1 = then it starts, 2 = then it stays paused. Until then it's paused and
+    /// every file is left out, so nothing is fetched.
+    pub choose: u8,
 }
 
 /// Beside `Prefs::flags` (HR_LOOK in wall.h): it checks what's there and stops.
@@ -67,6 +71,7 @@ impl Prefs {
                 "in_order" => p.in_order = v == "1",
                 "enough" => p.enough = v == "1",
                 "look" => p.look = v == "1",
+                "choose" => p.choose = v.parse::<u8>().unwrap_or(1).min(2),
                 "had" => p.had = v.split_once('\t').map_or((0, 0), |(d, u)| (d.parse().unwrap_or(0), u.parse().unwrap_or(0))),
                 "name" => p.name = v.into(),
                 "labels" => p.labels = v.split('\t').filter(|l| !l.is_empty()).map(String::from).collect(),
@@ -79,7 +84,7 @@ impl Prefs {
 
     fn text(&self) -> Vec<u8> {
         format!(
-            "added={}\nfinished={}\ncreated={}\nhad={}\t{}\nfolder={}\npaused={}\nforced={}\nin_order={}\nenough={}\nlook={}\nprio={}\nlabels={}\nname={}\n",
+            "added={}\nfinished={}\ncreated={}\nhad={}\t{}\nfolder={}\npaused={}\nforced={}\nin_order={}\nenough={}\nlook={}\nchoose={}\nprio={}\nlabels={}\nname={}\n",
             self.added,
             self.finished,
             self.created,
@@ -91,6 +96,7 @@ impl Prefs {
             self.in_order as u8,
             self.enough as u8,
             self.look as u8,
+            self.choose,
             self.prio.iter().map(|p| (b'0' + p.min(&7)) as char).collect::<String>(),
             self.labels.join("\t"),
             self.name
@@ -429,7 +435,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("honryuu-prefs-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let t = dir.join("x.torrent");
-        let p = Prefs { added: 5, finished: 9, created: 3, had: (4, 1 << 50), folder: "C:\\水\\a b".into(), paused: true, forced: true, in_order: true, enough: true, look: true, prio: vec![4, 0, 7], labels: vec!["a b".into(), "水".into()], name: "a=b 水".into() };
+        let p = Prefs { added: 5, finished: 9, created: 3, had: (4, 1 << 50), folder: "C:\\水\\a b".into(), paused: true, forced: true, in_order: true, enough: true, look: true, choose: 2, prio: vec![4, 0, 7], labels: vec!["a b".into(), "水".into()], name: "a=b 水".into() };
         assert!(p.save(&t));
         assert_eq!(Prefs::load(&t).unwrap(), p);
         assert_eq!(p.flags(), 5);

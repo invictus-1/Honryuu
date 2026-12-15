@@ -466,7 +466,7 @@ struct Choice {
 #[tauri::command(async)]
 fn add(app: State<App>, what: Choice) -> Res<String> {
     let bytes = lock(&app.looked).get(&what.token).cloned().ok_or("Choose the torrent again.")?;
-    let r = app.ask(|reply| Command::Add { source: Source::Torrent(bytes), paused: what.paused, in_order: what.in_order, prio: what.prio, reply });
+    let r = app.ask(|reply| Command::Add { source: Source::Torrent(bytes), paused: what.paused, in_order: what.in_order, prio: what.prio, choose: false, reply });
     lock(&app.looked).remove(&what.token);
     r.map_err(|e| plain(&e))
 }
@@ -479,13 +479,27 @@ fn forget(app: State<App>, tokens: Vec<u32>) {
     }
 }
 
+/// One that waits until the user has seen its files: a magnet link whose files are known
+/// now, or a torrent from the watched folder. Shown like a .torrent that was chosen.
+#[tauri::command(async)]
+fn files_to_choose(app: State<App>, id: String) -> Res<Value> {
+    let (bytes, later) = app.ask(|reply| Command::Choosing { id: id.clone(), reply }).map_err(|e| plain(&e))?;
+    let info: Info = app.ask(|reply| Command::Inspect { torrent: bytes, reply }).map_err(|e| plain(&e))?;
+    Ok(json!({ "choose": id, "id": info.id, "name": info.name, "size": info.size, "private": info.private, "later": later, "files": files_json(&info.files) }))
+}
+
+#[tauri::command(async)]
+fn chosen(app: State<App>, id: String, paused: bool, in_order: bool, prio: Vec<u8>) -> Res<()> {
+    app.send(Command::Chosen { id, paused, in_order, prio })
+}
+
 #[tauri::command(async)]
 fn add_magnet(app: State<App>, link: String, paused: bool) -> Res<String> {
     let link = link.trim().to_string();
     if !link.to_lowercase().starts_with("magnet:?") || link.len() > 64 * 1024 || link.contains(char::is_whitespace) {
         return Err("That isn't a magnet link. It starts with \"magnet:?\".".into());
     }
-    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused, in_order: false, prio: vec![], reply }).map_err(|e| plain(&e))
+    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused, in_order: false, prio: vec![], choose: true, reply }).map_err(|e| plain(&e))
 }
 
 // ---------- what Windows opens with us ----------
@@ -691,7 +705,7 @@ fn history(app: State<App>) -> Vec<Value> {
 #[tauri::command(async)]
 fn add_again(app: State<App>, id: String) -> Res<String> {
     let link = lock(&app.book).history.get(&id).map(|e| e.link.clone()).filter(|l| !l.is_empty()).ok_or("There's no link saved for this one.")?;
-    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused: false, in_order: false, prio: vec![], reply }).map_err(|e| plain(&e))
+    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused: false, in_order: false, prio: vec![], choose: true, reply }).map_err(|e| plain(&e))
 }
 
 fn saved(ok: bool) -> Res<()> {
@@ -980,7 +994,7 @@ fn main() {
             move_there,
             #[cfg(feature = "testing")]
             watching::watch_there,
-            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
+            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end
         ])
         .setup(move |app| {

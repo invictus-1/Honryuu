@@ -654,6 +654,11 @@ pub(crate) struct OwnFile {
 
 /// The files of a torrent, in their order. None if anything about them isn't
 /// quite usual: then libtorrent may call them something else.
+/// How many files a .torrent has, fillers counted: one priority each.
+pub fn file_count(torrent: &[u8]) -> Option<usize> {
+    files_of(torrent).map(|f| f.len())
+}
+
 pub(crate) fn files_of(torrent: &[u8]) -> Option<Vec<OwnFile>> {
     let t = Reader::all(torrent)?;
     let info = t.get("info")?;

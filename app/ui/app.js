@@ -92,6 +92,7 @@ function says(r) {
     case "checking": return "Checking its files";
     case "moving": return "Moving its files, then it goes on from there";
     case "asking": return r.people ? `Asking ${people(r.people)} what's in it` : "Looking for people who know what's in it";
+    case "choose": return "Its files are known. It waits until you've chosen them";
     case "done": return `Finished, ${bytes(r.size)}`;
     case "sharing": return `Finished. Shared ${bytes(r.uploaded)} so far` + (r.people ? ` with ${people(r.people)} here now` : "");
     default: {
@@ -138,7 +139,7 @@ const text = (e, t) => { if (e.textContent !== t) e.textContent = t; };
 function fillRow(p, r, y) {
   const e = p.e;
   if (p.y !== y) { p.y = y; e.style.top = y + "px"; }
-  const stopped = r.state === "paused" || r.state === "done" || r.state === "error";
+  const stopped = isOff(r);
   const flows = (r.down > 0 || r.up > 0) && !stopped;
   const c = `row${flows ? " flows" : ""}${stopped || r.state === "queued" ? " rests" : ""}${r.ppm >= 1e6 && r.state !== "error" ? " full" : ""}${r.state === "error" ? " error" : ""}${p.came ? " came" : ""}`;
   if (e.className !== c) e.className = c;
@@ -154,7 +155,7 @@ function fillRow(p, r, y) {
   text(p.up, r.up > 0 ? "↑ " + speed(r.up) : "");
   const n = percent(r.ppm);
   if (p.num.data !== n) p.num.data = n;
-  const does = r.state === "moving" ? "Stop moving" : stopped ? "Start" : "Pause";
+  const does = r.state === "moving" ? "Stop moving" : r.state === "choose" ? "Choose its files" : stopped ? "Start" : "Pause";
   if (p.does !== does) {
     p.does = does;
     p.icon.firstChild.setAttribute("d", stopped ? PLAY : PAUSE);
@@ -267,12 +268,17 @@ function toggle(ids) {
   let r = ids.map(id => rows.get(id)).filter(Boolean);
   if (r.length === 1 && r[0].state === "moving") { invoke("stop_moving").catch(bad); return; }
   r = r.filter(x => x.state !== "moving");
+  r.filter(x => x.state === "choose").forEach(x => offerChoice(x.id));
+  r = r.filter(x => x.state !== "choose");
   const off = r.filter(x => ["paused", "done", "error"].includes(x.state));
   if (off.length) act(off.map(x => x.id), "resume");
   else act(r.map(x => x.id), "pause");
 }
 /** Only the ones that are off: the others would lose their place past the queue. */
-const start = ids => act(ids.filter(id => rows.has(id) && isOff(rows.get(id))), "resume");
+function start(ids) {
+  ids.filter(id => rows.get(id)?.state === "choose").forEach(id => offerChoice(id));
+  act(ids.filter(id => rows.has(id) && isOff(rows.get(id)) && rows.get(id).state !== "choose"), "resume");
+}
 function recheck(ids) {
   act(ids, "recheck");
   if (ids.some(id => ["paused", "done"].includes(rows.get(id)?.state))) toast("info", "Paused torrents are checked once you start them. Until then they may show 0%, but nothing is lost.", 9000);
@@ -320,14 +326,15 @@ addEventListener("blur", closeFloat);
 function rowMenu(x, y) {
   const ids = [...picked], all = ids.map(id => rows.get(id)).filter(Boolean);
   if (!all.length) return;
-  const some = f => all.some(f), off = r => ["paused", "done", "error"].includes(r.state), one = all.length === 1;
+  const some = f => all.some(f), off = r => ["paused", "done", "error", "choose"].includes(r.state), one = all.length === 1;
   const queue = some(r => r.place >= 0);
   if (all.every(r => r.state === "moving")) {
     menu(x, y, [{ name: "Stop moving", run: () => invoke("stop_moving").catch(bad) }, one && { name: "Show in folder", run: () => showFiles(ids[0]), key: "Enter" }]);
     return;
   }
   menu(x, y, [
-    some(off) && { name: "Start", run: () => start(ids), key: "Space" },
+    one && all[0].state === "choose" && { name: "Choose its files…", run: () => offerChoice(ids[0]) },
+    some(r => off(r) && r.state !== "choose") && { name: "Start", run: () => start(ids), key: "Space" },
     some(r => !off(r)) && { name: "Pause", run: () => act(ids, "pause"), key: some(off) ? null : "Space" },
     some(r => !r.forced || off(r)) && { name: "Start now, past the queue", run: () => act(ids, "force") },
     one && { name: "Show in folder", run: () => showFiles(ids[0]), key: "Enter" },
@@ -482,32 +489,55 @@ function looked(all, outside = false) {
   for (const a of all) {
     if (a.problem) toast("bad", `${a.file}: ${a.problem}`);
     else if (a.there) { toast("info", `Already in your list: ${a.name}`); invoke("forget", { tokens: [a.token] }); }
-    else if (waiting.some(w => w.id === a.id)) invoke("forget", { tokens: [a.token] });
-    else waiting.push(Object.assign(a, { outside }));
+    else if (waiting.some(w => w.id === a.id)) { if (!a.choose) invoke("forget", { tokens: [a.token] }); }
+    else waiting.push(Object.assign(a, { outside: outside || !!a.choose }));
   }
   if (waiting.length && !looking && !document.body.classList.contains("first")) lookAt(waiting.splice(0));
 }
+/** Ones in the list that wait until their files are seen: a magnet link whose files are known
+ *  now, a torrent from the watched folder. Each is shown once by itself; Start shows it again. */
+const offered = new Set(), choosing = new Set();
+async function offerChoice(...ids) {
+  ids = ids.filter(id => !choosing.has(id));
+  ids.forEach(id => { choosing.add(id); offered.add(id); });
+  // All that came together in one window.
+  const all = await Promise.all(ids.map(id => invoke("files_to_choose", { id }).catch(e => { choosing.delete(id); toast("bad", `${rows.get(id)?.name || "A torrent"}: ${e}`); })));
+  looked(all.filter(Boolean));
+}
+/** Not chosen: out of the list again. Nothing of it was downloaded. */
+const unchosen = all => { const ids = all.filter(f => f.choose).map(f => f.choose); if (ids.length) invoke("remove", { ids, files: false }).then(news).catch(bad); };
 function lookAt(found) {
   looking = true;
   let taken = false;
   const done = () => {
     looking = false;
-    if (!taken) invoke("forget", { tokens: found.map(f => f.token) }).catch(() => {});
+    found.forEach(f => choosing.delete(f.choose));
+    const tokens = found.filter(f => !f.choose).map(f => f.token);
+    if (!taken && tokens.length) invoke("forget", { tokens }).catch(() => {});
     if (waiting.length) lookAt(waiting.splice(0));
   };
   const how = { wide: true, outside: found.some(f => f.outside), onclose: done };
-  const later = h("input", { type: "checkbox" }), inOrder = h("input", { type: "checkbox" });
+  const later = h("input", { type: "checkbox", checked: found.every(f => f.later) }), inOrder = h("input", { type: "checkbox" });
   const add = async (close, which) => {
     taken = true;
     close();
-    const rest = found.filter(f => !which.includes(f)).map(f => f.token);
-    if (rest.length) invoke("forget", { tokens: rest }).catch(() => {});
+    const rest = found.filter(f => !which.includes(f));
+    const tokens = rest.filter(f => !f.choose).map(f => f.token);
+    if (tokens.length) invoke("forget", { tokens }).catch(() => {});
+    unchosen(rest);
     await several(which, async f => {
       const prio = f.files.every(x => x[3] > 0) ? [] : prios(f.files);
-      try { await invoke("add", { what: { token: f.token, paused: later.checked, in_order: inOrder.checked, prio } }); Scene.drop(); } catch (e) { toast("bad", `${f.name}: ${e}`); }
+      try {
+        if (f.choose) await invoke("chosen", { id: f.choose, paused: later.checked, inOrder: inOrder.checked, prio });
+        else await invoke("add", { what: { token: f.token, paused: later.checked, in_order: inOrder.checked, prio } });
+        Scene.drop();
+      } catch (e) { toast("bad", `${f.name}: ${e}`); }
     });
     news();
   };
+  // Cancel takes the waiting ones out; Escape only closes, and they keep waiting.
+  const cancel = close => { unchosen(found); close(); };
+  const known = found.some(f => f.choose) && h("p", {}, found.length === 1 ? "Its list of files has arrived. Nothing has been downloaded yet: choose what you want." : "Their lists of files have arrived. Nothing has been downloaded yet: choose what you want.");
   const extras = h("div.inside", {}, h("label.check", {}, later, "Add it paused"), h("label.check", {}, inOrder, "Download in order, from start to end"));
   const warn = n => n > 0 && h("div.alert", {}, n === 1 ? "One file in here can harm your PC if you open it. It's marked below." : `${n} files in here can harm your PC if you open them. They're marked below.`);
   if (found.length === 1) {
@@ -526,10 +556,10 @@ function lookAt(found) {
     box(close => {
       go.addEventListener("click", () => add(close, [f]));
       return [
-        h("h2", {}, f.name), warn(f.files.filter(x => x[5]).length),
+        h("h2", {}, f.name), known, warn(f.files.filter(x => x[5]).length),
         f.files.length >= 20000 && h("div.alert", {}, "Only the first 20,000 files are shown. The others are downloaded too."),
         f.files.length > 1 && h("label.allfiles", {}, every, "All files"), files.e, extras,
-        h("footer", {}, sum, h("button.plain", { onclick: close }, "Cancel"), go),
+        h("footer", {}, sum, h("button.plain", { onclick: () => cancel(close) }, "Cancel"), go),
       ];
     }, how);
     refresh();
@@ -551,7 +581,7 @@ function lookAt(found) {
   extras.firstChild.lastChild.data = "Add them paused";
   box(close => {
     go.addEventListener("click", () => add(close, found.filter((_, i) => asFiles[i][3] > 0)));
-    return [h("h2", {}, `Add ${found.length} torrents`), files.e, extras, h("footer", {}, sum, h("button.plain", { onclick: close }, "Cancel"), go)];
+    return [h("h2", {}, `Add ${found.length} torrents`), known, files.e, extras, h("footer", {}, sum, h("button.plain", { onclick: () => cancel(close) }, "Cancel"), go)];
   }, how);
   refresh();
 }
@@ -587,7 +617,7 @@ function magnet(given = "", outside = false) {
     });
     link.addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); go.click(); } });
     return [
-      h("h2", {}, "Add a magnet link"), h("p", {}, "One link per line. What's in it shows up once somebody has answered."),
+      h("h2", {}, "Add a magnet link"), h("p", {}, "One link per line. Once its list of files arrives, you choose what to download. Nothing is downloaded before that."),
       h("div.inside", {}, link, wrong, h("label.check", {}, later, "Add it paused")),
       h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Cancel"), go),
     ];
@@ -664,15 +694,15 @@ function buildAbout() {
     dl, h("div.set", { style: "margin-top:14px" }, h("span", {}, "Download in order", h("small", {}, "From start to end. Handy for watching early, a bit slower.")), inOrder));
   sideParts.about = { v, go, inOrder };
 }
-const STATES = { error: "Problem", paused: "Paused", queued: "Waiting its turn", checking: "Checking files", moving: "Moving its files", asking: "Asking what's in it", downloading: "Downloading", sharing: "Sharing", done: "Finished" };
+const STATES = { error: "Problem", paused: "Paused", choose: "Waits for your choice", queued: "Waiting its turn", checking: "Checking files", moving: "Moving its files", asking: "Asking what's in it", downloading: "Downloading", sharing: "Sharing", done: "Finished" };
 function sideNow() {
   const r = rows.get(sideId);
   if (!r || !sideParts) return;
   text(sideParts.name, r.name);
   const a = sideParts.about;
   if (!a) return;
-  const off = ["paused", "done", "error"].includes(r.state);
-  text(a.go, r.state === "moving" ? "Stop moving" : off ? "Start" : "Pause");
+  const off = isOff(r);
+  text(a.go, r.state === "moving" ? "Stop moving" : r.state === "choose" ? "Choose its files" : off ? "Start" : "Pause");
   a.inOrder.setAttribute("aria-checked", r.inOrder);
   text(a.v.state, r.state === "error" && r.error ? r.error : STATES[r.state] || "");
   text(a.v.done, r.hasFiles ? `${bytes(r.done)} of ${bytes(r.size)}` : "Not known yet");
@@ -790,6 +820,8 @@ async function news() {
     const listChanged = n.fresh || n.rows.length || n.gone.length;
     firstNews = false;
     if (listChanged) { drawMenu(); if (place === "list") arrange(); side(); }
+    const toChoose = [...rows.values()].filter(r => r.state === "choose" && !offered.has(r.id)).slice(0, 50);
+    if (toChoose.length) offerChoice(...toChoose.map(r => r.id));
     top_();
   } catch (e) { pageError(e); }
   asking = false;

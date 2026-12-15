@@ -14,6 +14,8 @@
   };
   let all = Array.from({ length: n }, (_, i) => row(i)), rev = 0, first = ask.has("first"), gone = [], notices = [];
   if (ask.get("light") === "no-vpn") for (const r of all) r[5] = r[8] = r[9] = 0; // nobody there, nothing flows
+  // ?choose: a magnet link whose files arrived, ?choose=2 two of them: they wait for a choice.
+  if (ask.has("choose")) all.slice(0, Number(ask.get("choose") || 1)).forEach(r => { r[2] = "choose"; r[4] = r[5] = r[8] = r[9] = r[10] = 0; r[17] = true; });
   const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, history: true, on_close: 0, watch: { on: false, folder: "" }, watch_start: true };
   const files = k => Array.from({ length: k }, (_, i) => [i, (i % 9 + 1) * 3.1e7, (i % 9 + 1) * 1.1e7, i % 6 === 4 ? 0 : 4, i === 1 ? "Extras\\Trailer.mp4.exe" : `Season 1\\Episode ${i + 1}.mkv`, i === 1 ? "a program dressed up as something else" : null]);
   const hourNow = Math.floor(Date.now() / 3600e3), traffic = [];
@@ -47,6 +49,8 @@
     label: ({ ids, label, on }) => { for (const r of all) if (ids.includes(r[0])) { r[18] = r[18].filter(l => l !== label); if (on) r[18] = [...r[18], label].sort(); } rev = 0; },
     stats: () => ({ vpns: ["ProtonVPN", "Work VPN"], traffic, before: ask.has("before") ? [38.4e12, 171.25e12, 1] : [0, 0, 0] }), history: () => past, add_again: ({ id }) => { past.find(p => p[0] === id)[7] = 0; },
     forget_history: ({ ids }) => { past = past.filter(p => ids.length ? !ids.includes(p[0]) : p[7] === 0); }, forget_stats: () => { traffic.length = 0; },
+    files_to_choose: ({ id }) => { const r = all.find(r => r[0] === id); return { choose: id, id, name: r[1], size: r[11], private: false, later: false, files: files(id.endsWith("0") ? 24 : 3) }; },
+    chosen: ({ id, paused }) => { const r = all.find(r => r[0] === id); r[2] = paused ? "paused" : "downloading"; rev = 0; },
     forget() {}, show() {}, backdrop() {}, show_files() {}, priorities() {},
     act: ({ ids, what }) => { for (const r of all) if (ids.includes(r[0])) { if (what === "pause") { r[2] = "paused"; r[8] = r[9] = 0; } if (what === "resume") { r[2] = "downloading"; r[8] = 2e6; r[5] = 9; } } },
     // Moving takes a few seconds here.

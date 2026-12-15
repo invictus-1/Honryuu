@@ -176,6 +176,11 @@ impl TorrentInfo {
         self.stuck || self.gone
     }
 
+    /// Its files are known and the user hasn't chosen yet: nothing may be fetched.
+    fn waits_for_choice(&self) -> bool {
+        self.prefs.choose > 0 && is_torrent(&self.file)
+    }
+
     /// New, and stopped before it wrote anything (store::LOOK).
     fn waits_for_a_look(&self) -> bool {
         self.prefs.look && self.seen && !self.again && self.n[at::META] == 1 && self.n[at::PAUSED] == 1 && matches!(self.n[at::STATE], 3..=5)
@@ -191,6 +196,9 @@ impl TorrentInfo {
         }
         if !self.seen || self.again {
             return "checking";
+        }
+        if self.waits_for_choice() && n[at::ERROR] == 0 && self.error.is_empty() {
+            return "choose";
         }
         if self.prefs.paused && n[at::ERROR] == 0 {
             return if self.complete() { "done" } else { "paused" };
@@ -1153,14 +1161,46 @@ impl Supervisor {
                 self.inspecting.insert(self.token, reply);
                 self.send(ToWorker::Inspect { token: self.token, torrent });
             }
-            Command::Add { source, paused, in_order, prio, reply } => {
+            Command::Add { source, paused, in_order, prio, choose, reply } => {
                 let file = self.torrents_dir().join(rand::name());
                 let (file, bytes) = match source {
                     Source::Torrent(b) => (file.with_extension("torrent"), b),
                     Source::Magnet(m) => (file.with_extension("magnet"), m.into_bytes()),
                 };
-                let prefs = Prefs { added: crate::unix_now(), folder: self.cfg.download_dir.clone(), paused, in_order, prio, look: true, ..Prefs::default() };
+                let mut prefs = Prefs { added: crate::unix_now(), folder: self.cfg.download_dir.clone(), paused, in_order, prio, look: true, ..Prefs::default() };
+                if choose && is_torrent(&file) {
+                    wait_for_choice(&mut prefs, &bytes);
+                }
                 self.take_in(&file, &bytes, &prefs, &[], reply);
+            }
+            Command::Choosing { id, reply } => {
+                let r = match self.torrents.get(&id) {
+                    Some(t) if t.waits_for_choice() => fs::read(&t.file).map(|b| (b, t.prefs.choose == 2)).map_err(|_| "Its list of files can't be read right now. Try again in a moment.".to_string()),
+                    Some(_) => Err("It doesn't wait for a choice any more.".into()),
+                    None => Err("It isn't in your list any more.".into()),
+                };
+                let _ = reply.send(r);
+            }
+            Command::Chosen { id, paused, in_order, prio } => {
+                let Some(t) = self.torrents.get_mut(&id).filter(|t| t.waits_for_choice()) else { return };
+                let n = fs::read(&t.file).ok().and_then(|b| moving::files_of(&b)).map_or(0, |f| f.len());
+                // Files that weren't shown (over 20,000) download too, as when a .torrent is added.
+                let mut prio: Vec<u8> = prio.iter().take(n).map(|p| *p.min(&7)).collect();
+                if !prio.is_empty() {
+                    prio.resize(n, 4);
+                }
+                // Everything: what libtorrent gets says so file by file.
+                let all = if prio.is_empty() { vec![4; n] } else { prio.clone() };
+                (t.prefs.choose, t.prefs.prio, t.prefs.in_order, t.prefs.paused, t.prefs.forced) = (0, prio, in_order, paused, false);
+                if !t.prefs.save(&t.file) {
+                    tell(Problem::ProgressSave, Detail::None);
+                }
+                self.changed.insert(id.clone());
+                // First the files, then it may start.
+                self.send(ToWorker::Priorities { id: id.clone(), prio: all });
+                let arg = { let t = &self.torrents[&id]; t.prefs.flags() | (t.held() || t.waits_for_a_look()) as u32 };
+                self.tell_past();
+                self.send(ToWorker::Command { id, what: "flags".into(), arg });
             }
             Command::Bring { torrent, magnet, resume, names, prefs, reply } => {
                 let file = self.torrents_dir().join(rand::name());
@@ -1303,6 +1343,11 @@ impl Supervisor {
         let Some(t) = self.torrents.get_mut(id) else { return };
         if t.stuck {
             self.notice("bad", CUT_OFF.into());
+            return;
+        }
+        if t.waits_for_choice() && matches!(act, Act::Resume | Act::Force | Act::Recheck) {
+            let text = format!("“{}” waits until you've seen its files and chosen which ones to download.", t.name);
+            self.notice("info", text);
             return;
         }
         if t.gone && !self.come_back(id, act) {
@@ -1984,7 +2029,8 @@ impl Supervisor {
             // Only torrents we gave it ourselves, here and below.
             "finished" => {
                 // A magnet link only gets its list of files, and is "finished" then.
-                if self.torrents.get(f[0]).is_none_or(|t| t.again || !is_torrent(&t.file)) {
+                // One that waits for a choice wants nothing yet, so it has everything it wants.
+                if self.torrents.get(f[0]).is_none_or(|t| t.again || !is_torrent(&t.file) || t.waits_for_choice()) {
                     return;
                 }
                 self.worker_log(format!("torrent: {} finished", short(f[0])));
@@ -2057,12 +2103,17 @@ impl Supervisor {
             "torrent_file" => {
                 // A magnet link knows its files now. From here on it's a .torrent and gets
                 // added like one: only then does it write anything.
+                // It stops there and waits for the user to see its files and choose (`Chosen`).
                 if let (Some(t), Some(b)) = (self.torrents.get_mut(f[0]), blob) {
                     let new = t.file.with_extension("torrent");
                     if new == t.file {
                         return;
                     }
-                    if b.len() <= 32 * 1024 * 1024 && store::write_whole(&new, &b) {
+                    let mut prefs = t.prefs.clone();
+                    wait_for_choice(&mut prefs, &b);
+                    // Its choice is written down before it's a .torrent: never one that runs by itself.
+                    if b.len() <= 32 * 1024 * 1024 && prefs.save(&t.file) && store::write_whole(&new, &b) {
+                        t.prefs = prefs;
                         let _ = fs::remove_file(&t.file);
                         self.added_files.remove(&t.file);
                         self.added_files.insert(new.clone());
@@ -2938,6 +2989,16 @@ impl Supervisor {
     }
 }
 
+/// Paused, and every file left out, until the user has chosen (`Command::Chosen`).
+/// After that it starts, or stays paused if it was meant to.
+fn wait_for_choice(prefs: &mut Prefs, torrent: &[u8]) {
+    if prefs.choose == 0 {
+        prefs.choose = if prefs.paused { 2 } else { 1 };
+    }
+    let n = moving::files_of(torrent).map_or(0, |f| f.len());
+    (prefs.paused, prefs.forced, prefs.prio) = (true, false, vec![0; n]);
+}
+
 fn is_torrent(file: &Path) -> bool {
     file.extension().is_some_and(|x| x == "torrent")
 }
@@ -3383,6 +3444,58 @@ mod attack {
         assert_eq!(s.torrents.keys().collect::<Vec<_>>(), [&new]);
         let t = &s.torrents[&new];
         assert!(!t.again && t.prefs.paused && !t.prefs.look && t.file == file.with_extension("torrent"));
+    }
+
+    /// Nothing of a magnet link is fetched before the user has seen its files and chosen.
+    #[test]
+    fn a_magnet_link_waits_for_a_choice() {
+        let mut s = victim();
+        let (old, new) = ("d".repeat(40), "e".repeat(40));
+        fs::create_dir_all(s.torrents_dir()).unwrap();
+        let file = s.torrents_dir().join("m.magnet");
+        fs::write(&file, "magnet:?xt=urn:btih:d").unwrap();
+        assert!(Prefs { added: 5, ..Prefs::default() }.save(&file));
+        s.add_file(file.clone(), None).unwrap();
+        s.handle(FromWorker::Added(s.token, old.clone()));
+        let ev = |kind: &str, id: &str, blob: Option<&[u8]>| FromWorker::Event { kind: kind.into(), text: id.into(), blob: blob.map(<[u8]>::to_vec) };
+        s.handle(ev("metadata", &old, None));
+        s.handle(ev("torrent_file", &old, Some(TWO_FILES.as_bytes())));
+        // Written down before it's a .torrent, and it's added again like this.
+        let torrent = file.with_extension("torrent");
+        let p = Prefs::load(&torrent).unwrap();
+        assert!(p.paused && !p.forced && p.prio == [0, 0] && p.choose == 1, "{p:?}");
+        s.handle(ev("removed", &old, None));
+        s.handle(FromWorker::Added(s.token, new.clone()));
+        s.handle(ev("torrent", &new, Some(b"")));
+        s.torrents.get_mut(&new).unwrap().seen = true;
+        assert_eq!(s.torrents[&new].state(), "choose");
+        // Nothing wanted means everything wanted is there: that isn't "finished".
+        s.handle(ev("finished", &new, None));
+        assert_eq!(s.torrents[&new].prefs.finished, 0);
+        // Starting it some other way doesn't get past the choice.
+        for act in [Act::Resume, Act::Force, Act::Recheck] {
+            s.command(Command::Act { ids: vec![new.clone()], act });
+            assert!(s.torrents[&new].prefs.paused && s.torrents[&new].prefs.prio == [0, 0]);
+        }
+        let (tx, rx) = mpsc::channel();
+        s.command(Command::Choosing { id: new.clone(), reply: tx });
+        assert_eq!(rx.recv().unwrap().unwrap(), (TWO_FILES.as_bytes().to_vec(), false));
+        s.command(Command::Chosen { id: new.clone(), paused: false, in_order: true, prio: vec![4] });
+        let p = Prefs::load(&torrent).unwrap();
+        assert!(!p.paused && p.in_order && p.prio == [4, 4] && p.choose == 0, "{p:?}");
+        assert_ne!(s.torrents[&new].state(), "choose");
+        // Once is enough.
+        let (tx, rx) = mpsc::channel();
+        s.command(Command::Choosing { id: new.clone(), reply: tx });
+        assert!(rx.recv().unwrap().is_err());
+    }
+
+    /// A torrent from the watched folder waits too, and so does its wish to stay paused.
+    #[test]
+    fn a_watched_one_waits_for_a_choice() {
+        let mut p = Prefs { paused: true, ..Prefs::default() };
+        wait_for_choice(&mut p, TWO_FILES.as_bytes());
+        assert!(p.paused && p.choose == 2 && p.prio == [0, 0]);
     }
 
     #[test]
