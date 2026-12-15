@@ -582,4 +582,15 @@ mod tests {
         let words = former_owner(Path::new("D:\\Old"));
         assert!(words.contains("D:\\Old") && words.contains("never does that by itself"));
     }
+
+    /// Only in Windows Sandbox: notes/setup-tools/round.sh makes a folder whose owner account was
+    /// deleted afterwards, and names it in HONRYUU_GONE.
+    #[test]
+    #[ignore]
+    fn a_folder_of_a_gone_account_is_explained() {
+        let p = std::path::PathBuf::from(std::env::var_os("HONRYUU_GONE").expect("only in the sandbox"));
+        assert!(owner_unknown(&p));
+        let e = grant(&p, &ContainerSid::known().unwrap(), Access::Modify).unwrap_err();
+        assert!(e.contains("never does that by itself"), "{e}");
+    }
 }
