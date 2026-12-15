@@ -749,9 +749,11 @@ impl Supervisor {
             "in_enc_policy={enc}\n\
              out_enc_policy={enc}\n\
              download_rate_limit={}\n\
-             upload_rate_limit={}\n{}",
+             upload_rate_limit={}\n\
+             honryuu_pex={}\n{}",
             bytes(down),
             bytes(up),
+            u8::from(c.pex),
             queue(c, self.past),
         )
     }

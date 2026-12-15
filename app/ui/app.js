@@ -1029,6 +1029,7 @@ async function settings() {
       set("Keep a history", "Every torrent you add is remembered, encrypted, until you clear it.", flip(c, "history")),
       h("h3", {}, "Finding people"),
       set("Without trackers too", "People find each other directly (DHT). Private torrents never use it.", flip(c, "dht")),
+      set("Ask the people you're connected to", "They tell you about others who share the same torrent (peer exchange). Private torrents never use it.", flip(c, "pex")),
       set("Encrypted connections only", "Fewer people to connect to.", flip(c, "require_encryption")),
       set("Get a port from the VPN by itself", "Works with Proton. With it, others can reach you.", flip(c, "natpmp", see)), port,
       h("h3", {}, "When something goes wrong"),

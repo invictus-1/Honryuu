@@ -44,6 +44,8 @@ struct hr_session {
 	// leads to can turn out to have a second hash, and then get_best() changes.
 	// A handle stays a good key after its torrent is gone.
 	std::map<lt::torrent_handle, std::string> ids;
+	// Peer exchange: people a torrent's others know about. libtorrent never uses it for private torrents.
+	bool pex = true;
 	explicit hr_session(lt::session_params&& p) : ses(std::move(p)) {}
 };
 
@@ -166,8 +168,10 @@ char const* sock_name(lt::socket_type_t t)
 
 // Parses "name=value" lines into a settings pack. Unknown names are an error,
 // so a typo can never silently leave a safety setting at its default.
-bool parse_settings(char const* text, lt::settings_pack& pack, std::string& err)
+// "honryuu_pex" is ours, not libtorrent's: -1 in `pex` if it isn't there.
+bool parse_settings(char const* text, lt::settings_pack& pack, std::string& err, int& pex)
 {
+	pex = -1;
 	std::istringstream in(text ? text : "");
 	std::string line;
 	while (std::getline(in, line)) {
@@ -177,6 +181,11 @@ bool parse_settings(char const* text, lt::settings_pack& pack, std::string& err)
 		if (eq == std::string::npos) { err = "bad setting line: " + line; return false; }
 		std::string name = line.substr(0, eq);
 		std::string value = line.substr(eq + 1);
+		if (name == "honryuu_pex") {
+			if (value != "0" && value != "1") { err = "bad true/false for " + name; return false; }
+			pex = value == "1";
+			continue;
+		}
 		int const idx = lt::setting_by_name(name);
 		if (idx < 0) { err = "unknown setting: " + name; return false; }
 		switch (idx & lt::settings_pack::type_mask) {
@@ -390,9 +399,12 @@ hr_session* hr_session_new(const char* settings, char* err, size_t errlen)
 	try {
 		lt::settings_pack pack;
 		std::string e;
-		if (!parse_settings(settings, pack, e)) { set_err(err, errlen, e); return nullptr; }
+		int pex;
+		if (!parse_settings(settings, pack, e, pex)) { set_err(err, errlen, e); return nullptr; }
 		lt::session_params params(std::move(pack));
-		return new hr_session(std::move(params));
+		auto* s = new hr_session(std::move(params));
+		if (pex >= 0) s->pex = pex == 1;
+		return s;
 	}
 	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
 	catch (...) { set_err(err, errlen, "unknown error"); }
@@ -404,8 +416,16 @@ int hr_apply_settings(hr_session* s, const char* settings, char* err, size_t err
 	try {
 		lt::settings_pack pack;
 		std::string e;
-		if (!parse_settings(settings, pack, e)) { set_err(err, errlen, e); return -1; }
+		int pex;
+		if (!parse_settings(settings, pack, e, pex)) { set_err(err, errlen, e); return -1; }
 		s->ses.apply_settings(std::move(pack));
+		if (pex >= 0 && s->pex != (pex == 1)) {
+			s->pex = pex == 1;
+			for (auto const& h : s->ses.get_torrents()) {
+				if (s->pex) h.unset_flags(lt::torrent_flags::disable_pex);
+				else h.set_flags(lt::torrent_flags::disable_pex);
+			}
+		}
 		return 0;
 	}
 	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
@@ -465,8 +485,9 @@ int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
 			}
 		}
 		p.save_path = save_path;
-		p.flags &= ~our_flags;
+		p.flags &= ~(our_flags | lt::torrent_flags::disable_pex);
 		p.flags |= lt::torrent_flags::duplicate_is_error | flags_of(flags);
+		if (!s->pex) p.flags |= lt::torrent_flags::disable_pex;
 		if (flags & HR_LOOK) p.flags |= lt::torrent_flags::stop_when_ready;
 		if (prio != nullptr) {
 			p.file_priorities.clear();
@@ -511,6 +532,7 @@ int hr_add_magnet(hr_session* s, const char* uri, const char* save_path, unsigne
 		p.save_path = save_path;
 		p.flags &= ~our_flags;
 		p.flags |= lt::torrent_flags::duplicate_is_error | lt::torrent_flags::default_dont_download | flags_of(flags);
+		if (!s->pex) p.flags |= lt::torrent_flags::disable_pex;
 		lt::torrent_handle h = s->ses.add_torrent(std::move(p), ec);
 		if (ec) { set_err(err, errlen, ec.message()); return -1; }
 		remember(s, h, id_out);

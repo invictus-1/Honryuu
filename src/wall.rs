@@ -310,8 +310,19 @@ pub fn make_torrent(path: &str, piece_size: i32) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Pace;
+    use super::{Pace, Session};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn peer_exchange_is_a_setting_of_ours() {
+        let quiet = "listen_interfaces=\nenable_dht=false\nenable_lsd=false\nenable_upnp=false\nenable_natpmp=false\n";
+        let s = Session::new(&format!("{quiet}honryuu_pex=0\n")).unwrap();
+        s.apply("honryuu_pex=1\n").unwrap();
+        s.apply("honryuu_pex=0\ndownload_rate_limit=0\n").unwrap();
+        // Anything else is refused, like a misspelt setting.
+        assert!(s.apply("honryuu_pex=maybe\n").is_err());
+        assert!(s.apply("honryuu_pexx=0\n").is_err());
+    }
 
     #[test]
     fn names_are_asked_at_a_polite_pace() {

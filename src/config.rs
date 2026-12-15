@@ -28,6 +28,8 @@ pub struct Config {
     /// Off: they're added paused.
     pub watch_start: bool,
     pub dht: bool,
+    /// Peer exchange: learning people from the ones already connected. Never for private torrents.
+    pub pex: bool,
     /// Encrypted connections only (fewer people to connect to).
     pub require_encryption: bool,
     /// Speed limits in kB/s, 0 = none.
@@ -68,6 +70,7 @@ impl Default for Config {
             watch_dir: PathBuf::new(),
             watch_start: true,
             dht: true,
+            pex: true,
             require_encryption: false,
             down_limit: 0,
             up_limit: 0,
@@ -168,6 +171,7 @@ impl Config {
                 "watch_dir" => c.watch_dir = PathBuf::from(v),
                 "watch_start" => flag(&mut c.watch_start),
                 "dht" => flag(&mut c.dht),
+                "pex" => flag(&mut c.pex),
                 "slow_on" => flag(&mut c.slow_on),
                 "slow_plan" => flag(&mut c.slow_plan),
                 _ => {
@@ -208,7 +212,7 @@ impl Config {
             self.dht,
             self.require_encryption
         );
-        text.push_str(&format!("slow_on={}\nslow_plan={}\nhistory={}\n", self.slow_on, self.slow_plan, self.history));
+        text.push_str(&format!("slow_on={}\nslow_plan={}\nhistory={}\npex={}\n", self.slow_on, self.slow_plan, self.history, self.pex));
         text.push_str(&format!("watch={}\nwatch_dir={}\nwatch_start={}\n", self.watch, self.watch_dir.display(), self.watch_start));
         let mut me = self.clone();
         for k in NUMBERS {
@@ -264,7 +268,7 @@ mod tests {
         // Written by a newer one.
         let c = load(&format!("{good}something_new=1\nno name\nhistory=false\ndown_limit=300\nactive_seeds=7\n")).unwrap();
         assert!(!c.history && c.down_limit == 300 && c.active_seeds == 7 && c.vpn.guid == "{x}");
-        let names = ["vpn_type", "require_vpn", "require_encryption", "natpmp", "natpmp_gateway", "manual_port", "history", "watch", "watch_start", "dht", "slow_on", "slow_plan"];
+        let names = ["vpn_type", "require_vpn", "require_encryption", "natpmp", "natpmp_gateway", "manual_port", "history", "watch", "watch_start", "dht", "pex", "slow_on", "slow_plan"];
         for bad in ["", "maybe", "-1", "99999999999"] {
             let odd: String = names.iter().chain(&NUMBERS).map(|k| format!("{k}={bad}\n")).collect();
             let mut c = load(&format!("{good}{odd}")).unwrap();
@@ -272,6 +276,7 @@ mod tests {
             let mut d = Config::default();
             assert!(NUMBERS.iter().all(|k| *c.number(k).unwrap() == *d.number(k).unwrap()), "{bad}");
             assert_eq!((c.natpmp, c.natpmp_gateway, c.manual_port, c.history, c.watch, c.watch_start, c.dht, c.slow_on, c.slow_plan), (d.natpmp, None, 0, d.history, d.watch, d.watch_start, d.dht, d.slow_on, d.slow_plan), "{bad}");
+            assert_eq!(c.pex, d.pex, "{bad}");
         }
         for missing in ["", "vpn_guid={x}\n", "download_dir=D:\\x\n", "vpn_guid=\ndownload_dir=D:\\x\n"] {
             assert!(load(missing).is_err(), "{missing}");

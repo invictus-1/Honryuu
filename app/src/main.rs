@@ -742,7 +742,7 @@ fn settings(app: State<App>) -> Res<Value> {
     let mut c = app.config().ok_or("No settings yet.")?;
     let mut v = json!({
         "vpn": c.vpn.guid, "vpn_name": c.vpn.friendly_name, "folder": c.download_dir.to_string_lossy(),
-        "dht": c.dht, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
+        "dht": c.dht, "pex": c.pex, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
         "require_vpn": c.require_vpn, "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start,
     });
     for k in NUMBERS {
@@ -759,6 +759,7 @@ fn set(app: State<App>, name: String, value: Value) -> Res<()> {
     let flag = || value.as_bool().ok_or("yes or no".to_string());
     match name.as_str() {
         "dht" => c.dht = flag()?,
+        "pex" => c.pex = flag()?,
         "require_encryption" => c.require_encryption = flag()?,
         "slow_on" => c.slow_on = flag()?,
         "slow_plan" => c.slow_plan = flag()?,
