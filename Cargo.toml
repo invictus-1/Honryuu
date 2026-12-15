@@ -1,6 +1,6 @@
 [package]
 name = "honryuu"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Honryuu 奔流, the 生活 Suite's torrent app: the download part"
