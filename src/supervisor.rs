@@ -593,6 +593,8 @@ pub struct Supervisor {
     /// What the window was last shown of the feeds.
     feeds_shown: (u64, &'static str),
     feeds_rev: u64,
+    /// The box knows the VPN's name server and address: only then can it read feeds.
+    names_told: bool,
 }
 
 /// What a reading by the box was for.
@@ -707,6 +709,7 @@ impl Supervisor {
             feed_adds: Vec::new(),
             feeds_shown: (0, ""),
             feeds_rev: 0,
+            names_told: false,
         })
     }
 
@@ -859,6 +862,7 @@ impl Supervisor {
         self.not_removed(&asks);
         self.fetches.clear();
         self.feeds.forget_busy();
+        self.names_told = false;
     }
 
     fn start_worker(&mut self) -> Result<(), String> {
@@ -2004,7 +2008,7 @@ impl Supervisor {
     fn feeds_vpn(&self) -> &'static str {
         if !self.cfg.require_vpn {
             "unguarded"
-        } else if self.vpn.is_some() && self.worker.is_some() && self.state != State::NoVpn {
+        } else if self.vpn.is_some() && self.worker.is_some() && self.state != State::NoVpn && self.names_told {
             "up"
         } else {
             "no-vpn"
@@ -2482,6 +2486,7 @@ impl Supervisor {
         }
         self.send(ToWorker::SaveResume { only_if_needed: true });
         self.send(ToWorker::Names(None));
+        self.names_told = false;
         self.send(ToWorker::Pause);
         let s = self.settings(false);
         self.send(ToWorker::Settings(s));
@@ -2585,6 +2590,7 @@ impl Supervisor {
         self.listen_utp = None;
         self.listen_failed = false;
         let names = self.vpn.as_ref().map(|a| (self.name_server(a), a.ipv4[0], a.if_index));
+        self.names_told = names.is_some();
         self.send(ToWorker::Names(names));
         let s = self.settings(true);
         self.send(ToWorker::Settings(s));
