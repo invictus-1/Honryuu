@@ -9,6 +9,10 @@ pub mod blocklist;
 pub mod config;
 pub mod crypto;
 pub mod dns;
+pub mod feeds;
+pub mod feedxml;
+#[cfg(feature = "engine")]
+pub mod fetch;
 pub mod hex;
 pub mod log;
 pub mod making;
@@ -27,6 +31,8 @@ pub mod sockets;
 pub mod startup;
 pub mod store;
 pub mod supervisor;
+#[cfg(feature = "engine")]
+pub mod tls;
 pub mod view;
 pub mod watch;
 #[cfg(feature = "engine")]

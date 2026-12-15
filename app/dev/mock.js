@@ -45,12 +45,45 @@
     { when: "2026-12-12 16:40", version: "0.1.0", place: "While downloading or sharing", what: "The download part stopped by itself.", fix: "Honryuu starts it again. If it keeps happening, copy the report and send it to whoever helps you with Honryuu.", code: 13, detail: "Windows error -1073740791", spot: "supervisor.rs 1520", times: 1 },
     { when: "2026-12-11 09:05", version: "0.1.0", place: "Saving a download", what: "A file couldn't be read or written.", fix: "Check that the disk isn't full and that no other program is using the file.", code: 41, detail: "", spot: "supervisor.rs 1210", times: 3 },
   ], report: "Honryuu 0.1.0, Windows 10.0.26300\n\n2026-12-12 16:40  Honryuu 0.1.0\nWhile downloading or sharing: The download part stopped by itself.\ncode 13, Windows error -1073740791, supervisor.rs 1520\n\n2026-12-11 09:05  Honryuu 0.1.0\nSaving a download: A file couldn't be read or written.\ncode 41, supervisor.rs 1210, 3 times\n" };
+  // Feeds: ?feeds=off switched off, ?feedvpn=no-vpn or unguarded. Titles as the download part lets them through.
+  const ugly = ["<script>alert('x')</script> Field Recordings", "Sintel ?gpj.exe? (a hidden sign, as it arrives)", "A_very_long_title.that.goes.on.and.on.without.any.spaces.so.that.it.has.to.be.cut.somewhere.2026.1080p.WEB", "水の音 Field Recordings Vol. 4", "Big Buck Bunny 2008 1080p <b>bold</b> &amp; more"];
+  const entry = i => [ugly[i % ugly.length] + (i >= ugly.length ? ` ${i}` : ""), i % 4 === 3 ? 0 : (i % 7 + 1) * 7.3e8, i % 5 === 4 ? 0 : now - i * 3600, ["m", "t", "t", ""][i % 4], i % 3 === 0 ? "https://example.org/details/" + i : ""];
+  const feeds = {
+    rev: 1, running: true, on: ask.get("feeds") !== "off", start: false, minutes: 30, vpn: ask.get("feedvpn") || "up",
+    feeds: [
+      { id: 1, on: true, host: "feeds.example.org", busy: false, ok: now - 420, said: "", entries: Array.from({ length: 24 }, (_, i) => entry(i)) },
+      { id: 2, on: true, host: "tracker.example.net", busy: false, ok: 0, said: "Its site answered too slowly.", entries: [] },
+      { id: 3, on: false, host: "another-site-with-a-rather-long-name.example.com", busy: false, ok: now - 90000, said: "", entries: Array.from({ length: 3 }, (_, i) => entry(i + 30)) },
+    ],
+    rules: [{ id: 1, on: true, name: "Field recordings", must: "field recordings", not: "sample", whole: true, feeds: [1], min: 0, max: 4000, day: 5, doubles: true }, { id: 2, on: false, name: "", must: "1080p", not: "", whole: false, feeds: [], min: 500, max: 0, day: 2, doubles: true }],
+    found: Array.from({ length: ask.has("calm") ? 0 : 3 }, (_, i) => ({ n: i + 1, host: "feeds.example.org", rule: "Field recordings", at: now - i * 600, title: entry(i)[0], size: entry(i)[1], date: entry(i)[2], kind: ["m", "t", "t"][i], state: i === 2 ? "failed" : "waiting", said: i === 2 ? "Its .torrent couldn't be read." : "" })),
+  };
+  let nextFeed = 4, nextRule = 3;
+  const feedsDo = a => {
+    const f = feeds, bump = () => { f.rev++; return null; };
+    switch (a.do) {
+      case "switch": f.on = a.on; return bump();
+      case "start": f.start = a.on; return bump();
+      case "minutes": f.minutes = Math.max(15, a.n); return bump();
+      case "add_feed": { const m = /^https:\/\/([^/:?#@]+)/i.exec(a.url.trim()); if (!m) throw "That feed can't be used: only https addresses."; f.feeds.push({ id: nextFeed++, on: true, host: m[1].toLowerCase(), busy: true, ok: 0, said: "", entries: [] }); return bump(); }
+      case "remove_feed": f.feeds = f.feeds.filter(x => x.id !== a.id); return bump();
+      case "feed_on": f.feeds.find(x => x.id === a.id).on = a.on; return bump();
+      case "read_now": f.feeds.find(x => x.id === a.id).ok = now; return bump();
+      case "save_rule": { const r = { ...a.rule }; if (r.max && r.min > r.max) throw "The smallest size is bigger than the largest."; if (!r.id) { r.id = nextRule++; f.rules.push(r); } else f.rules[f.rules.findIndex(x => x.id === r.id)] = r; return bump(); }
+      case "remove_rule": f.rules = f.rules.filter(x => x.id !== a.id); return bump();
+      case "preview": { const words = a.rule.must.toLowerCase().split(/\s+/).filter(Boolean); return f.feeds.flatMap(x => x.entries.map(e => [x.host, ...e.slice(0, 4)])).filter(e => words.every(w => e[1].toLowerCase().includes(w)) && e[4]); }
+      case "take": { const x = f.found.find(x => x.n === a.n); x.state = "adding"; setTimeout(() => { f.found = f.found.filter(y => y !== x); bump(); }, 1500); return bump(); }
+      case "skip": f.found = f.found.filter(x => x.n !== a.n); return bump();
+      case "clear": f.found = f.found.filter(x => x.state !== "failed"); return bump();
+    }
+    throw "Unknown.";
+  };
   let gateShut = ask.has("locked");
   let steps = { at: 0, all: 1 }, opens = ask.has("chosen"), starts = ask.has("blocked");
   const answers = {
     problem_log: () => log, clear_problems: () => { if (ask.has("stuck")) return false; log.list = []; return true; }, record_problems: ({ on }) => { if (ask.has("stuck")) return false; log.on = on; log.list = []; return true; },
     page_problem: a => { (window.noted ||= []).push(a); },
-    boot: () => ({ ready: !first, crashed: ask.has("crashed") }),
+    boot: () => ({ ready: !first, version: "1.0.0", crashed: ask.has("crashed") }),
     news: ({ since }) => {
       for (const r of all) if (r[2] === "downloading") { r[10] = Math.min(r[11], r[10] + r[8] / 2); r[4] = Math.floor(r[10] / r[11] * 1e6); r[8] *= .95 + Math.random() * .1; if (r[4] >= 1e6) { r[2] = "sharing"; r[8] = 0; r[13] = -1; notices.push(["good", r[1]]); } }
       const g = gone, k = notices;
@@ -97,6 +130,7 @@
     startup_state: () => ({ can: !ask.has("home"), on: starts, blocked: starts && ask.has("blocked") }), startup_set: ({ on }) => { starts = on; }, startup_choose() {}, heard() {}, close_how() {},
     watch_set: ({ on, other }) => (conf.watch = { on, folder: other ? "D:\\Another folder" : conf.watch.folder || "C:\\Users\\me\\Desktop\\New torrents" }),
     settings: () => ({ ...conf }), set: ({ name, value }) => { conf[name] = value; },
+    feeds_state: ({ since }) => since === feeds.rev ? { same: true } : JSON.parse(JSON.stringify(feeds)), feeds_do: ({ ask: a }) => feedsDo(a),
     // ?locked: the window has a password, "open sesame"
     firewall_forget: () => { conf.firewall = "none"; },
     make_pick: async ({ folder }) => folder ? { path: "C:\\Users\\me\\Downloads\\Honryuu\\Holiday photos", name: "Holiday photos", files: 214, bytes: 1_832_000_000 } : { path: "C:\\Users\\me\\Downloads\\Honryuu\\talk.mp4", name: "talk.mp4", files: 1, bytes: 412_000_000 },

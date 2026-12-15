@@ -1259,6 +1259,8 @@ async function settings() {
       labelFolders(c),
       h("h3", {}, "Watched folder"),
       watching(c),
+      h("h3", {}, "Feeds"),
+      feedsRow(),
       h("h3", {}, "Closing and starting"),
       set("Keep running when the window is closed", "It stays as a small icon next to the clock. Click it to open the window, right-click it to close Honryuu completely.", stays),
       s.can && starting(s),

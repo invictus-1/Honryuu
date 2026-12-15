@@ -23,6 +23,7 @@ use crate::rand;
 use crate::blocklist;
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, MOST};
+use crate::feeds::{self, Feeds, Then};
 use crate::log;
 use crate::moving;
 use crate::natpmp::{self, Proto};
@@ -589,6 +590,24 @@ pub struct Supervisor {
     leaving: Leaving,
     /// Every torrent in our folder was given to the worker once.
     scanned: bool,
+    /// Feeds and their rules. The box reads them; everything it says is checked again.
+    feeds: Feeds,
+    /// What the box is reading for us, by token.
+    fetches: HashMap<u32, Fetching>,
+    /// Found ones on their way into the list: which, the answer, and whether they start by themselves.
+    feed_adds: Vec<(u64, Receiver<Result<String, String>>, bool)>,
+    /// What the window was last shown of the feeds.
+    feeds_shown: (u64, &'static str),
+    feeds_rev: u64,
+    /// The box knows the VPN's name server and address: only then can it read feeds.
+    names_told: bool,
+}
+
+/// What a reading by the box was for.
+enum Fetching {
+    Feed(u32),
+    /// A found one's .torrent; whether it may start by itself.
+    Torrent(u64, bool),
 }
 
 struct WakeRecord {
@@ -615,6 +634,7 @@ impl Supervisor {
         let sid = ContainerSid::get()?;
         let now = Instant::now();
         let old = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
+        let feeds = Feeds::open(&home);
         let saved_port = fs::read_to_string(home.join("port.txt")).ok().and_then(|t| t.trim().parse().ok()).filter(|p| *p >= 20_000).unwrap_or(0);
         Ok(Supervisor {
             home,
@@ -691,6 +711,12 @@ impl Supervisor {
             last_failed_try: old,
             leaving: Leaving::default(),
             scanned: false,
+            feeds,
+            fetches: HashMap::new(),
+            feed_adds: Vec::new(),
+            feeds_shown: (0, ""),
+            feeds_rev: 0,
+            names_told: false,
         })
     }
 
@@ -856,6 +882,9 @@ impl Supervisor {
         }
         let asks = std::mem::take(&mut self.asks);
         self.not_removed(&asks);
+        self.fetches.clear();
+        self.feeds.forget_busy();
+        self.names_told = false;
     }
 
     fn start_worker(&mut self) -> Result<(), String> {
@@ -1363,6 +1392,15 @@ impl Supervisor {
                     }
                 }
             }
+            Command::Feeds { ask, reply } => match self.feeds.apply(ask, crate::unix_now()) {
+                Ok((answer, then)) => {
+                    let _ = reply.send(Ok(answer));
+                    self.feeds_then(then);
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
             Command::Settings(c) => {
                 let dht = (self.cfg.dht, c.dht);
                 self.cfg = *c;
@@ -1898,8 +1936,19 @@ impl Supervisor {
             unguarded: !self.cfg.require_vpn,
             problem: String::new(),
         };
+        let vpn = self.feeds_vpn();
+        let feeds = (self.feeds_shown != (self.feeds.rev(), vpn)).then(|| {
+            self.feeds_shown = (self.feeds.rev(), vpn);
+            self.feeds_rev += 1;
+            let mut b = self.feeds.board(true, vpn);
+            b.rev = self.feeds_rev;
+            b
+        });
         let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
         v.light = light;
+        if let Some(b) = feeds {
+            v.feeds = b;
+        }
         for id in std::mem::take(&mut self.changed) {
             if let Some(t) = self.torrents.get(&id) {
                 v.put(&id, t.row());
@@ -2023,8 +2072,140 @@ impl Supervisor {
             FromWorker::Event { kind, text, blob } => self.handle_event(&kind, &text, blob),
             FromWorker::Probe(r) => self.worker_log(format!("box test: {r}")),
             FromWorker::Error(e) => self.worker_log(format!("worker says: {e}")),
+            FromWorker::Fetched(token, r) => self.fetched(token, r),
             FromWorker::Ready(_) | FromWorker::Started => {}
         }
+    }
+
+    // ---------- feeds ----------
+
+    /// "up": feeds are read. "no-vpn": not now. "unguarded": never, because
+    /// "Only download through a VPN" is off and the box would go around it.
+    fn feeds_vpn(&self) -> &'static str {
+        if !self.cfg.require_vpn {
+            "unguarded"
+        } else if self.vpn.is_some() && self.worker.is_some() && self.state != State::NoVpn && self.names_told {
+            "up"
+        } else {
+            "no-vpn"
+        }
+    }
+
+    /// Asks the box to read the feeds that are due, and looks after found ones on their way.
+    fn feeds_tick(&mut self) {
+        if self.feeds_vpn() == "up" && !self.leaving.hurry() {
+            for (id, url) in self.feeds.due(crate::unix_now()) {
+                self.token = self.token.wrapping_add(1);
+                self.fetches.insert(self.token, Fetching::Feed(id));
+                self.send(ToWorker::Fetch { token: self.token, feed: true, url });
+            }
+        }
+        let mut i = 0;
+        while i < self.feed_adds.len() {
+            let r = match self.feed_adds[i].1.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+                Ok(r) => r,
+                // The worker went before it answered. The file is in our folder: it comes with the next one.
+                Err(mpsc::TryRecvError::Disconnected) => Ok(String::new()),
+            };
+            let (n, _, by_itself) = self.feed_adds.swap_remove(i);
+            let title = self.feeds.get(n).map(|f| f.entry.title.clone()).unwrap_or_default();
+            match r {
+                Ok(_) => {
+                    log!("feeds: a found one was added{}", if by_itself { " by itself" } else { "" });
+                    if by_itself {
+                        self.notice("info", format!("From your feeds: “{title}”."));
+                    }
+                    self.feeds.added(n, Ok(()));
+                }
+                Err(e) => {
+                    if by_itself {
+                        self.notice("bad", format!("Your feeds found “{title}”, but it couldn't be added: {e}"));
+                    }
+                    self.feeds.added(n, Err(e));
+                }
+            }
+        }
+    }
+
+    fn feeds_then(&mut self, then: Vec<Then>) {
+        for Then::Add(n, by_itself) in then {
+            self.add_found(n, by_itself);
+        }
+    }
+
+    /// The same way into the list as one added by hand: the limit, the folder,
+    /// and a wait for a look at its files.
+    fn add_found(&mut self, n: u64, by_itself: bool) {
+        let Some(link) = self.feeds.get(n).map(|f| f.entry.link.clone()) else { return };
+        if self.worker.is_none() || self.feeds_vpn() != "up" {
+            self.feeds.back(n);
+            if !by_itself {
+                self.notice("bad", format!("It can't be added without the VPN. {NOT_YET}"));
+            }
+            return;
+        }
+        if link.starts_with("magnet:") {
+            let file = self.torrents_dir().join(rand::name()).with_extension("magnet");
+            // Its files are seen once they're known (torrent_file): then it waits, or starts.
+            let prefs = Prefs { added: crate::unix_now(), folder: self.cfg.download_dir.clone(), look: true, choose: if by_itself { 3 } else { 0 }, ..Prefs::default() };
+            let (tx, rx) = mpsc::channel();
+            self.take_in(&file, link.as_bytes(), &prefs, &[], tx);
+            self.feed_adds.push((n, rx, by_itself));
+        } else {
+            self.token = self.token.wrapping_add(1);
+            self.fetches.insert(self.token, Fetching::Torrent(n, by_itself));
+            self.send(ToWorker::Fetch { token: self.token, feed: false, url: link });
+        }
+    }
+
+    /// What the box read. Never trusted: entries are checked again, a .torrent is read again.
+    fn fetched(&mut self, token: u32, r: Result<Vec<u8>, String>) {
+        let now = crate::unix_now();
+        match self.fetches.remove(&token) {
+            None => {}
+            Some(Fetching::Feed(id)) => {
+                let r = r.map(|b| feeds::decode(&b, now));
+                let read = match &r {
+                    Ok(e) => format!("{} entries", e.len()),
+                    Err(code) => feeds::reason(code),
+                };
+                let torrents = &self.torrents;
+                let (new, then) = self.feeds.read(id, r, now, &|h| torrents.contains_key(h));
+                log!("feeds: feed {id} read: {read}; {new} new found");
+                if new > 0 && then.is_empty() {
+                    let all = self.feeds.waiting();
+                    self.notice("info", if new == 1 { "Your feeds found a new one. It waits for your OK in Settings, under Feeds.".into() } else { format!("Your feeds found {new} new ones ({all} wait). They wait for your OK in Settings, under Feeds.") });
+                }
+                self.feeds_then(then);
+            }
+            Some(Fetching::Torrent(n, by_itself)) => {
+                let b = match r {
+                    Ok(b) if b.len() <= feeds::TORRENT_BYTES as usize && b.first() == Some(&b'd') && moving::files_of(&b).is_some() => b,
+                    Ok(_) => return self.found_failed(n, by_itself, feeds::reason("torrent")),
+                    Err(code) => return self.found_failed(n, by_itself, feeds::reason(&code)),
+                };
+                let file = self.torrents_dir().join(rand::name()).with_extension("torrent");
+                let mut prefs = Prefs { added: now, folder: self.cfg.download_dir.clone(), look: true, choose: if by_itself { 3 } else { 0 }, ..Prefs::default() };
+                if wait_for_choice(&mut prefs, &b) {
+                    self.notice("bad", "Something your feeds found has a file that can run something on your PC. It waits until you've chosen its files.".into());
+                }
+                let (tx, rx) = mpsc::channel();
+                self.take_in(&file, &b, &prefs, &[], tx);
+                self.feed_adds.push((n, rx, by_itself));
+            }
+        }
+    }
+
+    fn found_failed(&mut self, n: u64, by_itself: bool, why: String) {
+        if by_itself {
+            let title = self.feeds.get(n).map(|f| f.entry.title.clone()).unwrap_or_default();
+            self.notice("bad", format!("Your feeds found “{title}”, but its .torrent couldn't be fetched: {why}"));
+        }
+        self.feeds.added(n, Err(why));
     }
 
     /// A magnet link can know a torrent by its older id only. Once the files are
@@ -2199,7 +2380,7 @@ impl Supervisor {
                         return;
                     }
                     let mut prefs = t.prefs.clone();
-                    wait_for_choice(&mut prefs, &b);
+                    let held = wait_for_choice(&mut prefs, &b);
                     // Its choice is written down before it's a .torrent: never one that runs by itself.
                     if b.len() <= 32 * 1024 * 1024 && prefs.save(&t.file) && store::write_whole(&new, &b) {
                         t.prefs = prefs;
@@ -2207,6 +2388,10 @@ impl Supervisor {
                         self.added_files.remove(&t.file);
                         self.added_files.insert(new.clone());
                         t.file = new;
+                        if held {
+                            let name = t.name.clone();
+                            self.notice("bad", format!("“{name}” from your feeds has a file that can run something on your PC. It waits until you've chosen its files."));
+                        }
                         self.get_again(f[0]);
                     } else {
                         (t.again, t.seen, t.error) = (false, true, "Its list of files couldn't be saved. Is the disk full? Close Honryuu and open it again.".into());
@@ -2377,6 +2562,7 @@ impl Supervisor {
         }
         self.send(ToWorker::SaveResume { only_if_needed: true });
         self.send(ToWorker::Names(None));
+        self.names_told = false;
         self.send(ToWorker::Pause);
         let s = self.settings(false);
         self.send(ToWorker::Settings(s));
@@ -2480,6 +2666,7 @@ impl Supervisor {
         self.listen_utp = None;
         self.listen_failed = false;
         let names = self.vpn.as_ref().map(|a| (self.name_server(a), a.ipv4[0], a.if_index));
+        self.names_told = names.is_some();
         self.send(ToWorker::Names(names));
         let s = self.settings(true);
         self.send(ToWorker::Settings(s));
@@ -2958,6 +3145,7 @@ impl Supervisor {
         }
 
         self.finish_wake();
+        self.feeds_tick();
 
         if self.last_heartbeat.elapsed() > Duration::from_secs(60) {
             self.last_heartbeat = Instant::now();
@@ -3107,12 +3295,24 @@ impl Supervisor {
 
 /// Paused, and every file left out, until the user has chosen (`Command::Chosen`).
 /// After that it starts, or stays paused if it was meant to.
-fn wait_for_choice(prefs: &mut Prefs, torrent: &[u8]) {
+/// One a feed found that may start by itself (choose 3) starts at once, unless
+/// a file in it can run something: then it waits too, and this says true.
+fn wait_for_choice(prefs: &mut Prefs, torrent: &[u8]) -> bool {
+    let mut held = false;
+    if prefs.choose == 3 {
+        let safe = moving::files_of(torrent).is_some_and(|f| !f.is_empty() && f.iter().all(|f| f.filler || view::danger(&f.path).is_none()));
+        if safe {
+            prefs.choose = 0;
+            return false;
+        }
+        (prefs.choose, held) = (1, true);
+    }
     if prefs.choose == 0 {
         prefs.choose = if prefs.paused { 2 } else { 1 };
     }
     let n = moving::files_of(torrent).map_or(0, |f| f.len());
     (prefs.paused, prefs.forced, prefs.prio) = (true, false, vec![0; n]);
+    held
 }
 
 fn is_torrent(file: &Path) -> bool {
@@ -3613,6 +3813,28 @@ mod attack {
         let mut p = Prefs { paused: true, ..Prefs::default() };
         wait_for_choice(&mut p, TWO_FILES.as_bytes());
         assert!(p.paused && p.choose == 2 && p.prio == [0, 0]);
+    }
+
+    #[test]
+    fn a_found_one_starts_by_itself_unless_a_file_can_run() {
+        let mut p = Prefs { choose: 3, ..Prefs::default() };
+        assert!(!wait_for_choice(&mut p, TWO_FILES.as_bytes()));
+        assert!(!p.paused && p.choose == 0 && p.prio.is_empty(), "safe files: it starts");
+        let runs = TWO_FILES.replace("5:b.mp4", "9:b.mp4.exe");
+        let mut p = Prefs { choose: 3, ..Prefs::default() };
+        assert!(wait_for_choice(&mut p, runs.as_bytes()));
+        assert!(p.paused && p.choose == 1 && p.prio == [0, 0], "a program: it waits for a choice");
+        // Files it can't read: it waits too.
+        let mut p = Prefs { choose: 3, ..Prefs::default() };
+        assert!(wait_for_choice(&mut p, b"d4:infode"));
+        assert!(p.paused && p.choose == 1);
+        // It is kept as it is until its files are known.
+        let dir = std::env::temp_dir().join(format!("honryuu-choose-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("x.magnet");
+        assert!(Prefs { choose: 3, ..Prefs::default() }.save(&f));
+        assert_eq!(Prefs::load(&f).map(|p| p.choose), Some(3));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

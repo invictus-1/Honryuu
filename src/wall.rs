@@ -95,6 +95,11 @@ pub fn set_name_server(n: Option<NameServer>) {
     *NAME_SERVER.lock().unwrap_or_else(|e| e.into_inner()) = n;
 }
 
+/// The VPN's name server now. None while the VPN is away.
+pub fn name_server() -> Option<NameServer> {
+    *NAME_SERVER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn finish_lookup(token: u64, ips: &[std::net::Ipv4Addr]) {
     let b: Vec<u8> = ips.iter().take(16).flat_map(|i| i.octets()).collect();
     unsafe { hr_finish_lookup(token, b.as_ptr(), b.len() / 4) }

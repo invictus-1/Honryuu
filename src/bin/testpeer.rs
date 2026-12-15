@@ -31,6 +31,9 @@
 //!   honryuu-testpeer reopen-check <new folder> <honryuu-engine.exe> <seconds>
 //!       opens and closes the ports of the real download part in its box, again
 //!       and again, on this PC only. It must still be there at the end.
+//!   honryuu-testpeer feeds-check <new folder> <honryuu-engine.exe> <adapter or none>
+//!       made-up nasty feeds on this PC (127.0.0.1): read by the box's own code,
+//!       checked again, then the real download part in its box must refuse them.
 //!   honryuu-testpeer hangup-check <seconds>
 //!       calls people on this PC (127.0.0.1) and hangs up in the same moment,
 //!       with the strict handle checks of the box on. It must get to the end.
@@ -54,6 +57,9 @@ use honryuu::supervisor::{grant_box, queue, Supervisor};
 use honryuu::store::Prefs;
 use honryuu::view::{Act, Command, Leaving, Row, Shared};
 use honryuu::wall::{make_torrent, Session};
+
+#[path = "testpeer/feeds_check.rs"]
+mod feeds_check;
 
 fn make_data(path: &str, mb: u64) -> Result<(), String> {
     let mut f = fs::File::create(path).map_err(|e| e.to_string())?;
@@ -1205,6 +1211,7 @@ fn main() {
         Some("close-check") if args.len() == 4 => close_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(40)),
         Some("relocate-check") if args.len() == 5 => relocate_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4]),
         Some("reopen-check") if args.len() == 4 => reopen_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(60)),
+        Some("feeds-check") if args.len() == 4 => feeds_check::feeds_check(Path::new(&args[1]), Path::new(&args[2]), &args[3]),
         Some("hangup-check") if args.len() == 2 => hangup_check(args[1].parse().unwrap_or(60)),
         Some("move-check") if args.len() == 2 => move_check(Path::new(&args[1])),
         Some("run") if args.len() >= 3 => run(Path::new(&args[1]), Path::new(&args[2]), args.get(3).and_then(|x| x.parse().ok()).unwrap_or(0)),
