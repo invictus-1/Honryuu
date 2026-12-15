@@ -41,11 +41,7 @@ pub struct Way {
     pub trust: Trust,
 }
 
-/// Names of the home network or of this PC: never even looked up.
-pub fn home_name(h: &str) -> bool {
-    const ENDS: &[&str] = &[".localhost", ".local", ".lan", ".home", ".internal", ".intranet", ".corp", ".home.arpa", ".localdomain", ".invalid"];
-    h == "localhost" || !h.contains('.') || ENDS.iter().any(|e| h.ends_with(e))
-}
+pub use crate::feedxml::home_name;
 
 /// This PC, the home network, and everything else that isn't the internet.
 pub fn forbidden(ip: Ipv4Addr, way: &Way) -> bool {

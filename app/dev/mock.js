@@ -16,7 +16,7 @@
   if (ask.get("light") === "no-vpn") for (const r of all) r[5] = r[8] = r[9] = 0; // nobody there, nothing flows
   // ?choose: a magnet link whose files arrived, ?choose=2 two of them: they wait for a choice.
   if (ask.has("choose")) all.slice(0, Number(ask.get("choose") || 1)).forEach(r => { r[2] = "choose"; r[4] = r[5] = r[8] = r[9] = r[10] = 0; r[17] = true; });
-  const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, pex: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, forget_days: 0, history: true, gate: ask.has("locked"), firewall: ask.get("firewall"), require_vpn: ask.get("light") !== "unguarded", on_close: 0, watch: { on: false, folder: "" }, watch_start: true, label_folders: ["Films"] };
+  const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, pex: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, forget_days: 0, history: true, gate: ask.has("locked"), firewall: ask.get("firewall"), require_vpn: ask.get("light") !== "unguarded", on_close: 0, watch: { on: false, folder: "" }, watch_start: true, label_folders: ["Films"], search_sources: [{ id: 1, on: true, name: "localhost:9117", here: true }] };
   const files = k => Array.from({ length: k }, (_, i) => [i, (i % 9 + 1) * 3.1e7, (i % 9 + 1) * 1.1e7, i % 6 === 4 ? 0 : 4, i === 1 ? "Extras\\Trailer.mp4.exe" : `Season 1\\Episode ${i + 1}.mkv`, i === 1 ? "a program dressed up as something else" : null]);
   const hourNow = Math.floor(Date.now() / 3600e3), traffic = [];
   if (!ask.has("new")) for (let hour = hourNow - 24 * 420; hour <= hourNow; hour++) {
@@ -140,6 +140,18 @@
       return { saved: "C:\\Users\\me\\Desktop\\Holiday photos.torrent", shared: true };
     },
     make_stop: async () => {},
+    search: async ({ words }) => { await new Promise(r => setTimeout(r, 700)); return [
+      { source: "localhost:9117", results: [
+        { title: `${words} (2008) 1080p`, size: 734003200, date: Date.now() / 1000 - 86400 * 3, seeders: 412, n: 0, magnet: false },
+        { title: `${words}, the soundtrack`, size: 98000000, date: Date.now() / 1000 - 86400 * 400, seeders: 17, n: 1, magnet: true },
+        { title: "Only a page, no link", size: 0, date: 0, seeders: null, n: null, magnet: false },
+      ] },
+      { source: "search.example.org", problem: "Its site refused (403). Is the key in the address still right?" },
+    ]; },
+    search_add: async ({ n }) => n === 1 ? { added: true } : { look: { token: 99, id: "f".repeat(40), name: "Big Buck Bunny (2008) 1080p", size: 734003200, private: false, there: false, files: [] } },
+    search_source_add: async ({ url }) => [{ id: 1, on: true, name: "localhost:9117", here: true }, { id: 2, on: true, name: url.replace(/^https?:\/\//, "").split(/[/?:]/)[0], here: false }],
+    search_source_set: async ({ id, on }) => [{ id: 1, on: id === 1 ? on : true, name: "localhost:9117", here: true }],
+    search_source_remove: async () => [],
     block_pick: async () => ({ name: "level1.p2p", ranges: 218_432, skipped: 3 }),
     block_remove: async () => {},
     leak_check: async () => { await new Promise(r => setTimeout(r, 600)); return { seen: "203.0.113.7", vpn: ask.get("leak") === "odd" ? "203.0.113.9" : "203.0.113.7", same: ask.get("leak") !== "odd" }; },

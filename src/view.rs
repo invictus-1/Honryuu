@@ -61,6 +61,10 @@ pub enum Command {
     StopMaking,
     /// The block list in Honryuu's folder was changed or removed.
     BlockList,
+    /// Asks every search source that's on (search.rs). One search at a time: a new one ends the last.
+    Search { words: String, reply: Reply<Vec<crate::search::Answer>> },
+    /// A result's .torrent, or the magnet link it leads to. Checked again here.
+    SearchGet { link: String, reply: Reply<crate::search::Got> },
     /// `choose`: it waits, paused and with every file left out, until the user has chosen
     /// its files (`Chosen`). A magnet link always does once its files are known.
     /// `labels`: its labels from the start. The first one with a folder of its own decides where it goes.

@@ -27,6 +27,7 @@ pub mod rand;
 pub mod records;
 pub mod relocate;
 pub mod sandbox;
+pub mod search;
 pub mod sockets;
 pub mod startup;
 pub mod store;

@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::rand;
+use crate::search;
 use crate::blocklist;
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, MOST};
@@ -596,6 +597,12 @@ pub struct Supervisor {
     fetches: HashMap<u32, Fetching>,
     /// Found ones on their way into the list: which, the answer, and whether they start by themselves.
     feed_adds: Vec<(u64, Receiver<Result<String, String>>, bool)>,
+    searching: Option<Searching>,
+    search_n: u32,
+    /// What sources on this PC answered (search.rs, local_get), by token.
+    here_tx: Sender<(u32, Result<search::Local, String>)>,
+    here_rx: Receiver<(u32, Result<search::Local, String>)>,
+    here_jobs: HashMap<u32, HereJob>,
     /// What the window was last shown of the feeds.
     feeds_shown: (u64, &'static str),
     feeds_rev: u64,
@@ -605,9 +612,26 @@ pub struct Supervisor {
 
 /// What a reading by the box was for.
 enum Fetching {
+    /// A search (its number), the source's place in it, and its origin if it's on this PC.
+    Search(u32, usize, Option<String>),
+    /// A search result's .torrent.
+    Get(Reply<search::Got>),
     Feed(u32),
     /// A found one's .torrent; whether it may start by itself.
     Torrent(u64, bool),
+}
+
+struct Searching {
+    n: u32,
+    names: Vec<String>,
+    answers: Vec<Option<Result<Vec<crate::feedxml::Entry>, String>>>,
+    until: Instant,
+    reply: Reply<Vec<search::Answer>>,
+}
+
+enum HereJob {
+    Search(u32, usize, String),
+    Get(Reply<search::Got>),
 }
 
 struct WakeRecord {
@@ -635,6 +659,7 @@ impl Supervisor {
         let now = Instant::now();
         let old = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
         let feeds = Feeds::open(&home);
+        let (here_tx, here_rx) = mpsc::channel();
         let saved_port = fs::read_to_string(home.join("port.txt")).ok().and_then(|t| t.trim().parse().ok()).filter(|p| *p >= 20_000).unwrap_or(0);
         Ok(Supervisor {
             home,
@@ -714,6 +739,11 @@ impl Supervisor {
             feeds,
             fetches: HashMap::new(),
             feed_adds: Vec::new(),
+            searching: None,
+            search_n: 0,
+            here_tx,
+            here_rx,
+            here_jobs: HashMap::new(),
             feeds_shown: (0, ""),
             feeds_rev: 0,
             names_told: false,
@@ -1238,6 +1268,8 @@ impl Supervisor {
                 self.send(ToWorker::Make { token: self.token, path, trackers, web_seeds, private });
             }
             Command::BlockList => self.send_block_list(),
+            Command::Search { words, reply } => self.search(words, reply),
+            Command::SearchGet { link, reply } => self.search_get(link, reply),
             Command::StopMaking => {
                 if let Some((token, _, _)) = &self.making {
                     self.send(ToWorker::StopMaking(*token));
@@ -2077,6 +2109,130 @@ impl Supervisor {
         }
     }
 
+    // ---------- search ----------
+
+    fn search(&mut self, words: String, reply: Reply<Vec<search::Answer>>) {
+        let words: String = words.trim().chars().filter(|c| !crate::proto::is_hidden(*c)).take(200).collect();
+        if words.is_empty() {
+            let _ = reply.send(Err("Type what to look for.".into()));
+            return;
+        }
+        let sources: Vec<search::Source> = search::load(&self.home).into_iter().filter(|s| s.on).collect();
+        if sources.is_empty() {
+            let _ = reply.send(Err("Add a search source first: Settings, Search.".into()));
+            return;
+        }
+        if let Some(old) = self.searching.take() {
+            let _ = old.reply.send(Err("A new search started.".into()));
+        }
+        self.search_n = self.search_n.wrapping_add(1);
+        let n = self.search_n;
+        let vpn = self.feeds_vpn();
+        let mut s = Searching { n, names: Vec::new(), answers: Vec::new(), until: Instant::now() + Duration::from_secs(search::SECONDS + 5), reply };
+        for (i, src) in sources.iter().enumerate() {
+            s.names.push(search::name(&src.url));
+            let url = search::address(&src.url, &words);
+            match search::place(&src.url) {
+                Ok(search::Place::Web) if vpn != "up" || self.worker.is_none() => {
+                    s.answers.push(Some(Err(search::reason(if vpn == "unguarded" { "unguarded" } else { "novpn" }, false))));
+                }
+                Ok(search::Place::Web) => {
+                    s.answers.push(None);
+                    self.token = self.token.wrapping_add(1);
+                    self.fetches.insert(self.token, Fetching::Search(n, i, None));
+                    self.send(ToWorker::Fetch { token: self.token, feed: true, url });
+                }
+                Ok(search::Place::Here(origin)) => {
+                    s.answers.push(None);
+                    self.token = self.token.wrapping_add(1);
+                    self.here_jobs.insert(self.token, HereJob::Search(n, i, origin.clone()));
+                    let (tx, token) = (self.here_tx.clone(), self.token);
+                    std::thread::spawn(move || {
+                        let _ = tx.send((token, search::local_get(&url, &origin, search::ANSWER_BYTES)));
+                    });
+                }
+                Err(e) => s.answers.push(Some(Err(e))),
+            }
+        }
+        log!("search: asking {} sources", sources.len());
+        self.searching = Some(s);
+    }
+
+    fn search_get(&mut self, link: String, reply: Reply<search::Got>) {
+        let link = link.trim().to_string();
+        if let Some(m) = crate::feedxml::torrent_link(&link, true) {
+            if m.starts_with("magnet:") {
+                let _ = reply.send(Ok(search::Got::Magnet(m)));
+            } else if self.feeds_vpn() != "up" || self.worker.is_none() {
+                let _ = reply.send(Err(search::reason(if self.feeds_vpn() == "unguarded" { "unguarded" } else { "novpn" }, false)));
+            } else {
+                self.token = self.token.wrapping_add(1);
+                self.fetches.insert(self.token, Fetching::Get(reply));
+                self.send(ToWorker::Fetch { token: self.token, feed: false, url: m });
+            }
+            return;
+        }
+        // A link back to a source on this PC that's on, and only that.
+        let origin = search::load(&self.home).into_iter().filter(|s| s.on).find_map(|s| match search::place(&s.url) {
+            Ok(search::Place::Here(o)) if search::here_link(&link, &o).is_some() => Some(o),
+            _ => None,
+        });
+        let Some(origin) = origin else {
+            let _ = reply.send(Err("That link can't be used.".into()));
+            return;
+        };
+        self.token = self.token.wrapping_add(1);
+        self.here_jobs.insert(self.token, HereJob::Get(reply));
+        let (tx, token) = (self.here_tx.clone(), self.token);
+        std::thread::spawn(move || {
+            let _ = tx.send((token, search::local_get(&link, &origin, feeds::TORRENT_BYTES)));
+        });
+    }
+
+    /// What sources on this PC answered, and the search's end.
+    fn search_tick(&mut self) {
+        while let Ok((token, r)) = self.here_rx.try_recv() {
+            match self.here_jobs.remove(&token) {
+                None => {}
+                Some(HereJob::Search(n, i, origin)) => {
+                    let failed = match r {
+                        // Read in the box, like a feed.
+                        Ok(search::Local::Body(body)) if self.worker.is_some() => {
+                            self.token = self.token.wrapping_add(1);
+                            self.fetches.insert(self.token, Fetching::Search(n, i, Some(origin.clone())));
+                            self.send(ToWorker::Read { token: self.token, origin, body });
+                            None
+                        }
+                        Ok(search::Local::Body(_)) => Some(NOT_YET.to_string()),
+                        Ok(search::Local::Magnet(_)) => Some(search::reason("answer", true)),
+                        Err(code) => Some(search::reason(&code, true)),
+                    };
+                    if let (Some(e), Some(s)) = (failed, self.searching.as_mut().filter(|s| s.n == n)) {
+                        if let Some(slot) = s.answers.get_mut(i) {
+                            *slot = Some(Err(e));
+                        }
+                    }
+                }
+                Some(HereJob::Get(reply)) => {
+                    let _ = reply.send(match r {
+                        Ok(search::Local::Body(b)) if b.first() == Some(&b'd') && moving::files_of(&b).is_some() => Ok(search::Got::Torrent(b)),
+                        Ok(search::Local::Body(_)) => Err(feeds::reason("torrent")),
+                        Ok(search::Local::Magnet(m)) => Ok(search::Got::Magnet(m)),
+                        Err(code) => Err(search::reason(&code, true)),
+                    });
+                }
+            }
+        }
+        let done = self.searching.as_ref().is_some_and(|s| s.answers.iter().all(Option::is_some) || Instant::now() > s.until);
+        if done {
+            let s = self.searching.take().expect("there");
+            let found: usize = s.answers.iter().map(|a| a.as_ref().map_or(0, |r| r.as_ref().map_or(0, Vec::len))).sum();
+            log!("search: {found} results");
+            let all = s.names.into_iter().zip(s.answers).map(|(name, a)| (name, a.unwrap_or_else(|| Err(format!("It didn't answer within {} seconds.", search::SECONDS))))).collect();
+            let _ = s.reply.send(Ok(all));
+        }
+    }
+
     // ---------- feeds ----------
 
     /// "up": feeds are read. "no-vpn": not now. "unguarded": never, because
@@ -2167,6 +2323,21 @@ impl Supervisor {
         let now = crate::unix_now();
         match self.fetches.remove(&token) {
             None => {}
+            Some(Fetching::Search(n, i, here)) => {
+                let now_r = r.map(|b| feeds::decode_from(&b, now, here.as_deref())).map_err(|code| search::reason(&code, here.is_some()));
+                if let Some(s) = self.searching.as_mut().filter(|s| s.n == n) {
+                    if let Some(slot) = s.answers.get_mut(i) {
+                        *slot = Some(now_r);
+                    }
+                }
+            }
+            Some(Fetching::Get(reply)) => {
+                let _ = reply.send(match r {
+                    Ok(b) if b.len() <= feeds::TORRENT_BYTES && b.first() == Some(&b'd') && moving::files_of(&b).is_some() => Ok(search::Got::Torrent(b)),
+                    Ok(_) => Err(feeds::reason("torrent")),
+                    Err(code) => Err(search::reason(&code, false)),
+                });
+            }
             Some(Fetching::Feed(id)) => {
                 let r = r.map(|b| feeds::decode(&b, now));
                 let read = match &r {
@@ -2735,7 +2906,7 @@ impl Supervisor {
         loop {
             let file = self.home.join("stop");
             // Somebody waits for an answer: look more often.
-            let waiting = !(self.adding.is_empty() && self.inspecting.is_empty() && self.asks.is_empty() && self.making.is_none());
+            let waiting = !(self.adding.is_empty() && self.inspecting.is_empty() && self.asks.is_empty() && self.making.is_none() && self.searching.is_none());
             if !self.commands(Duration::from_millis(if waiting { 4 } else { 100 })) || (self.window.is_none() && file.exists()) {
                 let _ = fs::remove_file(file);
                 self.finish();
@@ -3146,6 +3317,7 @@ impl Supervisor {
 
         self.finish_wake();
         self.feeds_tick();
+        self.search_tick();
 
         if self.last_heartbeat.elapsed() > Duration::from_secs(60) {
             self.last_heartbeat = Instant::now();

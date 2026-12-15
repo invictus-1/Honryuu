@@ -32,6 +32,8 @@ pub struct Entry {
     pub hash: String,
     /// The feed's own name for the entry (guid or id), to know it again.
     pub id: String,
+    /// How many share it, if the source says (Torznab).
+    pub seeders: Option<u32>,
 }
 
 // ---------- the XML reader ----------
@@ -240,6 +242,7 @@ struct Item {
     date: u64,
     hash: String,
     id: String,
+    seeders: Option<u32>,
 }
 
 /// The name without its prefix, in small letters.
@@ -249,6 +252,12 @@ fn local(name: &str) -> String {
 
 /// Reads a feed: its entries, newest first as the feed has them, at most `ENTRIES`.
 pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, &'static str> {
+    parse_from(bytes, None)
+}
+
+/// The same for a search source on this PC (`here`: its origin, see search.rs): its own
+/// links back to it count too.
+pub fn parse_from(bytes: &[u8], here: Option<&str>) -> Result<Vec<Entry>, &'static str> {
     let text = as_text(bytes)?;
     let mut r = Reader { s: &text, at: 0 };
     let mut stack: Vec<String> = Vec::new();
@@ -283,6 +292,18 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 } else if let Some((depth, it)) = item.as_mut() {
                     let direct = stack.len() == *depth + 1;
                     let get = |k: &str| attrs.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string());
+                    // Torznab and Newznab: <torznab:attr name="seeders" value="12"/>.
+                    if direct && !plain && l == "attr" {
+                        if let (Some(k), Some(v)) = (get("name"), get("value")) {
+                            match k.to_ascii_lowercase().as_str() {
+                                "seeders" => it.seeders = v.parse().ok(),
+                                "magneturl" => it.links.insert(0, (v, false)),
+                                "size" => it.size = it.size.max(v.parse().unwrap_or(0)),
+                                "infohash" => it.hash = v.to_ascii_lowercase(),
+                                _ => {}
+                            }
+                        }
+                    }
                     if direct && plain && l == "enclosure" {
                         if let Some(u) = get("url") {
                             let typed = get("type").is_some_and(|t| t.eq_ignore_ascii_case("application/x-bittorrent"));
@@ -327,7 +348,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 if let Some((depth, it)) = item.as_mut() {
                     if at == *depth {
                         let (_, it) = item.take().expect("there");
-                        if let Some(e) = finish(it) {
+                        if let Some(e) = finish(it, here) {
                             out.push(e);
                             if out.len() >= ENTRIES {
                                 return Ok(out);
@@ -378,10 +399,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, &'static str> {
     Ok(out)
 }
 
-fn finish(it: Item) -> Option<Entry> {
+fn finish(it: Item, here: Option<&str>) -> Option<Entry> {
     let mut link = String::new();
     for (l, typed) in &it.links {
-        if let Some(t) = torrent_link(l, *typed) {
+        if let Some(t) = torrent_link(l, *typed).or_else(|| here.and_then(|o| crate::search::here_link(l, o))) {
             link = t;
             break;
         }
@@ -392,7 +413,7 @@ fn finish(it: Item) -> Option<Entry> {
     }
     let page = it.page.map(|p| one_line(&p, 500)).filter(|p| *p != link).unwrap_or_default();
     let hash = if is_hash(&it.hash) { it.hash } else { magnet_hash(&link).unwrap_or_default() };
-    Some(Entry { title, link, page, size: if it.size <= 1 << 50 { it.size } else { 0 }, date: it.date, hash, id: one_line(&it.id, 300) })
+    Some(Entry { title, link, page, size: if it.size <= 1 << 50 { it.size } else { 0 }, date: it.date, hash, id: one_line(&it.id, 300), seeders: it.seeders })
 }
 
 /// Whitespace becomes one space, and the signs nobody sees become "?".
@@ -526,6 +547,12 @@ pub fn parse_https(s: &str) -> Result<Url, &'static str> {
 /// personal key in the address never leaves the settings file.
 pub fn host_of(url: &str) -> String {
     parse_https(url).map(|u| u.host).unwrap_or_else(|_| "?".into())
+}
+
+/// Names of the home network or of this PC: never even looked up.
+pub fn home_name(h: &str) -> bool {
+    const ENDS: &[&str] = &[".localhost", ".local", ".lan", ".home", ".internal", ".intranet", ".corp", ".home.arpa", ".localdomain", ".invalid"];
+    h == "localhost" || !h.contains('.') || ENDS.iter().any(|e| h.ends_with(e))
 }
 
 /// A magnet link with a torrent's id, or an https link to a .torrent (`typed`:
@@ -829,5 +856,25 @@ mod tests {
             }
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn torznab_answers_are_read_and_links_home_only_from_home() {
+        let xml = br#"<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+<item><title>Big Buck Bunny</title><link>http://localhost:9117/dl/x?jackett_apikey=K&amp;file=a</link>
+<enclosure url="http://localhost:9117/dl/x?jackett_apikey=K&amp;file=a" length="5" type="application/x-bittorrent"/>
+<torznab:attr name="seeders" value="42"/><torznab:attr name="size" value="734003200"/></item>
+<item><title>Sintel</title><link>http://localhost:9117/dl/y</link>
+<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Sintel"/></item>
+<item><title>Elsewhere</title><link>http://evil.org:9117/dl/z.torrent</link><enclosure url="http://localhost:9118/dl/z" type="application/x-bittorrent"/></item>
+</channel></rss>"#;
+        let e = parse_from(xml, Some("http://localhost:9117")).unwrap();
+        assert_eq!((e[0].seeders, e[0].size), (Some(42), 734003200));
+        assert_eq!(e[0].link, "http://localhost:9117/dl/x?jackett_apikey=K&file=a");
+        assert!(e[1].link.starts_with("magnet:?xt=urn:btih:0123"));
+        assert_eq!(e[2].link, "");
+        // As a feed, or from another source: links home are never used.
+        assert!(parse(xml).unwrap().iter().all(|e| !e.link.starts_with("http:")));
+        assert_eq!(parse_from(xml, Some("http://localhost:9118")).unwrap()[0].link, "");
     }
 }

@@ -41,6 +41,9 @@ pub enum ToWorker {
     /// Read a feed (`feed` true) or fetch a .torrent from one, over https
     /// through the VPN. The address can hold a personal key: never logged.
     Fetch { token: u32, feed: bool, url: String },
+    /// Read what a search source on this PC answered (`origin`, see search.rs). The
+    /// supervisor fetched it, unread: it's read in the box, like a feed.
+    Read { token: u32, origin: String, body: Vec<u8> },
     /// Box tests: try to read or write a file, or reach an address.
     ProbeRead(String),
     ProbeWrite(String),
@@ -83,6 +86,7 @@ impl ToWorker {
             ToWorker::SaveResume { only_if_needed } => format!("save_resume {}", *only_if_needed as u8),
             ToWorker::Report => "report".into(),
             ToWorker::Fetch { token, feed, url } => format!("fetch {token} {} {}", *feed as u8, hex::encode(url.as_bytes())),
+            ToWorker::Read { token, origin, body } => format!("read {token} {} {}", hex::encode(origin.as_bytes()), some(body)),
             ToWorker::ProbeRead(p) => format!("probe_read {}", hex::encode(p.as_bytes())),
             ToWorker::ProbeWrite(p) => format!("probe_write {}", hex::encode(p.as_bytes())),
             ToWorker::ProbeConnect(a) => format!("probe_connect {}", hex::encode(a.as_bytes())),
@@ -133,6 +137,7 @@ impl ToWorker {
             "reannounce" => ToWorker::Reannounce,
             "save_resume" => ToWorker::SaveResume { only_if_needed: it.next()? == "1" },
             "report" => ToWorker::Report,
+            "read" => ToWorker::Read { token: it.next()?.parse().ok()?, origin: hex::decode_str(it.next()?)?, body: unsome(it.next()?)? },
             "fetch" => ToWorker::Fetch { token: it.next()?.parse().ok()?, feed: it.next()? == "1", url: hex::decode_str(it.next()?)? },
             "probe_read" => ToWorker::ProbeRead(hex::decode_str(it.next()?)?),
             "probe_write" => ToWorker::ProbeWrite(hex::decode_str(it.next()?)?),

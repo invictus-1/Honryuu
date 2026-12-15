@@ -233,7 +233,8 @@ impl Rule {
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
     let mut out = String::new();
     for e in entries.iter().take(feedxml::ENTRIES) {
-        let f = [e.title.as_str(), &e.link, &e.page, &e.size.to_string(), &e.date.to_string(), &e.hash, &e.id];
+        let seeders = e.seeders.map(|s| s.to_string()).unwrap_or_default();
+        let f = [e.title.as_str(), &e.link, &e.page, &e.size.to_string(), &e.date.to_string(), &e.hash, &e.id, &seeders];
         out.push_str(&f.map(|x| x.replace(['\t', '\n', '\r'], " ")).join("\t"));
         out.push('\n');
     }
@@ -242,13 +243,22 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
 
 /// What the box sent, checked as if a stranger had written it.
 pub fn decode(blob: &[u8], now: u64) -> Vec<Entry> {
+    decode_from(blob, now, None)
+}
+
+/// The same for a search source on this PC (`here`: its origin): links back to it count too.
+pub fn decode_from(blob: &[u8], now: u64, here: Option<&str>) -> Vec<Entry> {
     String::from_utf8_lossy(blob)
         .split('\n')
         .take(feedxml::ENTRIES)
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            let [title, link, page, size, date, hash, id] = f[..] else { return None };
-            Entry { title: title.into(), link: link.into(), page: page.into(), size: size.parse().unwrap_or(0), date: date.parse().unwrap_or(0), hash: hash.into(), id: id.into() }.checked(now)
+            let (title, link, page, size, date, hash, id, seeders) = match f[..] {
+                [title, link, page, size, date, hash, id] => (title, link, page, size, date, hash, id, ""),
+                [title, link, page, size, date, hash, id, seeders] => (title, link, page, size, date, hash, id, seeders),
+                _ => return None,
+            };
+            Entry { title: title.into(), link: link.into(), page: page.into(), size: size.parse().unwrap_or(0), date: date.parse().unwrap_or(0), hash: hash.into(), id: id.into(), seeders: seeders.parse().ok() }.checked_from(now, here)
         })
         .collect()
 }
@@ -256,8 +266,13 @@ pub fn decode(blob: &[u8], now: u64) -> Vec<Entry> {
 impl Entry {
     /// Lengths, hidden signs and links, again. None if nothing is left of it.
     pub fn checked(self, now: u64) -> Option<Entry> {
+        self.checked_from(now, None)
+    }
+
+    /// The same, and for a search source on this PC (`here`) its links back to it.
+    pub fn checked_from(self, now: u64, here: Option<&str>) -> Option<Entry> {
         let title = one_line(&self.title, feedxml::TITLE);
-        let link = torrent_link(&self.link, true).unwrap_or_default();
+        let link = torrent_link(&self.link, true).or_else(|| here.and_then(|o| crate::search::here_link(&self.link, o))).unwrap_or_default();
         let page = one_line(&self.page, 500);
         let page = if page == link { String::new() } else { page };
         if title.is_empty() && link.is_empty() {
@@ -273,6 +288,7 @@ impl Entry {
             date: if self.date <= now + DAY && self.date > 946_684_800 { self.date } else { 0 },
             hash,
             id: one_line(&self.id, 300),
+            seeders: self.seeders.filter(|s| *s < 100_000_000),
         })
     }
 
@@ -943,7 +959,7 @@ mod tests {
         let now = 1_800_000_000;
         let blob = "Evil\u{202e}exe.mp4\tjavascript:alert(1)\tfile:///C:/\t99999999999999999999\t9999999999\tZZ\tid\n\
                     Fine\tmagnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567\t\t5\t1700000000\t\t\n\
-                    too\tmany\tfields\there\t1\t2\t3\t4\n\
+                    too\tmany\tfields\there\t1\t2\t3\t4\t5\n\
                     \t\t\t0\t0\t\t\n";
         let d = decode(blob.as_bytes(), now);
         assert_eq!(d.len(), 2);
@@ -955,7 +971,7 @@ mod tests {
         let many: String = (0..5000).map(|i| format!("t{i}\t\t\t0\t0\t\t\n")).collect();
         assert_eq!(decode(many.as_bytes(), now).len(), feedxml::ENTRIES);
         // Round trip.
-        let x = vec![e(&"a".repeat(10), 7, 5, 1_700_000_000)];
+        let x = vec![e(&"a".repeat(10), 7, 5, 1_700_000_000), Entry { seeders: Some(12), ..e("b", 8, 6, 1_700_000_000) }];
         assert_eq!(decode(&encode(&x), now), x);
     }
 

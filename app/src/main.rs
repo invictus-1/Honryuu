@@ -10,6 +10,7 @@ mod firewall;
 mod gate;
 mod leak;
 mod make;
+mod find;
 mod update;
 mod web;
 mod move_in;
@@ -238,6 +239,28 @@ impl App {
                 })
             }
             Err(e) => json!({ "file": clean(file, 200), "problem": plain(&e) }),
+        }
+    }
+
+    /// The same for a .torrent that came from elsewhere (a search result).
+    fn look_bytes(&self, name: &str, bytes: Vec<u8>) -> Value {
+        let r = if self.full() {
+            Err(TOO_MANY.to_string())
+        } else if bytes.first() != Some(&b'd') || bytes.len() as u64 > BIGGEST {
+            Err("That isn't a torrent.".into())
+        } else {
+            self.ask(|reply| Command::Inspect { torrent: bytes.clone(), reply })
+        };
+        match r {
+            Ok(info) => {
+                let token = self.next.fetch_add(1, Ordering::Relaxed);
+                lock(&self.looked).insert(token, bytes);
+                json!({
+                    "token": token, "id": info.id, "name": info.name, "size": info.size, "private": info.private,
+                    "there": lock(&self.view).rows.contains_key(&info.id), "files": files_json(&info.files),
+                })
+            }
+            Err(e) => json!({ "file": clean(name.to_string(), 200), "problem": plain(&e) }),
         }
     }
 
@@ -835,7 +858,7 @@ fn settings(app: State<App>) -> Res<Value> {
     let mut v = json!({
         "vpn": c.vpn.guid, "vpn_name": c.vpn.friendly_name, "folder": c.download_dir.to_string_lossy(),
         "dht": c.dht, "pex": c.pex, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
-        "require_vpn": c.require_vpn, "gate": gate::has(), "firewall": lock(&FIREWALL).map(firewall::Lock::word), "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start, "label_folders": c.label_folders, "block_list": block_note(&app.home),
+        "require_vpn": c.require_vpn, "gate": gate::has(), "firewall": lock(&FIREWALL).map(firewall::Lock::word), "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start, "label_folders": c.label_folders, "block_list": block_note(&app.home), "search_sources": find::sources(&app.home),
     });
     for k in NUMBERS {
         v[k] = json!(c.number(k).map(|x| *x));
@@ -1110,7 +1133,8 @@ fn main() {
             boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end,
             gate::gate_shut, gate::gate_enter, gate::gate_close, gate::gate_set, firewall_forget, update::update_check, update::update_install, leak::leak_check,
-            make::make_pick, make::make_torrent, make::make_stop, block_pick, block_remove, feeds::feeds_state, feeds::feeds_do
+            make::make_pick, make::make_torrent, make::make_stop, block_pick, block_remove, feeds::feeds_state, feeds::feeds_do,
+            find::search, find::search_add, find::search_source_add, find::search_source_set, find::search_source_remove
         ]))
         .setup(move |app| {
             // Only here, a second copy of the program is gone already. Asked to close, and none is open: done.

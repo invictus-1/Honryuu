@@ -419,6 +419,14 @@ pub fn run() -> i32 {
                         s.report()
                     }
                 }
+                ToWorker::Read { token, origin, body } => {
+                    let r = if body.len() > crate::search::ANSWER_BYTES {
+                        Err("big".to_string())
+                    } else {
+                        crate::feedxml::parse_from(&body, Some(&origin)).map(|e| crate::feeds::encode(&e)).map_err(|e| format!("feed:{e}"))
+                    };
+                    send(&mut out, FromWorker::Fetched(token, r));
+                }
                 ToWorker::Fetch { token, feed, url } => {
                     let f = fetcher.get_or_insert_with(|| Fetcher::new(test_allow));
                     if f.jobs.try_send((token, feed, url)).is_err() {
