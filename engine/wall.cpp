@@ -889,4 +889,57 @@ void hr_free_buf(uint8_t* p)
 	std::free(p);
 }
 
+namespace {
+struct stop_making : std::exception {
+	char const* what() const noexcept override { return "stopped"; }
+};
+}
+
+int hr_make_torrent_for(const char* path, const char* trackers, const char* web_seeds,
+	int is_private, hr_progress_fn progress, void* ctx,
+	uint8_t** out, size_t* out_len, char* err, size_t errlen)
+{
+	try {
+		std::string p = path;
+		while (!p.empty() && (p.back() == '\\' || p.back() == '/')) p.pop_back();
+		auto slash = p.find_last_of("\\/");
+		std::string parent = slash == std::string::npos ? "." : p.substr(0, slash);
+		// Links were refused before (making.rs). One that turns up meanwhile is never written
+		// into the torrent as a link (that would tell where it points): it's read like a file,
+		// and the box may read nothing outside the download folder.
+		lt::create_torrent t(lt::list_files(p), 0);
+		auto lines = [](const char* text, auto&& each) {
+			if (text == nullptr) return;
+			std::istringstream in(text);
+			std::string l;
+			while (std::getline(in, l)) {
+				while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+				if (!l.empty()) each(l);
+			}
+		};
+		int tier = 0;
+		lines(trackers, [&](std::string const& l) { t.add_tracker(l, tier++); });
+		lines(web_seeds, [&](std::string const& l) { t.add_url_seed(l); });
+		t.set_priv(is_private != 0);
+		t.set_creator("");
+		auto const total = static_cast<uint32_t>(t.num_pieces());
+		lt::error_code ec;
+		lt::set_piece_hashes(t, parent, [&](lt::piece_index_t i) {
+			if (progress != nullptr && progress(ctx, static_cast<uint32_t>(static_cast<int>(i)) + 1, total) != 0)
+				throw stop_making();
+		}, ec);
+		if (ec) { set_err(err, errlen, ec.message()); return -1; }
+		std::vector<char> buf = t.generate_buf();
+		auto* mem = static_cast<uint8_t*>(std::malloc(buf.size()));
+		if (mem == nullptr) { set_err(err, errlen, "out of memory"); return -1; }
+		std::memcpy(mem, buf.data(), buf.size());
+		*out = mem;
+		*out_len = buf.size();
+		return 0;
+	}
+	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
+	catch (...) { set_err(err, errlen, "unknown error"); }
+	return -1;
+}
+
 } // extern "C"

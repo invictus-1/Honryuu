@@ -234,3 +234,9 @@ body.narrow #menu .scroll::-webkit-scrollbar { width: 0; }
 @keyframes bob { from { transform: translateY(2px) rotate(-3deg); } to { transform: translateY(-2px) rotate(3deg); } }
 .moving .inside > .hint { margin: 0; min-height: 1.5em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .moving .inside > .hint.folders { white-space: normal; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; margin-bottom: 6px; }
+
+/* Sharing your own files */
+.picks { display: flex; gap: 8px; }
+.picked { margin: 10px 0 4px; color: var(--soft); overflow-wrap: anywhere; }
+.field-name { display: block; margin: 12px 0 6px; font-size: 13px; color: var(--soft); }
+textarea.small { min-height: 60px; }

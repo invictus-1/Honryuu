@@ -99,6 +99,13 @@
     settings: () => ({ ...conf }), set: ({ name, value }) => { conf[name] = value; },
     // ?locked: the window has a password, "open sesame"
     firewall_forget: () => { conf.firewall = "none"; },
+    make_pick: async ({ folder }) => folder ? { path: "C:\\Users\\me\\Downloads\\Honryuu\\Holiday photos", name: "Holiday photos", files: 214, bytes: 1_832_000_000 } : { path: "C:\\Users\\me\\Downloads\\Honryuu\\talk.mp4", name: "talk.mp4", files: 1, bytes: 412_000_000 },
+    make_torrent: async ({ private: p, trackers }) => {
+      if (p && !trackers.trim()) throw "A private torrent is only found through its trackers: add at least one.";
+      for (let i = 1; i <= 10; i++) { await new Promise(r => setTimeout(r, 300)); on["make-progress"]?.({ payload: { done: i * 70, all: 700 } }); }
+      return { saved: "C:\\Users\\me\\Desktop\\Holiday photos.torrent", shared: true };
+    },
+    make_stop: async () => {},
     leak_check: async () => { await new Promise(r => setTimeout(r, 600)); return { seen: "203.0.113.7", vpn: ask.get("leak") === "odd" ? "203.0.113.9" : "203.0.113.7", same: ask.get("leak") !== "odd" }; },
     update_check: async () => {
       await new Promise(r => setTimeout(r, 700));

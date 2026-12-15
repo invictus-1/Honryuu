@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod dns;
 pub mod hex;
 pub mod log;
+pub mod making;
 pub mod moving;
 pub mod natpmp;
 pub mod opens;

@@ -13,6 +13,7 @@ const ICONS = {
   stats: "M4 16v-5M8 16V6M12 16V9M16 16V4", history: "M4 5.500V9h3.500M4.500 9a6 6 0 1 1 .6 4M10 7v3.500l2.300 1.400",
   label: "M3 4v6l7 7 7-7-7-7H4a1 1 0 0 0-1 1M6.500 6.500v.1", tracker: "M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14M3 10h14M10 3c2.500 2 2.500 12 0 14M10 3c-2.500 2-2.500 12 0 14",
   fold: "M12 5l-5 5 5 5", more: "M5 8l5 5 5-5", bare: "M4 10h12",
+  share: "M10 12.500V3M6.500 6.500 10 3l3.500 3.500M4 11.500v4.500h12v-4.500",
   link: "M8.500 11.500a3 3 0 0 0 4.300 0l2.700-2.700a3 3 0 0 0-4.300-4.300l-1 1M11.500 8.500a3 3 0 0 0-4.300 0l-2.700 2.700a3 3 0 0 0 4.300 4.300l1-1",
   remove: "M4 6h12M8 6V4h4v2M5.500 6l.7 10h7.600l.7-10M8.500 9v4.500M11.500 9v4.500", play: "M6.500 4v12L16 10z", pause: "M7 4.500v11M13 4.500v11", folder: "M3 15.500v-11h5l1.500 2H17v9z",
   top: "M4 3.500h12M10 17V7M5.500 11.500 10 7l4.500 4.500", up: "M10 16V5M5.500 9.500 10 5l4.500 4.500", later: "M10 4v11M5.500 10.500 10 15l4.500-4.500", bottom: "M4 16.500h12M10 3v10M5.500 8.500 10 13l4.500-4.500",
@@ -186,6 +187,7 @@ function newLabel(ids) {
 /** icon, what it does, run(ids), which torrents it works on */
 const QUICK = [
   ["link", "Add a magnet link", () => magnet(), null],
+  ["share", "Share your own files", () => share(), null],
   ["remove", "Remove", ids => askRemove(ids), () => true],
   "-",
   ["play", "Start", ids => start(ids), r => isOff(r)],

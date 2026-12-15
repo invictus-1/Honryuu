@@ -42,6 +42,10 @@ pub enum ToWorker {
     ProbeRead(String),
     ProbeWrite(String),
     ProbeConnect(String),
+    /// A .torrent for a file or folder inside the download folder. Trackers and web seeds:
+    /// one per line, checked before (`making.rs`).
+    Make { token: u32, path: String, trackers: String, web_seeds: String, private: bool },
+    StopMaking(u32),
     Quit,
 }
 
@@ -76,6 +80,14 @@ impl ToWorker {
             ToWorker::ProbeRead(p) => format!("probe_read {}", hex::encode(p.as_bytes())),
             ToWorker::ProbeWrite(p) => format!("probe_write {}", hex::encode(p.as_bytes())),
             ToWorker::ProbeConnect(a) => format!("probe_connect {}", hex::encode(a.as_bytes())),
+            ToWorker::Make { token, path, trackers, web_seeds, private } => format!(
+                "make {token} {} {} {} {}",
+                hex::encode(path.as_bytes()),
+                some(trackers.as_bytes()),
+                some(web_seeds.as_bytes()),
+                *private as u8
+            ),
+            ToWorker::StopMaking(t) => format!("stop_making {t}"),
             ToWorker::Quit => "quit".into(),
         }
     }
@@ -117,6 +129,14 @@ impl ToWorker {
             "probe_read" => ToWorker::ProbeRead(hex::decode_str(it.next()?)?),
             "probe_write" => ToWorker::ProbeWrite(hex::decode_str(it.next()?)?),
             "probe_connect" => ToWorker::ProbeConnect(hex::decode_str(it.next()?)?),
+            "make" => ToWorker::Make {
+                token: it.next()?.parse().ok()?,
+                path: hex::decode_str(it.next()?)?,
+                trackers: String::from_utf8(unsome(it.next()?)?).ok()?,
+                web_seeds: String::from_utf8(unsome(it.next()?)?).ok()?,
+                private: it.next()? == "1",
+            },
+            "stop_making" => ToWorker::StopMaking(it.next()?.parse().ok()?),
             "quit" => ToWorker::Quit,
             _ => return None,
         };
@@ -135,6 +155,9 @@ pub enum FromWorker {
     Added(u32, String),
     AddFailed(u32, String),
     Inspected(u32, Result<Vec<u8>, String>),
+    /// Pieces done of all.
+    Making(u32, u32, u32),
+    Made(u32, Result<Vec<u8>, String>),
     Event { kind: String, text: String, blob: Option<Vec<u8>> },
     Probe(String),
     Error(String),
@@ -149,6 +172,9 @@ impl FromWorker {
             FromWorker::AddFailed(t, e) => format!("add_failed {t} {}", hex::encode(e.as_bytes())),
             FromWorker::Inspected(t, Ok(b)) => format!("inspected {t} ok {}", some(b)),
             FromWorker::Inspected(t, Err(e)) => format!("inspected {t} bad {}", some(e.as_bytes())),
+            FromWorker::Making(t, done, all) => format!("making {t} {done} {all}"),
+            FromWorker::Made(t, Ok(b)) => format!("made {t} ok {}", some(b)),
+            FromWorker::Made(t, Err(e)) => format!("made {t} bad {}", some(e.as_bytes())),
             FromWorker::Event { kind, text, blob } => format!(
                 "ev {} {} {}",
                 hex::encode(kind.as_bytes()),
@@ -173,6 +199,13 @@ impl FromWorker {
                 let good = it.next()? == "ok";
                 let b = unsome(it.next()?)?;
                 FromWorker::Inspected(token, if good { Ok(b) } else { Err(clean(String::from_utf8_lossy(&b).into_owned(), 500)) })
+            }
+            "making" => FromWorker::Making(it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?),
+            "made" => {
+                let token = it.next()?.parse().ok()?;
+                let good = it.next()? == "ok";
+                let b = unsome(it.next()?)?;
+                FromWorker::Made(token, if good { Ok(b) } else { Err(clean(String::from_utf8_lossy(&b).into_owned(), 500)) })
             }
             "ev" => {
                 let kind = hex::decode_str(it.next()?)?;
@@ -280,6 +313,12 @@ mod tests {
         assert!(matches!(FromWorker::decode("ready 1.0\u{202e}"), Some(FromWorker::Ready(v)) if v.is_empty()));
         let e = FromWorker::Event { kind: "listen_ok".into(), text: "tcp 1.2.3.4 5".into(), blob: Some(vec![9]) };
         assert!(matches!(FromWorker::decode(&e.encode()), Some(FromWorker::Event { .. })));
+        let m = ToWorker::Make { token: 3, path: "D:\\水 x".into(), trackers: "udp://a.example:1\nhttps://b.example/".into(), web_seeds: String::new(), private: true };
+        assert!(matches!(ToWorker::decode(&m.encode()), Some(ToWorker::Make { token: 3, path, trackers, web_seeds, private: true }) if path == "D:\\水 x" && trackers.lines().count() == 2 && web_seeds.is_empty()));
+        assert!(matches!(ToWorker::decode("stop_making 3"), Some(ToWorker::StopMaking(3))));
+        assert!(matches!(FromWorker::decode(&FromWorker::Making(3, 5, 9).encode()), Some(FromWorker::Making(3, 5, 9))));
+        assert!(matches!(FromWorker::decode(&FromWorker::Made(3, Err("stopped\nx".into())).encode()), Some(FromWorker::Made(3, Err(e))) if e == "stopped?x"));
+        assert!(matches!(FromWorker::decode(&FromWorker::Made(3, Ok(vec![1])).encode()), Some(FromWorker::Made(3, Ok(b))) if b == [1]));
     }
 
     #[test]

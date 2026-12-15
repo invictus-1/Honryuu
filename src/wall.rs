@@ -47,6 +47,18 @@ extern "C" {
     fn hr_session_free(s: *mut RawSession);
     fn hr_make_torrent(path: *const c_char, piece_size: c_int, out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, errlen: usize) -> c_int;
     fn hr_free_buf(p: *mut u8);
+    fn hr_make_torrent_for(
+        path: *const c_char,
+        trackers: *const c_char,
+        web_seeds: *const c_char,
+        is_private: c_int,
+        progress: Option<unsafe extern "C" fn(*mut c_void, u32, u32) -> c_int>,
+        ctx: *mut c_void,
+        out: *mut *mut u8,
+        out_len: *mut usize,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
 }
 
 /// One event from libtorrent: a kind, a line of text, maybe some bytes.
@@ -308,6 +320,33 @@ pub fn make_torrent(path: &str, piece_size: i32) -> Result<Vec<u8>, String> {
     Ok(v)
 }
 
+unsafe extern "C" fn on_piece(ctx: *mut c_void, done: u32, total: u32) -> c_int {
+    let f = &mut *(ctx as *mut &mut dyn FnMut(u32, u32) -> bool);
+    // A panic mustn't cross into C++.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(done, total))) {
+        Ok(true) => 0,
+        _ => 1,
+    }
+}
+
+/// Makes a .torrent to share a file or folder (v1 and v2). `progress(done, all)` after each
+/// piece; false stops it, with the error "stopped".
+pub fn make_torrent_for(path: &str, trackers: &str, web_seeds: &str, private: bool, mut progress: impl FnMut(u32, u32) -> bool) -> Result<Vec<u8>, String> {
+    let (p, t, w) = (cstr(path)?, cstr(trackers)?, cstr(web_seeds)?);
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let mut len: usize = 0;
+    let mut err = [0u8; 512];
+    let mut f: &mut dyn FnMut(u32, u32) -> bool = &mut progress;
+    let ctx = &mut f as *mut &mut dyn FnMut(u32, u32) -> bool as *mut c_void;
+    let r = unsafe { hr_make_torrent_for(p.as_ptr(), t.as_ptr(), w.as_ptr(), private as c_int, Some(on_piece), ctx, &mut out, &mut len, err.as_mut_ptr() as _, err.len()) };
+    if r != 0 {
+        return Err(err_text(&err));
+    }
+    let v = unsafe { std::slice::from_raw_parts(out, len).to_vec() };
+    unsafe { hr_free_buf(out) };
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Pace, Session};
@@ -337,5 +376,39 @@ mod tests {
         let later = t + Duration::from_secs(3600);
         let free = (0..100).filter(|_| p.wait(later).is_zero()).count();
         assert_eq!(free, 20);
+    }
+
+    #[test]
+    fn a_torrent_is_made_with_what_was_asked_and_can_be_stopped() {
+        let dir = std::env::temp_dir().join(format!("honryuu-make-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("show/sub")).unwrap();
+        std::fs::write(dir.join("show/a.txt"), vec![7u8; 100_000]).unwrap();
+        std::fs::write(dir.join("show/sub/b.txt"), b"world").unwrap();
+        let path = dir.join("show").to_string_lossy().into_owned();
+        let mut seen = 0;
+        let t = super::make_torrent_for(&path, "udp://tracker.example.org:6969/announce\nhttps://t.example.net/a", "https://mirror.example.org/", true, |done, all| {
+            assert!(done >= 1 && done <= all);
+            seen = done;
+            true
+        })
+        .unwrap();
+        assert!(seen >= 1);
+        let info = String::from_utf8(super::inspect(&t).unwrap()).unwrap();
+        let lines: Vec<&str> = info.lines().collect();
+        assert_eq!(lines[1], "show");
+        // With the padding between files that v1 and v2 together need.
+        assert!(lines[2].parse::<u64>().unwrap() >= 100_005);
+        assert!(lines.iter().any(|l| *l == "100000 show\\a.txt" || *l == "100000 show/a.txt"), "{info}");
+        assert_eq!(lines[3], "1");
+        assert!(lines.iter().any(|l| l.ends_with("sub\\b.txt") || l.ends_with("sub/b.txt")), "{info}");
+        // Both trackers, each in a tier of its own, and the web seed, are in it.
+        let text = String::from_utf8_lossy(&t);
+        assert!(text.contains("tracker.example.org") && text.contains("t.example.net") && text.contains("mirror.example.org"));
+        assert!(text.contains("piece layers"), "v2 too");
+        // Without anything to do with this PC: no creator, no paths.
+        assert!(!text.contains(&*dir.to_string_lossy()) && !text.contains("created by"));
+        assert_eq!(super::make_torrent_for(&path, "", "", false, |_, _| false), Err("stopped".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

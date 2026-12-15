@@ -631,6 +631,63 @@ function magnet(given = "", outside = false) {
   linkBox = link;
 }
 
+/** Makes a torrent of a file or folder from the download folder, saves it, and shares it. */
+function share() {
+  let what = null, making = false;
+  const wrong = h("p.wrong", { role: "alert" }), status = h("p.hint", { role: "status" });
+  const picked = h("p.picked", {}, "Nothing chosen yet. Only what's inside your download folder can be shared.");
+  const trackers = h("textarea", { spellcheck: false, placeholder: "udp://tracker.example.org:6969/announce", "aria-label": "Trackers, one per line" });
+  const seeds = h("textarea.small", { spellcheck: false, placeholder: "https://example.org/files/", "aria-label": "Web seeds, one per line" });
+  const priv = h("input", { type: "checkbox" }), now = h("input", { type: "checkbox", checked: true });
+  const go = h("button.go", { disabled: true }, "Make");
+  const pick = async folder => {
+    if (making) return;
+    text(wrong, "");
+    try {
+      const p = await invoke("make_pick", { folder });
+      if (!p) return;
+      what = p;
+      text(picked, `${p.name}: ${count(p.files, "file", "files")}, ${bytes(p.bytes)}`);
+      go.disabled = false;
+    } catch (e) { text(wrong, String(e)); }
+  };
+  box(close => {
+    go.addEventListener("click", async () => {
+      if (making) { invoke("make_stop").catch(bad); return; }
+      if (!what) return;
+      making = true;
+      text(wrong, "");
+      go.textContent = "Stop";
+      status.textContent = "Reading its files…";
+      const off = listen("make-progress", ev => {
+        const { done, all } = ev.payload;
+        if (all) status.textContent = `Reading its files… ${Math.floor(done * 100 / all)}%`;
+      });
+      try {
+        const r = await invoke("make_torrent", { path: what.path, trackers: trackers.value, webSeeds: seeds.value, private: priv.checked, share: now.checked });
+        close();
+        toast("good", r.saved && r.shared ? "Saved, and it's shared now." : r.saved ? "The torrent file is saved." : r.shared ? "It's shared now. The torrent file wasn't saved." : "Made, but not saved: you closed the window that asked where.");
+        if (r.shared) news();
+      } catch (e) { text(wrong, String(e)); status.textContent = ""; }
+      finally { making = false; go.textContent = "Make"; (await off)(); }
+    });
+    return [
+      h("h2", {}, "Share your own files"),
+      h("p", {}, "Honryuu makes a torrent file you can give to others. It's read by the boxed download part, so it has to be in your download folder."),
+      h("div.inside", {},
+        h("div.picks", {}, h("button.plain", { onclick: () => pick(false) }, "A file…"), h("button.plain", { onclick: () => pick(true) }, "A folder…")),
+        picked,
+        h("label.field-name", {}, "Trackers, one per line"), trackers,
+        h("label.field-name", {}, "Web seeds, if it's on a website too"), seeds,
+        h("label.check", {}, priv, "Private: only through its trackers, no DHT or peer exchange"),
+        h("label.check", {}, now, "Share it now"),
+        h("p.hint", {}, "Without a tracker, others find it through the DHT. Everyone who gets the torrent sees its trackers and web seeds, and the names of its files."),
+        status, wrong),
+      h("footer", {}, h("span.left"), h("button.plain", { onclick: () => { if (making) invoke("make_stop").catch(bad); close(); } }, "Cancel"), go),
+    ];
+  });
+}
+
 /** What Windows opened with Honryuu: a torrent file, or a magnet link on a website. */
 let fetching = false, moreOpened = false;
 async function opened() {

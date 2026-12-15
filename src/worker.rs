@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{BufReader, Write};
 use std::path::{Component, Path};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -236,7 +237,18 @@ pub fn run() -> i32 {
     let mut refused = Refusals::default();
     let mut last_marks = Instant::now();
     let mut last_command = Instant::now();
+    // Making a torrent reads and hashes for a while: in a thread of its own, one at a time.
+    let (made_tx, made_rx) = mpsc::channel::<FromWorker>();
+    let mut making: Option<(u32, Arc<AtomicBool>)> = None;
     loop {
+        while let Ok(m) = made_rx.try_recv() {
+            if let FromWorker::Made(t, _) = &m {
+                if making.as_ref().is_some_and(|(mt, _)| mt == t) {
+                    making = None;
+                }
+            }
+            send(&mut out, m);
+        }
         // Wait for libtorrent events (or a short nap before it has started).
         match &ses {
             Some(s) => {
@@ -364,6 +376,34 @@ pub fn run() -> i32 {
                 ToWorker::ProbeRead(p) => send(&mut out, FromWorker::Probe(probe_read(&p))),
                 ToWorker::ProbeWrite(p) => send(&mut out, FromWorker::Probe(probe_write(&p))),
                 ToWorker::ProbeConnect(a) => send(&mut out, FromWorker::Probe(probe_connect(&a))),
+                ToWorker::Make { token, path, trackers, web_seeds, private } => {
+                    if making.is_some() {
+                        send(&mut out, FromWorker::Made(token, Err("busy".into())));
+                        continue;
+                    }
+                    let stop = Arc::new(AtomicBool::new(false));
+                    making = Some((token, stop.clone()));
+                    let tx = made_tx.clone();
+                    std::thread::spawn(move || {
+                        let mut last = Instant::now();
+                        let r = wall::make_torrent_for(&path, &trackers, &web_seeds, private, |done, all| {
+                            if last.elapsed() >= Duration::from_millis(250) || done == all {
+                                last = Instant::now();
+                                let _ = tx.send(FromWorker::Making(token, done, all));
+                            }
+                            !stop.load(Ordering::Relaxed)
+                        });
+                        let r = r.and_then(|b| if b.len() > crate::making::MOST_TORRENT { Err("too big".into()) } else { Ok(b) });
+                        let _ = tx.send(FromWorker::Made(token, r));
+                    });
+                }
+                ToWorker::StopMaking(token) => {
+                    if let Some((t, stop)) = &making {
+                        if *t == token {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
                 ToWorker::Quit => {
                     // Stop libtorrent; the supervisor ends us anyway after a few seconds.
                     drop(ses.take());

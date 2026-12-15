@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -55,6 +55,10 @@ pub enum Act {
 
 pub enum Command {
     Inspect { torrent: Vec<u8>, reply: Reply<Info> },
+    /// A .torrent for a file or folder inside the download folder, checked before (`making.rs`).
+    /// `progress`: pieces done in the upper half, all in the lower.
+    Make { path: PathBuf, trackers: String, web_seeds: String, private: bool, progress: Arc<AtomicU64>, reply: Reply<Vec<u8>> },
+    StopMaking,
     /// `choose`: it waits, paused and with every file left out, until the user has chosen
     /// its files (`Chosen`). A magnet link always does once its files are known.
     /// `labels`: its labels from the start. The first one with a folder of its own decides where it goes.

@@ -117,6 +117,15 @@ int hr_make_torrent(const char* path, int piece_size, uint8_t** out, size_t* out
                     char* err, size_t errlen);
 void hr_free_buf(uint8_t* p);
 
+/* Makes a .torrent to share a file or folder (v1 and v2 together). trackers and
+ * web_seeds: one address per line, or NULL. Each tracker line gets a tier of its
+ * own. progress is called after every piece with how many are done and how many
+ * there are; it returns 0 to go on, anything else stops it ("stopped"). */
+typedef int (*hr_progress_fn)(void* ctx, uint32_t done, uint32_t total);
+int hr_make_torrent_for(const char* path, const char* trackers, const char* web_seeds,
+                        int is_private, hr_progress_fn progress, void* ctx,
+                        uint8_t** out, size_t* out_len, char* err, size_t errlen);
+
 #ifdef __cplusplus
 }
 #endif

@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -551,6 +551,7 @@ pub struct Supervisor {
     /// How many run past the queue, as the worker knows it.
     past: u32,
     inspecting: HashMap<u32, Reply<Info>>,
+    making: Option<(u32, Arc<AtomicU64>, Reply<Vec<u8>>)>,
     asks: Vec<Ask>,
     /// Waits for libtorrent to let go of the files.
     to_bin: HashMap<String, (Instant, Vec<PathBuf>)>,
@@ -660,6 +661,7 @@ impl Supervisor {
             adding: HashMap::new(),
             past: 0,
             inspecting: HashMap::new(),
+            making: None,
             asks: Vec::new(),
             to_bin: HashMap::new(),
             to_move: VecDeque::new(),
@@ -839,6 +841,9 @@ impl Supervisor {
         self.adding.clear();
         self.past = self.past_queue(Path::new(""));
         self.inspecting.clear();
+        if let Some((_, _, reply)) = self.making.take() {
+            let _ = reply.send(Err("The download part stopped meanwhile. Try again.".into()));
+        }
         let asks = std::mem::take(&mut self.asks);
         self.not_removed(&asks);
     }
@@ -1172,6 +1177,30 @@ impl Supervisor {
                 self.token = self.token.wrapping_add(1);
                 self.inspecting.insert(self.token, reply);
                 self.send(ToWorker::Inspect { token: self.token, torrent });
+            }
+            Command::Make { path, trackers, web_seeds, private, progress, reply } => {
+                if self.worker.is_none() {
+                    let _ = reply.send(Err(NOT_YET.into()));
+                    return;
+                }
+                if self.making.is_some() {
+                    let _ = reply.send(Err("Honryuu is already making one. Wait until it's done.".into()));
+                    return;
+                }
+                // Checked again here: the box may only read inside the download folder.
+                let Some(path) = crate::making::within(&self.cfg.download_dir, &path) else {
+                    let _ = reply.send(Err("Only what's inside your download folder can be shared. Move it there first.".into()));
+                    return;
+                };
+                self.token = self.token.wrapping_add(1);
+                self.making = Some((self.token, progress, reply));
+                let path = path.to_string_lossy().into_owned();
+                self.send(ToWorker::Make { token: self.token, path, trackers, web_seeds, private });
+            }
+            Command::StopMaking => {
+                if let Some((token, _, _)) = &self.making {
+                    self.send(ToWorker::StopMaking(*token));
+                }
             }
             Command::Add { source, paused, in_order, prio, choose, labels, reply } => {
                 let file = self.torrents_dir().join(rand::name());
@@ -1960,6 +1989,25 @@ impl Supervisor {
                     let _ = reply.send(r.and_then(|b| view::parse_info(&b).ok_or_else(|| "unreadable".into())));
                 }
             }
+            FromWorker::Making(token, done, all) => {
+                if let Some((_, progress, _)) = self.making.as_ref().filter(|m| m.0 == token) {
+                    progress.store((done as u64) << 32 | all as u64, Ordering::Relaxed);
+                }
+            }
+            FromWorker::Made(token, r) => {
+                if self.making.as_ref().is_some_and(|m| m.0 == token) {
+                    let (_, _, reply) = self.making.take().unwrap();
+                    let r = r.map_err(|e| match e.as_str() {
+                        "stopped" => "Stopped.".to_string(),
+                        "too big" => "Its list of files would be too big for a torrent. Share it in smaller parts.".to_string(),
+                        _ => {
+                            self.worker_log(format!("making a torrent: {e}"));
+                            "It couldn't be read to the end. Check that nothing else has its files open, then try again.".to_string()
+                        }
+                    });
+                    let _ = reply.send(r);
+                }
+            }
             FromWorker::Event { kind, text, blob } => self.handle_event(&kind, &text, blob),
             FromWorker::Probe(r) => self.worker_log(format!("box test: {r}")),
             FromWorker::Error(e) => self.worker_log(format!("worker says: {e}")),
@@ -2488,7 +2536,7 @@ impl Supervisor {
         loop {
             let file = self.home.join("stop");
             // Somebody waits for an answer: look more often.
-            let waiting = !(self.adding.is_empty() && self.inspecting.is_empty() && self.asks.is_empty());
+            let waiting = !(self.adding.is_empty() && self.inspecting.is_empty() && self.asks.is_empty() && self.making.is_none());
             if !self.commands(Duration::from_millis(if waiting { 4 } else { 100 })) || (self.window.is_none() && file.exists()) {
                 let _ = fs::remove_file(file);
                 self.finish();
