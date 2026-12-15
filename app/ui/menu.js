@@ -158,6 +158,17 @@ function labelMenu(x, y, ids) {
     { name: "New label…", run: () => newLabel(ids) },
   ]);
 }
+/** Labels to give a torrent while adding it: the known ones to pick, and a new one to type. */
+function labelPicker() {
+  const known = [...new Set([...rows.values()].flatMap(r => r.labels))].sort(byName.compare).slice(0, 12), on = new Set();
+  const fresh = h("input.field.tagname", { maxLength: 40, spellcheck: false, placeholder: "New label", "aria-label": "New label" });
+  const tags = known.map(l => {
+    const b = h("button.tag", { type: "button", "aria-pressed": "false", onclick: () => { const v = !on.has(l); if (v) on.add(l); else on.delete(l); b.setAttribute("aria-pressed", String(v)); } }, h("i", { style: `background:${dot(l)}` }), l);
+    return b;
+  });
+  return { e: h("div.tags", { role: "group", "aria-label": "Labels" }, h("span.hint", {}, "Labels"), ...tags, fresh), value: () => [...on, ...(fresh.value.trim() ? [fresh.value.trim()] : [])] };
+}
+
 function newLabel(ids) {
   const name = h("input.field.wide", { autofocus: true, maxLength: 40, spellcheck: false, placeholder: "Films, Linux, for Sunday…", "aria-label": "Name of the label" });
   box(close => {

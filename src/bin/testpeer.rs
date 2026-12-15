@@ -701,7 +701,7 @@ fn chain_check(dir: &Path, exe: &Path, adapter: &str) -> Result<(), String> {
     let theirs = sums(&down);
     let add = |r: &Running, b: &[u8]| -> Result<String, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let _ = r.tx.send(Command::Add { source: Source::Torrent(b.to_vec()), paused: false, in_order: false, prio: Vec::new(), choose: false, reply: tx });
+        let _ = r.tx.send(Command::Add { source: Source::Torrent(b.to_vec()), paused: false, in_order: false, prio: Vec::new(), choose: false, labels: Vec::new(), reply: tx });
         rx.recv_timeout(Duration::from_secs(20)).map_err(|e| e.to_string())?
     };
     let files = |r: &Running, i: &str| -> Vec<String> {

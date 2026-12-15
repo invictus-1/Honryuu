@@ -530,7 +530,7 @@ function lookAt(found) {
       const prio = f.files.every(x => x[3] > 0) ? [] : prios(f.files);
       try {
         if (f.choose) await invoke("chosen", { id: f.choose, paused: later.checked, inOrder: inOrder.checked, prio });
-        else await invoke("add", { what: { token: f.token, paused: later.checked, in_order: inOrder.checked, prio } });
+        else await invoke("add", { what: { token: f.token, paused: later.checked, in_order: inOrder.checked, prio, labels: tags ? tags.value() : [] } });
         Scene.drop();
       } catch (e) { toast("bad", `${f.name}: ${e}`); }
     });
@@ -539,7 +539,9 @@ function lookAt(found) {
   // Cancel takes the waiting ones out; Escape only closes, and they keep waiting.
   const cancel = close => { unchosen(found); close(); };
   const known = found.some(f => f.choose) && h("p", {}, found.length === 1 ? "Its list of files has arrived. Nothing has been downloaded yet: choose what you want." : "Their lists of files have arrived. Nothing has been downloaded yet: choose what you want.");
-  const extras = h("div.inside", {}, h("label.check", {}, later, "Add it paused"), h("label.check", {}, inOrder, "Download in order, from start to end"));
+  // Ones that waited for a choice keep their folder: labels for them come from the menu afterwards.
+  const tags = !found.some(f => f.choose) && labelPicker();
+  const extras = h("div.inside", {}, h("label.check", {}, later, "Add it paused"), h("label.check", {}, inOrder, "Download in order, from start to end"), tags && tags.e);
   // The window only gets the first 20,000 files of each, also when several come together.
   const limited = found.some(f => f.files.length >= 20000);
   const limit = limited && h("div.alert", {}, "Only the first 20,000 files are shown and checked. The others download too, without a warning.");
@@ -601,7 +603,7 @@ function magnet(given = "", outside = false) {
     return;
   }
   const link = h("textarea", { autofocus: !outside, spellcheck: false, placeholder: "magnet:?xt=urn:btih:…", value: given, "aria-label": "Magnet links" });
-  const wrong = h("p.wrong", { role: "alert" }), later = h("input", { type: "checkbox" }), go = h("button.go", {}, "Add");
+  const wrong = h("p.wrong", { role: "alert" }), later = h("input", { type: "checkbox" }), go = h("button.go", {}, "Add"), tags = labelPicker();
   box(close => {
     go.addEventListener("click", async () => {
       const links = words(link.value), now = new Set(links.slice(0, 100)), left = [];
@@ -609,7 +611,7 @@ function magnet(given = "", outside = false) {
       go.disabled = true;
       let why = "";
       for (const l of now) {
-        try { await invoke("add_magnet", { link: l, paused: later.checked }); Scene.drop(); } catch (e) { left.push(l); why = String(e); }
+        try { await invoke("add_magnet", { link: l, paused: later.checked, labels: tags.value() }); Scene.drop(); } catch (e) { left.push(l); why = String(e); }
       }
       go.disabled = false;
       news();
@@ -622,7 +624,7 @@ function magnet(given = "", outside = false) {
     link.addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); go.click(); } });
     return [
       h("h2", {}, "Add a magnet link"), h("p", {}, "One link per line. Once its list of files arrives, you choose what to download. Nothing is downloaded before that."),
-      h("div.inside", {}, link, wrong, h("label.check", {}, later, "Add it paused")),
+      h("div.inside", {}, link, wrong, h("label.check", {}, later, "Add it paused"), tags.e),
       h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Cancel"), go),
     ];
   }, { outside, onclose: () => { linkBox = null; } });
@@ -948,6 +950,24 @@ function password(c, button) {
 for (const e of ["pointerdown", "pointermove", "keydown", "wheel"]) addEventListener(e, () => { used = Date.now(); }, { passive: true, capture: true });
 setInterval(() => { if (guarded && Date.now() - used > 600000) invoke("gate_close").catch(() => {}); }, 30000);
 
+/** Labels that have a folder of their own inside the download folder. */
+function labelFolders(c) {
+  const known = [...new Set([...rows.values()].flatMap(r => r.labels), ...c.label_folders)].sort(byName.compare).slice(0, 30);
+  if (!known.length) return set("A folder for each label", "Once you have labels, each one can get a folder of its own here. Torrents added with it go there.");
+  const sep = c.folder.endsWith("\\") ? "" : "\\";
+  return h("div", {}, set("A folder for each label", "Torrents added with such a label go into its folder, inside your download folder. Ones already in your list stay where they are."), known.map(l => {
+    const on = c.label_folders.includes(l), b = h("button.switch", { role: "switch", "aria-label": `A folder for “${l}”`, "aria-checked": String(on) });
+    b.addEventListener("click", () => {
+      const now = b.getAttribute("aria-checked") !== "true";
+      invoke("set", { name: "label_folder", value: [l, now] }).then(() => {
+        b.setAttribute("aria-checked", String(now));
+        c.label_folders = now ? [...c.label_folders, l] : c.label_folders.filter(x => x !== l);
+      }).catch(e => toast("bad", String(e)));
+    });
+    return set(h("span", {}, chip(l)), `${c.folder}${sep}${l}`, b);
+  }));
+}
+
 /** Asks GitHub through the VPN whether there's a newer Honryuu, and offers it. */
 async function updates(button) {
   const was = button.textContent;
@@ -1138,6 +1158,8 @@ async function settings() {
       set("Stop sharing after", "Of the torrent's own size. 100% gives back as much as you took, 0 never stops.", field(c, "stop_percent", { max: 1000000 }), "%"),
       set("Or after", "0 never stops.", field(c, "stop_minutes", { max: 100000, times: 60 }), "hours"),
       forgetting(c),
+      h("h3", {}, "Labels"),
+      labelFolders(c),
       h("h3", {}, "Watched folder"),
       watching(c),
       h("h3", {}, "Closing and starting"),

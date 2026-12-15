@@ -81,7 +81,7 @@ fn look(app: &App, w: &mut Watching) {
             if lock(&app.view).rows.contains_key(&info.id) {
                 return Ok(None);
             }
-            match app.ask(|reply| Command::Add { source: Source::Torrent(bytes), paused: !c.watch_start, in_order: false, prio: vec![], choose: true, reply }) {
+            match app.ask(|reply| Command::Add { source: Source::Torrent(bytes), paused: !c.watch_start, in_order: false, prio: vec![], choose: true, labels: vec![], reply }) {
                 Ok(_) => Ok(Some(info)),
                 Err(e) if e.to_lowercase().contains("already") => Ok(None),
                 Err(e) => Err(e),

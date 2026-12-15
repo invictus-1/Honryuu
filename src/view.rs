@@ -57,7 +57,8 @@ pub enum Command {
     Inspect { torrent: Vec<u8>, reply: Reply<Info> },
     /// `choose`: it waits, paused and with every file left out, until the user has chosen
     /// its files (`Chosen`). A magnet link always does once its files are known.
-    Add { source: Source, paused: bool, in_order: bool, prio: Vec<u8>, choose: bool, reply: Reply<String> },
+    /// `labels`: its labels from the start. The first one with a folder of its own decides where it goes.
+    Add { source: Source, paused: bool, in_order: bool, prio: Vec<u8>, choose: bool, labels: Vec<String>, reply: Reply<String> },
     /// The .torrent of one that waits for the user's choice, and whether it was meant to stay paused.
     Choosing { id: String, reply: Reply<(Vec<u8>, bool)> },
     /// What the user chose for one that waited. `prio` empty = everything.

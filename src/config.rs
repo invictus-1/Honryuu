@@ -57,6 +57,9 @@ pub struct Config {
     pub on_close: u32,
     /// Remember every torrent that was ever in the list (encrypted).
     pub history: bool,
+    /// Labels with a folder of their own, inside the download folder and named like the label. A
+    /// torrent added with one goes there.
+    pub label_folders: Vec<String>,
 }
 
 impl Default for Config {
@@ -90,6 +93,7 @@ impl Default for Config {
             forget_days: 0,
             on_close: 0,
             history: true,
+            label_folders: Vec::new(),
         }
     }
 }
@@ -178,6 +182,11 @@ impl Config {
                 "pex" => flag(&mut c.pex),
                 "slow_on" => flag(&mut c.slow_on),
                 "slow_plan" => flag(&mut c.slow_plan),
+                "label_folder" => {
+                    if let Some(l) = crate::store::label(v).filter(|l| Self::folder_name_ok(l) && c.label_folders.len() < 30 && !c.label_folders.contains(l)) {
+                        c.label_folders.push(l);
+                    }
+                }
                 _ => {
                     if let Some(x) = c.number(k) {
                         *x = v.parse().unwrap_or(*x);
@@ -195,6 +204,16 @@ impl Config {
             return Err("no download folder set".into());
         }
         Ok(c)
+    }
+
+    /// Whether a label can be a folder's name.
+    pub fn folder_name_ok(label: &str) -> bool {
+        crate::relocate::name_for_disk(label).is_ok() && !label.is_empty() && !label.starts_with('.')
+    }
+
+    /// Where a torrent with these labels goes: the folder of the first of them that has one.
+    pub fn folder_for(&self, labels: &[String]) -> PathBuf {
+        labels.iter().find(|l| self.label_folders.contains(l)).map_or_else(|| self.download_dir.clone(), |l| self.download_dir.join(l))
     }
 
     pub fn save(&self, home: &Path) -> std::io::Result<()> {
@@ -218,6 +237,9 @@ impl Config {
         );
         text.push_str(&format!("slow_on={}\nslow_plan={}\nhistory={}\npex={}\n", self.slow_on, self.slow_plan, self.history, self.pex));
         text.push_str(&format!("watch={}\nwatch_dir={}\nwatch_start={}\n", self.watch, self.watch_dir.display(), self.watch_start));
+        for l in &self.label_folders {
+            text.push_str(&format!("label_folder={l}\n"));
+        }
         let mut me = self.clone();
         for k in NUMBERS {
             text.push_str(&format!("{k}={}\n", me.number(k).map(|x| *x).unwrap_or(0)));
@@ -257,6 +279,23 @@ mod tests {
         assert_eq!((old.active_downloads, old.active_seeds), (MOST, MOST));
         assert!(d.slow_plan && d.require_vpn && d.download_dir == c.download_dir);
         assert!(d.watch && d.watch_dir == c.watch_dir && !d.watch_start);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_label_can_have_its_own_folder_inside_the_download_folder() {
+        let home = std::env::temp_dir().join(format!("honryuu-conf-labels-{}", std::process::id()));
+        let mut c = Config { download_dir: "D:\\T".into(), label_folders: vec!["Films".into(), "音楽 2".into()], ..Config::default() };
+        c.vpn.guid = "{x}".into();
+        c.save(&home).unwrap();
+        // Odd ones written by hand never get in: not a folder's name, a way out, or twice.
+        let text = fs::read_to_string(Config::path(&home)).unwrap() + "label_folder=..\\x\nlabel_folder=a:b\nlabel_folder=CON\nlabel_folder=Films\nlabel_folder=.hidden\n";
+        fs::write(Config::path(&home), text).unwrap();
+        let d = Config::load(&home).unwrap();
+        assert_eq!(d.label_folders, ["Films", "音楽 2"]);
+        assert_eq!(d.folder_for(&["Linux".into(), "音楽 2".into()]), Path::new("D:\\T\\音楽 2"));
+        assert_eq!(d.folder_for(&["Linux".into()]), Path::new("D:\\T"));
+        assert_eq!(d.folder_for(&[]), Path::new("D:\\T"));
         let _ = fs::remove_dir_all(home);
     }
 

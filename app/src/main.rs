@@ -464,12 +464,14 @@ struct Choice {
     in_order: bool,
     /// One per file of the torrent, 0 = leave out. Empty = everything.
     prio: Vec<u8>,
+    #[serde(default)]
+    labels: Vec<String>,
 }
 
 #[tauri::command(async)]
 fn add(app: State<App>, what: Choice) -> Res<String> {
     let bytes = lock(&app.looked).get(&what.token).cloned().ok_or("Choose the torrent again.")?;
-    let r = app.ask(|reply| Command::Add { source: Source::Torrent(bytes), paused: what.paused, in_order: what.in_order, prio: what.prio, choose: false, reply });
+    let r = app.ask(|reply| Command::Add { source: Source::Torrent(bytes), paused: what.paused, in_order: what.in_order, prio: what.prio, choose: false, labels: what.labels, reply });
     lock(&app.looked).remove(&what.token);
     r.map_err(|e| plain(&e))
 }
@@ -497,12 +499,12 @@ fn chosen(app: State<App>, id: String, paused: bool, in_order: bool, prio: Vec<u
 }
 
 #[tauri::command(async)]
-fn add_magnet(app: State<App>, link: String, paused: bool) -> Res<String> {
+fn add_magnet(app: State<App>, link: String, paused: bool, labels: Option<Vec<String>>) -> Res<String> {
     let link = link.trim().to_string();
     if !link.to_lowercase().starts_with("magnet:?") || link.len() > 64 * 1024 || link.contains(char::is_whitespace) {
         return Err("That isn't a magnet link. It starts with \"magnet:?\".".into());
     }
-    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused, in_order: false, prio: vec![], choose: true, reply }).map_err(|e| plain(&e))
+    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused, in_order: false, prio: vec![], choose: true, labels: labels.unwrap_or_default(), reply }).map_err(|e| plain(&e))
 }
 
 // ---------- what Windows opens with us ----------
@@ -759,7 +761,7 @@ fn history(app: State<App>) -> Vec<Value> {
 #[tauri::command(async)]
 fn add_again(app: State<App>, id: String) -> Res<String> {
     let link = lock(&app.book).history.get(&id).map(|e| e.link.clone()).filter(|l| !l.is_empty()).ok_or("There's no link saved for this one.")?;
-    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused: false, in_order: false, prio: vec![], choose: true, reply }).map_err(|e| plain(&e))
+    app.ask(|reply| Command::Add { source: Source::Magnet(link), paused: false, in_order: false, prio: vec![], choose: true, labels: vec![], reply }).map_err(|e| plain(&e))
 }
 
 fn saved(ok: bool) -> Res<()> {
@@ -797,7 +799,7 @@ fn settings(app: State<App>) -> Res<Value> {
     let mut v = json!({
         "vpn": c.vpn.guid, "vpn_name": c.vpn.friendly_name, "folder": c.download_dir.to_string_lossy(),
         "dht": c.dht, "pex": c.pex, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
-        "require_vpn": c.require_vpn, "gate": gate::has(), "firewall": lock(&FIREWALL).map(firewall::Lock::word), "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start,
+        "require_vpn": c.require_vpn, "gate": gate::has(), "firewall": lock(&FIREWALL).map(firewall::Lock::word), "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start, "label_folders": c.label_folders,
     });
     for k in NUMBERS {
         v[k] = json!(c.number(k).map(|x| *x));
@@ -819,6 +821,20 @@ fn set(app: State<App>, name: String, value: Value) -> Res<()> {
         "slow_plan" => c.slow_plan = flag()?,
         "history" => c.history = flag()?,
         "watch_start" => c.watch_start = flag()?,
+        // value: [label, on]. Only names that can be a folder; it's made when a torrent goes there.
+        "label_folder" => {
+            let (l, on) = value.as_array().and_then(|a| Some((honryuu::store::label(a.first()?.as_str()?)?, a.get(1)?.as_bool()?))).ok_or("a label")?;
+            c.label_folders.retain(|x| *x != l);
+            if on {
+                if !honryuu::config::Config::folder_name_ok(&l) {
+                    return Err("That label can't be a folder's name. Leave out \\ / : * ? \" < > | and a dot or space at the end.".into());
+                }
+                if c.label_folders.len() >= 30 {
+                    return Err("At most 30 labels can have a folder of their own.".into());
+                }
+                c.label_folders.push(l);
+            }
+        }
         "natpmp" => {
             c.natpmp = flag()?;
             again = true;

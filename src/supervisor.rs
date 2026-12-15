@@ -1173,13 +1173,22 @@ impl Supervisor {
                 self.inspecting.insert(self.token, reply);
                 self.send(ToWorker::Inspect { token: self.token, torrent });
             }
-            Command::Add { source, paused, in_order, prio, choose, reply } => {
+            Command::Add { source, paused, in_order, prio, choose, labels, reply } => {
                 let file = self.torrents_dir().join(rand::name());
                 let (file, bytes) = match source {
                     Source::Torrent(b) => (file.with_extension("torrent"), b),
                     Source::Magnet(m) => (file.with_extension("magnet"), m.into_bytes()),
                 };
-                let mut prefs = Prefs { added: crate::unix_now(), folder: self.cfg.download_dir.clone(), paused, in_order, prio, look: true, ..Prefs::default() };
+                let mut labels: Vec<String> = labels.iter().filter_map(|l| store::label(l)).take(20).collect();
+                labels.sort();
+                labels.dedup();
+                // A label's own folder lies inside the download folder: the box may use it already.
+                let folder = self.cfg.folder_for(&labels);
+                if folder != self.cfg.download_dir && fs::create_dir_all(&folder).is_err() {
+                    let _ = reply.send(Err("The label's folder couldn't be made. Check that the download folder's drive is connected.".into()));
+                    return;
+                }
+                let mut prefs = Prefs { added: crate::unix_now(), folder, paused, in_order, prio, look: true, labels, ..Prefs::default() };
                 if choose && is_torrent(&file) {
                     wait_for_choice(&mut prefs, &bytes);
                 }
