@@ -40,7 +40,9 @@ pub struct Prefs {
     pub look: bool,
     /// Its files are known, and it waits until the user has seen and chosen them:
     /// 1 = then it starts, 2 = then it stays paused. Until then it's paused and
-    /// every file is left out, so nothing is fetched.
+    /// every file is left out, so nothing is fetched. 3 = found by a feed that
+    /// may start by itself: once its files are known it starts, unless one of
+    /// them can run something; then it waits like 1.
     pub choose: u8,
 }
 
@@ -71,7 +73,7 @@ impl Prefs {
                 "in_order" => p.in_order = v == "1",
                 "enough" => p.enough = v == "1",
                 "look" => p.look = v == "1",
-                "choose" => p.choose = v.parse::<u8>().unwrap_or(1).min(2),
+                "choose" => p.choose = v.parse::<u8>().unwrap_or(1).min(3),
                 "had" => p.had = v.split_once('\t').map_or((0, 0), |(d, u)| (d.parse().unwrap_or(0), u.parse().unwrap_or(0))),
                 "name" => p.name = v.into(),
                 "labels" => p.labels = v.split('\t').filter(|l| !l.is_empty()).map(String::from).collect(),

@@ -80,6 +80,8 @@ pub enum Command {
     Remove { ids: Vec<String>, files: bool },
     /// Changes that work at once. A new VPN or folder needs a new supervisor.
     Settings(Box<Config>),
+    /// Feeds and rules (feeds.rs).
+    Feeds { ask: crate::feeds::Ask, reply: Reply<crate::feeds::Answer> },
     Quit,
 }
 
@@ -200,6 +202,8 @@ pub struct View {
     /// has to start from an empty list.
     pub forgotten: u64,
     pub notices: VecDeque<Notice>,
+    /// Feeds, rules and what they found. Without links: those can hold personal keys.
+    pub feeds: crate::feeds::Board,
 }
 
 pub type Shared = Arc<Mutex<View>>;
@@ -208,7 +212,7 @@ impl Default for View {
     fn default() -> Self {
         // Starts at 1, so that the very first change is newer than "I've seen
         // everything up to the start".
-        View { rev: 1, light: Light::default(), rows: BTreeMap::new(), removed: VecDeque::new(), forgotten: 0, notices: VecDeque::new() }
+        View { rev: 1, light: Light::default(), rows: BTreeMap::new(), removed: VecDeque::new(), forgotten: 0, notices: VecDeque::new(), feeds: Default::default() }
     }
 }
 

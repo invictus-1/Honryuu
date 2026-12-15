@@ -12,7 +12,9 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenIsAppContainer, TOKEN_QUERY};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use crate::fetch::{self, Way};
 use crate::proto::{read_line, FromWorker, ToWorker, MAX_LINE};
+use crate::tls::Trust;
 use crate::wall::{self, NameServer, Session};
 
 pub fn in_box() -> bool {
@@ -202,6 +204,43 @@ fn mark_some(s: &Session, folders: &HashMap<String, String>, unmarked: &mut Vec<
     }
 }
 
+/// Feeds and their .torrents are read on threads of their own, so that
+/// libtorrent never waits for a slow site.
+struct Fetcher {
+    jobs: mpsc::SyncSender<(u32, bool, String)>,
+    done: mpsc::Receiver<(u32, Result<Vec<u8>, String>)>,
+}
+
+impl Fetcher {
+    /// `allow`: test runs only, the one address of the home network that may be reached.
+    fn new(allow: Option<std::net::Ipv4Addr>) -> Fetcher {
+        let (jobs, rx) = mpsc::sync_channel::<(u32, bool, String)>(64);
+        let (tx, done) = mpsc::channel();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..crate::feeds::AT_ONCE {
+            let (rx, tx) = (rx.clone(), tx.clone());
+            std::thread::spawn(move || loop {
+                let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((token, feed, url)) = next else { return };
+                // Asked once per reading: the VPN can have changed meanwhile.
+                let r = match wall::name_server() {
+                    None => Err("novpn".to_string()),
+                    Some(ns) => {
+                        let own = crate::adapters::list().into_iter().flat_map(|a| a.ipv4).collect();
+                        let resolve = move |n: &str| crate::dns::resolve(n, ns.server, ns.local, ns.if_index, &crate::view::Leaving::default());
+                        let way = Way { via: Some((ns.local, ns.if_index)), resolve: Box::new(resolve), allow, own, trust: Trust::Windows };
+                        if feed { fetch::feed(&url, &way) } else { fetch::torrent(&url, &way) }
+                    }
+                };
+                if tx.send((token, r)).is_err() {
+                    return;
+                }
+            });
+        }
+        Fetcher { jobs, done }
+    }
+}
+
 pub fn run() -> i32 {
     if !in_box() {
         eprintln!("The worker only runs inside its box. Start `honryuu-engine run` instead.");
@@ -231,6 +270,7 @@ pub fn run() -> i32 {
     let mut ses: Option<Session> = None;
 
     let mut test_allow = None;
+    let mut fetcher: Option<Fetcher> = None;
     let mut folders: HashMap<String, String> = HashMap::new();
     let mut unmarked: Vec<Unmarked> = Vec::new();
     let mut refused = Refusals::default();
@@ -265,6 +305,11 @@ pub fn run() -> i32 {
                 }
             }
             None => std::thread::sleep(Duration::from_millis(50)),
+        }
+        if let Some(f) = &fetcher {
+            while let Ok((token, r)) = f.done.try_recv() {
+                send(&mut out, FromWorker::Fetched(token, r));
+            }
         }
         loop {
             let cmd = match rx.try_recv() {
@@ -359,6 +404,12 @@ pub fn run() -> i32 {
                 ToWorker::Report => {
                     if let Some(s) = &ses {
                         s.report()
+                    }
+                }
+                ToWorker::Fetch { token, feed, url } => {
+                    let f = fetcher.get_or_insert_with(|| Fetcher::new(test_allow));
+                    if f.jobs.try_send((token, feed, url)).is_err() {
+                        send(&mut out, FromWorker::Fetched(token, Err("busy".into())));
                     }
                 }
                 ToWorker::ProbeRead(p) => send(&mut out, FromWorker::Probe(probe_read(&p))),

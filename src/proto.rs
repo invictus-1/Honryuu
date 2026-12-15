@@ -38,6 +38,9 @@ pub enum ToWorker {
     Reannounce,
     SaveResume { only_if_needed: bool },
     Report,
+    /// Read a feed (`feed` true) or fetch a .torrent from one, over https
+    /// through the VPN. The address can hold a personal key: never logged.
+    Fetch { token: u32, feed: bool, url: String },
     /// Box tests: try to read or write a file, or reach an address.
     ProbeRead(String),
     ProbeWrite(String),
@@ -73,6 +76,7 @@ impl ToWorker {
             ToWorker::Reannounce => "reannounce".into(),
             ToWorker::SaveResume { only_if_needed } => format!("save_resume {}", *only_if_needed as u8),
             ToWorker::Report => "report".into(),
+            ToWorker::Fetch { token, feed, url } => format!("fetch {token} {} {}", *feed as u8, hex::encode(url.as_bytes())),
             ToWorker::ProbeRead(p) => format!("probe_read {}", hex::encode(p.as_bytes())),
             ToWorker::ProbeWrite(p) => format!("probe_write {}", hex::encode(p.as_bytes())),
             ToWorker::ProbeConnect(a) => format!("probe_connect {}", hex::encode(a.as_bytes())),
@@ -114,6 +118,7 @@ impl ToWorker {
             "reannounce" => ToWorker::Reannounce,
             "save_resume" => ToWorker::SaveResume { only_if_needed: it.next()? == "1" },
             "report" => ToWorker::Report,
+            "fetch" => ToWorker::Fetch { token: it.next()?.parse().ok()?, feed: it.next()? == "1", url: hex::decode_str(it.next()?)? },
             "probe_read" => ToWorker::ProbeRead(hex::decode_str(it.next()?)?),
             "probe_write" => ToWorker::ProbeWrite(hex::decode_str(it.next()?)?),
             "probe_connect" => ToWorker::ProbeConnect(hex::decode_str(it.next()?)?),
@@ -134,6 +139,8 @@ pub enum FromWorker {
     Added(u32, String),
     AddFailed(u32, String),
     Inspected(u32, Result<Vec<u8>, String>),
+    /// A feed's entries (`feeds::encode`) or a .torrent's bytes; or a short code word why not.
+    Fetched(u32, Result<Vec<u8>, String>),
     Event { kind: String, text: String, blob: Option<Vec<u8>> },
     Probe(String),
     Error(String),
@@ -148,6 +155,8 @@ impl FromWorker {
             FromWorker::AddFailed(t, e) => format!("add_failed {t} {}", hex::encode(e.as_bytes())),
             FromWorker::Inspected(t, Ok(b)) => format!("inspected {t} ok {}", some(b)),
             FromWorker::Inspected(t, Err(e)) => format!("inspected {t} bad {}", some(e.as_bytes())),
+            FromWorker::Fetched(t, Ok(b)) => format!("fetched {t} ok {}", some(b)),
+            FromWorker::Fetched(t, Err(e)) => format!("fetched {t} bad {}", some(e.as_bytes())),
             FromWorker::Event { kind, text, blob } => format!(
                 "ev {} {} {}",
                 hex::encode(kind.as_bytes()),
@@ -171,6 +180,12 @@ impl FromWorker {
                 let good = it.next()? == "ok";
                 let b = unsome(it.next()?)?;
                 FromWorker::Inspected(token, if good { Ok(b) } else { Err(clean(String::from_utf8_lossy(&b).into_owned(), 500)) })
+            }
+            "fetched" => {
+                let token = it.next()?.parse().ok()?;
+                let good = it.next()? == "ok";
+                let b = unsome(it.next()?)?;
+                FromWorker::Fetched(token, if good { Ok(b) } else { Err(clean(String::from_utf8_lossy(&b).into_owned(), 100)) })
             }
             "ev" => {
                 let kind = hex::decode_str(it.next()?)?;
@@ -271,6 +286,12 @@ mod tests {
             _ => panic!(),
         }
         assert!(FromWorker::decode("ev zz 00 -").is_none());
+        let f = ToWorker::Fetch { token: 3, feed: true, url: "https://a.example/rss?key=x y".into() };
+        assert!(matches!(ToWorker::decode(&f.encode()), Some(ToWorker::Fetch { token: 3, feed: true, url }) if url == "https://a.example/rss?key=x y"));
+        let r = FromWorker::Fetched(4, Err("status:404".into()));
+        assert!(matches!(FromWorker::decode(&r.encode()), Some(FromWorker::Fetched(4, Err(e))) if e == "status:404"));
+        let r = FromWorker::Fetched(5, Ok(vec![]));
+        assert!(matches!(FromWorker::decode(&r.encode()), Some(FromWorker::Fetched(5, Ok(b))) if b.is_empty()));
         assert!(FromWorker::decode("ready extra").is_none());
         let e = FromWorker::Event { kind: "listen_ok".into(), text: "tcp 1.2.3.4 5".into(), blob: Some(vec![9]) };
         assert!(matches!(FromWorker::decode(&e.encode()), Some(FromWorker::Event { .. })));
