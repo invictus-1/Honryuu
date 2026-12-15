@@ -53,7 +53,7 @@ pub struct Job {
     pub finished: bool,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     pub old: PathBuf,
     pub folder: PathBuf,
@@ -64,6 +64,9 @@ pub struct Plan {
     /// What the box needs at the new place.
     places: Vec<PathBuf>,
     bytes: u64,
+    /// Files that hadn't started yet when it was planned. The box may start one before it's
+    /// paused: then it comes along. Never written down: by then they're steps or nothing.
+    late: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Plan {
@@ -286,7 +289,13 @@ pub fn plan(j: &Job, blob: &[u8]) -> Result<Plan, String> {
         let meta = match fs::symlink_metadata(&from) {
             Ok(m) => m,
             Err(_) if f.wanted && f.size > 0 && f.done >= f.size => return Err(GONE.into()),
-            Err(_) => continue, // nothing of it has arrived
+            Err(_) => {
+                // Nothing of it has arrived yet. If it does before the box lets go, it comes along.
+                if from != to && moving::no_links(&to, &mut links) {
+                    p.late.push((from, to));
+                }
+                continue;
+            }
         };
         if !meta.is_file() || store::inside(&j.old, &f.path).is_none() {
             return Err(LINK.into());
@@ -578,6 +587,26 @@ impl Plan {
 
     /// The whole thing. Only called when the download part has let go.
     pub fn carry_out(&self, home: &Path, torrent: &Path, p: &Progress) -> Outcome {
+        let mut me = self.clone();
+        me.late_ones();
+        me.carry_out_planned(home, torrent, p)
+    }
+
+    /// The box has let go: what started meanwhile joins the rest. Only real files, and never over
+    /// something.
+    fn late_ones(&mut self) {
+        for (from, to) in std::mem::take(&mut self.late) {
+            let Some(rel) = from.strip_prefix(&self.old).ok().and_then(Path::to_str) else { continue };
+            if let Ok(meta) = fs::symlink_metadata(&from) {
+                if meta.is_file() && store::inside(&self.old, rel).is_some() && !there(&to) {
+                    self.bytes += meta.len();
+                    self.steps.push((from, to));
+                }
+            }
+        }
+    }
+
+    fn carry_out_planned(&self, home: &Path, torrent: &Path, p: &Progress) -> Outcome {
         let note = torrent.with_extension(NOTE);
         if !self.write(&note, false) {
             let _ = fs::remove_file(&note);
@@ -786,6 +815,23 @@ mod tests {
         j.to = To::Folder(j.old.clone());
         assert!(plan(&j, FILES).unwrap().nothing());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_starts_meanwhile_comes_along() {
+        for copy in [false, true] {
+            let (dir, j) = set_up("late");
+            fs::remove_file(j.old.join("t\\sub\\b.mp4")).unwrap();
+            // b.mp4 hasn't started: not part of the plan's steps.
+            let mut p = plan(&j, b"5 5 4 t\\a.txt\n-1 0 4 t\\.pad\\3\n3 0 4 t\\sub\\b.mp4\n").unwrap();
+            p.copy = copy;
+            // Now the box starts it, before it's paused.
+            fs::write(j.old.join("t\\sub\\b.mp4"), "new").unwrap();
+            assert!(matches!(p.carry_out(&j.home, &j.torrent, &Progress::default()), Outcome::Done { .. }));
+            assert_eq!(fs::read(dir.join("new\\t\\sub\\b.mp4")).unwrap(), b"new");
+            assert!(!j.old.join("t\\sub\\b.mp4").exists());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

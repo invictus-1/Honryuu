@@ -44,9 +44,6 @@ const MAX_WAITING: usize = 128 * 1024 * 1024;
 /// The worker answers at least once a second. One that says nothing for this
 /// long is frozen. A disk that has to wake up first takes maybe 15 seconds.
 const FROZEN: Duration = Duration::from_secs(45);
-/// So many torrents may run beside the ones that are downloading or sharing
-/// right now. Nobody is asking for these, so they cost almost nothing.
-const QUIET_ONES: u32 = 35;
 /// So many may be started past the queue: the rest still needs a few places.
 const PAST: u32 = MOST - 5;
 /// Most log lines a minute that the worker can cause.
@@ -308,6 +305,10 @@ struct Ask {
 /// How many run at the same time. Ones nobody is asking for don't take up a
 /// place, but there's a lid on everything together. `past`: how many were
 /// started past the queue. libtorrent doesn't count those.
+///
+/// The lid is always the most torrents there can be, never less: slow and dead
+/// ones count against it, so with fewer places (say 1 download, 0 sharing) dead
+/// downloads at the front would take them all and hold up live ones behind.
 pub fn queue(c: &Config, past: u32) -> String {
     let (d, s) = (c.active_downloads.clamp(1, MOST), c.active_seeds.min(MOST));
     format!(
@@ -317,7 +318,7 @@ pub fn queue(c: &Config, past: u32) -> String {
          active_checking=1\n\
          dont_count_slow_torrents=true\n\
          auto_manage_interval=10\n",
-        (d + s + QUIET_ONES).min(MOST).saturating_sub(past)
+        MOST.saturating_sub(past)
     )
 }
 
@@ -3391,8 +3392,9 @@ mod attack {
         let mut s = victim();
         let lid = |s: &Supervisor| s.live_settings().lines().find_map(|l| l.strip_prefix("active_limit=")?.parse::<u32>().ok()).unwrap();
         assert_eq!(lid(&s), 50);
+        // Fewer places don't make the lid smaller: dead ones at the front would fill it.
         (s.cfg.active_downloads, s.cfg.active_seeds) = (0, 0);
-        assert_eq!(lid(&s), 36);
+        assert_eq!(lid(&s), 50);
         (s.cfg.active_downloads, s.cfg.active_seeds) = (100, 200);
         assert_eq!(lid(&s), 50);
         // Started past the queue, they count too, and not even those go over it.
