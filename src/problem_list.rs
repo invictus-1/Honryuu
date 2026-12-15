@@ -33,6 +33,7 @@ crate::problems! {
     EngineBox = 12, "Starting the download part", "Windows didn't let Honryuu lock it in, so it wasn't started.", "Choose the download folder again in the settings. If that doesn't help, choose another one.";
     EngineCrashed = 13, "While downloading or sharing", "The download part stopped by itself.", "Honryuu starts it again. If it keeps happening, copy the report and send it to whoever helps you with Honryuu.";
     EngineSilent = 14, "While downloading or sharing", "The download part took too long to answer.", "Try again in a moment. If it stays, close Honryuu and open it again.";
+    EngineVersion = 16, "Starting the download part", "Its program belongs to another version of Honryuu, so it wasn't started.", "An update may have stopped halfway, or an antivirus put an older file back. Installing Honryuu again puts the right one beside it.";
     EngineSlowEnd = 15, "Stopping the download part", "It took too long to stop.", "Nothing is lost. Some torrents may be checked again at the next start.";
 
     Connection = 20, "Connecting through the VPN", "The VPN is on, but nothing gets through.", "Connect the VPN again, or choose another server in it.";

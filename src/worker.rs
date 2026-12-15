@@ -227,7 +227,7 @@ pub fn run() -> i32 {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     wall::start_lookups();
-    send(&mut out, FromWorker::Ready);
+    send(&mut out, FromWorker::Ready(env!("CARGO_PKG_VERSION").into()));
     let mut ses: Option<Session> = None;
 
     let mut test_allow = None;

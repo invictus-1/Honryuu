@@ -331,6 +331,9 @@ fn local_day_minute() -> (u32, u32) {
     (t.wDayOfWeek as u32, t.wHour as u32 * 60 + t.wMinute as u32)
 }
 
+/// The download part belongs to another version of Honryuu.
+const OTHER_VERSION: &str = "worker of another version";
+
 /// The answer while the download part is (again) starting.
 pub const NOT_YET: &str = "The download part isn't running yet. Try again in a moment.";
 
@@ -817,7 +820,10 @@ impl Supervisor {
                 None => return Err("no worker".into()),
             };
             match msg {
-                Ok(Some(FromWorker::Ready)) if what == "ready" => return Ok(()),
+                Ok(Some(FromWorker::Ready(v))) if what == "ready" => {
+                    // After a half-done update or an antivirus' restore, one of the two can be older.
+                    return if v == env!("CARGO_PKG_VERSION") { Ok(()) } else { Err(format!("{OTHER_VERSION} ({v:?})")) };
+                }
                 Ok(Some(FromWorker::Started)) if what == "started" => return Ok(()),
                 Ok(Some(FromWorker::Error(e))) => return Err(e),
                 Ok(Some(m)) => self.handle(m),
@@ -946,7 +952,7 @@ impl Supervisor {
     fn no_start(&mut self, why: &str) {
         log!("worker: can't start: {why}");
         if !self.leaving.asked() {
-            tell(Problem::EngineStart, Detail::None);
+            tell(if why.starts_with(OTHER_VERSION) { Problem::EngineVersion } else { Problem::EngineStart }, Detail::None);
         }
         self.worker = None;
     }
@@ -1948,7 +1954,7 @@ impl Supervisor {
             FromWorker::Event { kind, text, blob } => self.handle_event(&kind, &text, blob),
             FromWorker::Probe(r) => self.worker_log(format!("box test: {r}")),
             FromWorker::Error(e) => self.worker_log(format!("worker says: {e}")),
-            FromWorker::Ready | FromWorker::Started => {}
+            FromWorker::Ready(_) | FromWorker::Started => {}
         }
     }
 
@@ -3270,7 +3276,7 @@ mod attack {
         let mut s = victim();
         let id = "a".repeat(40);
         let good = [
-            FromWorker::Ready.encode(),
+            FromWorker::Ready("1.0.0".into()).encode(),
             FromWorker::Added(1, id.clone()).encode(),
             FromWorker::Inspected(2, Ok(b"id\nname\n5\n0\n5 a.txt\n".to_vec())).encode(),
             ev("name", &format!("{id} something")),

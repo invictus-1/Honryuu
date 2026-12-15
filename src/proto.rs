@@ -129,7 +129,8 @@ impl ToWorker {
 
 #[derive(Debug)]
 pub enum FromWorker {
-    Ready,
+    /// With the version it was built as: a download part from another version mustn't run.
+    Ready(String),
     Started,
     Added(u32, String),
     AddFailed(u32, String),
@@ -142,7 +143,7 @@ pub enum FromWorker {
 impl FromWorker {
     pub fn encode(&self) -> String {
         match self {
-            FromWorker::Ready => "ready".into(),
+            FromWorker::Ready(v) => format!("ready {v}"),
             FromWorker::Started => "started".into(),
             FromWorker::Added(t, id) => format!("added {t} {}", hex::encode(id.as_bytes())),
             FromWorker::AddFailed(t, e) => format!("add_failed {t} {}", hex::encode(e.as_bytes())),
@@ -162,7 +163,8 @@ impl FromWorker {
     pub fn decode(line: &str) -> Option<FromWorker> {
         let mut it = line.split(' ');
         let m = match it.next()? {
-            "ready" => FromWorker::Ready,
+            // Older ones said no version at all.
+            "ready" => FromWorker::Ready(it.next().filter(|v| v.len() <= 20 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))).unwrap_or("").to_string()),
             "started" => FromWorker::Started,
             "added" => FromWorker::Added(it.next()?.parse().ok()?, id(hex::decode_str(it.next()?)?)?),
             "add_failed" => FromWorker::AddFailed(it.next()?.parse().ok()?, clean(hex::decode_str(it.next()?)?, 500)),
@@ -271,7 +273,11 @@ mod tests {
             _ => panic!(),
         }
         assert!(FromWorker::decode("ev zz 00 -").is_none());
-        assert!(FromWorker::decode("ready extra").is_none());
+        assert!(FromWorker::decode("ready 1.0.0 extra").is_none());
+        assert!(matches!(FromWorker::decode(&FromWorker::Ready("1.0.0".into()).encode()), Some(FromWorker::Ready(v)) if v == "1.0.0"));
+        // An older one, and one that says something odd: both count as another version.
+        assert!(matches!(FromWorker::decode("ready"), Some(FromWorker::Ready(v)) if v.is_empty()));
+        assert!(matches!(FromWorker::decode("ready 1.0\u{202e}"), Some(FromWorker::Ready(v)) if v.is_empty()));
         let e = FromWorker::Event { kind: "listen_ok".into(), text: "tcp 1.2.3.4 5".into(), blob: Some(vec![9]) };
         assert!(matches!(FromWorker::decode(&e.encode()), Some(FromWorker::Event { .. })));
     }
