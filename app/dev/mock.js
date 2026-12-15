@@ -99,13 +99,21 @@
     settings: () => ({ ...conf }), set: ({ name, value }) => { conf[name] = value; },
     // ?locked: the window has a password, "open sesame"
     firewall_forget: () => { conf.firewall = "none"; },
+    update_check: async () => {
+      await new Promise(r => setTimeout(r, 700));
+      if (ask.get("update") === "none") throw "Honryuu only checks for updates through your VPN, and it isn't connected right now. Connect it, then try again.";
+      return ask.has("update") ? { current: "0.1.0", latest: "1.0.1", newer: true, notes: "- Faster start\n- Fixed: the watched folder on USB sticks\n\nThanks for the reports." } : { current: "0.1.0", newer: false };
+    },
+    update_install: async () => {
+      for (let done = 0; done <= 40; done += 5) { on["update-progress"]?.({ payload: { done: done << 20, total: 40 << 20 } }); await new Promise(r => setTimeout(r, 250)); }
+    },
     gate_shut: () => gateShut, gate_close: () => { if (conf.gate) location.reload(); },
     gate_enter: ({ password }) => { if (password !== "open sesame") throw "That's not it."; gateShut = false; },
     gate_set: ({ old, new: now }) => { if (conf.gate && old !== "open sesame") throw "That's not it."; if (now && now.length < 6) throw "Use at least 6 characters."; conf.gate = !!now; },
   };
   window.__TAURI__ = {
     core: { invoke: async (c, a) => answers[c](a || {}) },
-    event: { listen: (k, f) => { on[k] = f; } },
+    event: { listen: async (k, f) => { on[k] = f; return () => { delete on[k]; }; } },
     window: { getCurrentWindow: () => ({ minimize() {}, toggleMaximize() {}, close() { on.closing({}); } }) },
   };
   window.mock = { say: (k, payload) => on[k]({ payload }), finish: t => notices.push(["good", t]), files };

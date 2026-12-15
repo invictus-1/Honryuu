@@ -896,6 +896,7 @@ function forgetting(c) {
 // ---------- the password for the window ----------
 
 let guarded = false, used = Date.now();
+let version = "";
 /** The lock in front of everything: the page has nothing else until the password is right. */
 function gate() {
   guarded = true;
@@ -946,6 +947,44 @@ function password(c, button) {
 // Ten minutes without a key or the mouse: locked.
 for (const e of ["pointerdown", "pointermove", "keydown", "wheel"]) addEventListener(e, () => { used = Date.now(); }, { passive: true, capture: true });
 setInterval(() => { if (guarded && Date.now() - used > 600000) invoke("gate_close").catch(() => {}); }, 30000);
+
+/** Asks GitHub through the VPN whether there's a newer Honryuu, and offers it. */
+async function updates(button) {
+  const was = button.textContent;
+  button.disabled = true;
+  button.textContent = "Checking…";
+  let u;
+  try { u = await invoke("update_check"); }
+  catch (e) { toast("bad", String(e)); return; }
+  finally { button.disabled = false; button.textContent = was; }
+  if (!u.newer) { toast("good", `Honryuu ${u.current} is the newest.`); return; }
+  const status = h("p.hint", { role: "status" });
+  let going = false;
+  box(close => {
+    const go = h("button.go", { onclick: async () => {
+      if (going) return;
+      going = true;
+      go.disabled = true;
+      status.textContent = "Downloading through the VPN…";
+      const off = listen("update-progress", ev => {
+        const { done, total } = ev.payload;
+        status.textContent = total ? `Downloading through the VPN… ${Math.floor(done * 100 / total)}%` : "Downloading through the VPN…";
+      });
+      try {
+        await invoke("update_install");
+        status.textContent = "Checked and started. Honryuu closes in a moment and opens again by itself, updated.";
+      } catch (e) { status.textContent = String(e); go.disabled = false; going = false; }
+      finally { (await off)(); }
+    } }, "Update now");
+    return [
+      h("h2", {}, `Honryuu ${u.latest} is out`),
+      h("p", {}, `You have ${u.current}. The update keeps your torrents, settings and history. Honryuu closes for a moment while it's installed and opens again by itself.`),
+      u.notes && h("div.inside", {}, h("pre.notes", {}, u.notes)),
+      status,
+      h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Later"), go),
+    ];
+  });
+}
 
 /** The extra firewall lock from the setup, as Windows has it now. Honryuu only looks. */
 function firewallRow(c) {
@@ -1117,6 +1156,8 @@ async function settings() {
       set("Ask the people you're connected to", "They tell you about others who share the same torrent (peer exchange). Private torrents never use it.", flip(c, "pex")),
       set("Encrypted connections only", "Fewer people to connect to.", flip(c, "require_encryption")),
       set("Get a port from the VPN by itself", "Works with Proton. With it, others can reach you.", flip(c, "natpmp", see)), port,
+      h("h3", {}, "Updates"),
+      set(`Honryuu ${version}`, "Only when you click, and only through the VPN.", h("button.plain", { onclick: ev => updates(ev.currentTarget) }, "Check for updates")),
       h("h3", {}, "When something goes wrong"),
       set("Problems", "What went wrong and when, without anything private.", h("button.plain", { onclick: showProblems }, "Show"))),
     h("footer", {}, h("span.left"), h("button.go", { onclick: close }, "Done")),
@@ -1316,6 +1357,7 @@ listen("looked", ev => { $("over").hidden = true; looked(ev.payload); });
   }
   try {
     const b = await invoke("boot");
+    version = b.version;
     const first = !localStorage.getItem("water") && WATERS.find(w => w.id === b.water);
     if (first) wear(first);
     if (b.problem) toast("bad", b.problem);

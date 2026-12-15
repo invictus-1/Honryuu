@@ -37,6 +37,62 @@ pub fn vpn_udp_socket(local: Ipv4Addr, if_index: u32) -> std::io::Result<UdpSock
     Ok(s)
 }
 
+/// A TCP connection that can only use the given adapter: bound to its address, pinned to it, and
+/// given up after `wait`. For the few things Honryuu itself fetches (updates), never past the VPN.
+pub fn vpn_tcp(local: Ipv4Addr, if_index: u32, to: SocketAddrV4, wait: Duration) -> std::io::Result<std::net::TcpStream> {
+    use std::os::windows::io::FromRawSocket;
+    use windows_sys::Win32::Networking::WinSock::*;
+    let addr = |a: SocketAddrV4| SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: a.port().to_be(),
+        sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(a.ip().octets()) } },
+        sin_zero: [0; 8],
+    };
+    let last = || std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+    unsafe {
+        let mut data = std::mem::zeroed::<WSADATA>();
+        if WSAStartup(0x0202, &mut data) != 0 {
+            return Err(last());
+        }
+        // Never cleaned up again: that could pull Winsock away from under the rest of the program.
+        let s = WSASocketW(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP, std::ptr::null(), 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+        if s == INVALID_SOCKET {
+            return Err(last());
+        }
+        // From here on it's closed with the stream, also on the way out with an error.
+        let stream = std::net::TcpStream::from_raw_socket(s as _);
+        let idx: u32 = if_index.to_be();
+        let here = addr(SocketAddrV4::new(local, 0));
+        let there = addr(to);
+        let size = std::mem::size_of::<SOCKADDR_IN>() as i32;
+        if setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, &idx as *const u32 as *const u8, 4) != 0 || bind(s, &here as *const _ as *const SOCKADDR, size) != 0 {
+            return Err(last());
+        }
+        stream.set_nonblocking(true)?;
+        if connect(s, &there as *const _ as *const SOCKADDR, size) != 0 && WSAGetLastError() != WSAEWOULDBLOCK {
+            return Err(last());
+        }
+        let mut write = FD_SET { fd_count: 1, fd_array: [0; 64] };
+        let mut fail = FD_SET { fd_count: 1, fd_array: [0; 64] };
+        write.fd_array[0] = s;
+        fail.fd_array[0] = s;
+        let t = TIMEVAL { tv_sec: wait.as_secs() as i32, tv_usec: wait.subsec_micros() as i32 };
+        match select(0, std::ptr::null_mut(), &mut write, &mut fail, &t) {
+            0 => return Err(std::io::ErrorKind::TimedOut.into()),
+            n if n < 0 => return Err(last()),
+            _ => {}
+        }
+        if let Some(e) = stream.take_error()? {
+            return Err(e);
+        }
+        if fail.fd_count != 0 {
+            return Err(std::io::ErrorKind::ConnectionRefused.into());
+        }
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proto {
     Udp = 1,
@@ -156,6 +212,32 @@ pub fn public_address(sock: &UdpSocket, gw: Ipv4Addr, leaving: &Leaving) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pinned_connection_goes_only_where_it_may() {
+        use std::io::{Read, Write};
+        let home = Ipv4Addr::LOCALHOST;
+        let loopback = crate::adapters::list().into_iter().find(|a| a.ipv4.contains(&home)).map_or(1, |a| a.if_index);
+        let l = std::net::TcpListener::bind(SocketAddrV4::new(home, 0)).unwrap();
+        let to = match l.local_addr().unwrap() {
+            SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let mut c = vpn_tcp(home, loopback, to, Duration::from_secs(2)).unwrap();
+        let (mut there, from) = l.accept().unwrap();
+        assert_eq!(from.ip(), std::net::IpAddr::V4(home));
+        c.write_all(b"hi").unwrap();
+        let mut got = [0; 2];
+        there.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hi");
+        // Nobody listening: an error, soon, not a hang.
+        drop(l);
+        let t = std::time::Instant::now();
+        assert!(vpn_tcp(home, loopback, to, Duration::from_secs(3)).is_err());
+        assert!(t.elapsed() < Duration::from_secs(4));
+        // An address this adapter doesn't have can't be used.
+        assert!(vpn_tcp(Ipv4Addr::new(192, 0, 2, 1), loopback, to, Duration::from_secs(1)).is_err());
+    }
     #[test]
     fn request_as_proton_documents_it() {
         assert_eq!(map_request(Proto::Tcp, 0), [0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 60]);

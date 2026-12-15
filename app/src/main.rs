@@ -7,6 +7,7 @@
 
 mod firewall;
 mod gate;
+mod update;
 mod move_in;
 mod tray;
 mod watching;
@@ -1056,7 +1057,7 @@ fn main() {
             watching::watch_there,
             boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end,
-            gate::gate_shut, gate::gate_enter, gate::gate_close, gate::gate_set, firewall_forget
+            gate::gate_shut, gate::gate_enter, gate::gate_close, gate::gate_set, firewall_forget, update::update_check, update::update_install
         ]))
         .setup(move |app| {
             // Only here, a second copy of the program is gone already. Asked to close, and none is open: done.
