@@ -394,7 +394,8 @@ addEventListener("keydown", ev => {
 }, true);
 
 function toast(kind, t, ms = kind === "bad" ? 9000 : 5000) {
-  const e = h("div.toast." + kind, {}, h("span", {}, t));
+  // A name of its own: "bad" alone is the red button's, which is one line high.
+  const e = h("div.toast.t-" + kind, {}, h("span", {}, t));
   $("toasts").append(e);
   while ($("toasts").children.length > 4) $("toasts").firstChild.remove();
   setTimeout(() => { e.classList.add("gone"); setTimeout(() => e.remove(), 400); }, ms);
