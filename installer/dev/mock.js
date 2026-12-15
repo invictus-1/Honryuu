@@ -4,6 +4,8 @@
   const q = new URLSearchParams(location.search), wait = s => new Promise(ok => setTimeout(ok, s * 1000));
   const heard = {};
   window.calls = [];
+  // ?water=hana: dressed in another water, also where the setup offers no choice (an update)
+  if (q.has("water")) { const dress = () => { const b = document.querySelector(`#waters0 button[data-id="${q.get("water")}"]`); if (b) setTimeout(() => b.click(), 1500); else setTimeout(dress, 100); }; dress(); }
   const work = async () => {
     for (const p of [.05, .4, .8]) { await wait(q.has("slow") ? 7 : .2); heard.progress?.({ payload: p }); }
     if (q.has("fail")) throw "Honryuu is still open. Close it completely with the icon next to the clock, then try again.";
