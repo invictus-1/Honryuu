@@ -50,16 +50,68 @@ vec3 world(vec2 u,float a){
   // far, middle and near mountains, mist between them
   float r1=.50+.34*ridge(u.x,.85,3.);
   c=mix(c,mix(vec3(.075,.215,.265),vec3(.045,.135,.175),smoothstep(H,r1,y)),smoothstep(.006,-.006,y-r1));
-  float x0=a*.52;
-  float r2=.40+.34*ridge(u.x,1.35,11.)+.13*exp(-pow((u.x-x0)*1.7,2.));
+  float x0=a*.52,gx=u.x-x0;
+  // the peak the stream comes from, with the gorge it has cut
+  float top=.53+.34*ridge(x0,1.35,11.);
+  float r2=.40+.34*ridge(u.x,1.35,11.)+.13*exp(-pow(gx*1.7,2.))-.075*exp(-pow(gx*7.,2.));
   vec3 rock=mix(vec3(.052,.16,.195),vec3(.020,.072,.098),smoothstep(H,r2,y));
+  // gullies down its slopes, fainter in the mist below
+  // ridges and gullies down its slopes, the moonward sides lighter, fading into the mist below
+  // they fan out from the summit, as spurs do
+  float fan=gx/(top+.45-y+.6*abs(gx));
+  float gl=noise(vec2(fan*40.+1.6*noise(vec2(u.x*9.,y*7.)),y*5.));
+  rock*=.82+.50*smoothstep(.45,.85,gl)*smoothstep(H+.01,H+.14,y)*smoothstep(.0,.04,r2-y);
+  // its skyline catches the moon
+  rock+=vec3(.035,.075,.085)*smoothstep(.014,.0,r2-y)*(.4+.6*gl);
   c=mix(c,rock,smoothstep(.005,-.005,y-r2));
-  // the waterfall
-  float w=.062+.020*(r2-y)+.006*noise(vec2(y*9.,2.));
-  float in1=smoothstep(w,w-.014,abs(u.x-x0+.012*sin(y*7.)))*smoothstep(.0,-.03,y-r2+.05)*smoothstep(H-.01,H,y);
+  // where it falls over: a ledge at the foot of the gorge
+  float lip=top-.135;
+  // bare rock around the falls, wider further down, with ledges and cracks;
+  // the moon is to the right, so faces on that side catch its light.
+  // Only worked out near the falls: without a graphics card every pixel counts.
+  float cw=.05+.55*max(lip-y,0.)+.025*noise(vec2(y*13.,5.));
+  if(abs(gx)<cw+.03&&y<lip+.06){
+    float edge=lip+.03+.025*noise(vec2(gx*16.,3.))-.12*abs(gx);
+    float cliff=smoothstep(cw,cw-.03,abs(gx))*smoothstep(edge+.004,edge-.004,y)*smoothstep(.005,-.005,y-r2);
+    // rock, a little lighter than the mountain: bands of ledges, cracks down them
+    float ledge=fbm(vec2(gx*7.,y*40.)),crack=noise(vec2(gx*45.,y*4.));
+    vec3 cr=rock*(1.25+1.4*smoothstep(.42,.78,ledge));
+    cr*=1.-.40*smoothstep(.62,.85,crack);
+    // lit from the right, in shadow on the left
+    cr*=.70+.70*smoothstep(-.12,.14,gx);
+    // its top edge catches the moon
+    cr+=vec3(.05,.10,.11)*smoothstep(.012,.0,abs(y-edge+.006))*smoothstep(-.05,.08,gx);
+    // darker the lower it goes, into the trees and the mist
+    cr=mix(cr,vec3(.025,.075,.095),smoothstep(lip-.05,H,y)*.5);
+    c=mix(c,cr,cliff);
+    // wet and dark right beside the water
+    c*=1.-.45*exp(-pow(gx*16.,2.))*cliff;
+  }
+  // the gorge above it, and the stream coming down it to the ledge
+  float gw=.022+.16*max(y-lip,0.);
+  if(abs(gx)<gw+.03&&y>lip-.01){
+    float side=smoothstep(gw+.03,gw,abs(gx))*smoothstep(r2+.002,r2-.02,y)*smoothstep(lip-.005,lip+.01,y);
+    // its walls: the right one lit, the left one dark
+    c=mix(c,gx>0.?vec3(.070,.155,.175):vec3(.018,.055,.072),side*.85);
+    float sw=.020+.05*max(y-lip,0.);
+    float stream=smoothstep(sw,sw-.007,abs(gx+.006*sin(y*34.+1.)))*smoothstep(lip-.004,lip+.006,y)*smoothstep(r2-.002,r2-.03,y);
+    float sf=fbm(vec2(gx*80.,y*16.+P*3.));
+    // it tumbles over small steps on the way down
+    float steps=.55+.45*smoothstep(.3,.9,fract((y-lip)*55.+.2*noise(vec2(gx*30.,y))));
+    c=mix(c,mix(mix(vec3(.15,.36,.42),vec3(.72,.88,.90),smoothstep(.35,.75,sf)*steps),vec3(.25,.38,.42),S*.75),stream*(.90-.35*S));
+  }
+  // the waterfall, from the ledge down
+  float w=.030+.12*max(lip-y,0.)+.006*noise(vec2(y*9.,2.));
+  float in1=smoothstep(w,w-.012,abs(gx+.008*sin(y*7.)))*smoothstep(lip+.006,lip-.008,y)*smoothstep(H-.01,H,y);
   float fall=fbm(vec2((u.x-x0)*70.,y*5.+P*2.2));
   vec3 fc=mix(vec3(.16,.40,.46),vec3(.86,.97,.98),smoothstep(.30,.72,fall));
   c=mix(c,mix(fc,vec3(.30,.45,.50),S*.75),in1*(.93-.35*S));
+  // foam where it tips over the ledge
+  if(abs(y-lip)<.03&&abs(gx)<w+.02){
+    // the water bends over the edge: brightest just below it, rounded at the sides
+    float bend=exp(-pow((y-lip+.007)*95.,2.))*smoothstep(w,w-.02,abs(gx)+.25*max(y-lip+.004,0.));
+    c+=vec3(.50,.66,.68)*bend*(.55+.45*noise(vec2(gx*60.,T*.8)))*(1.-.6*S);
+  }
   // spray where it lands
   float sp=exp(-pow((u.x-x0)*4.2,2.)-pow((y-H)*13.,2.))*(.35+.65*fbm(vec2(u.x*7.,y*9.-T*.35)));
   c+=vec3(.42,.60,.62)*sp*(.35+.55*F)*(1.-S);
