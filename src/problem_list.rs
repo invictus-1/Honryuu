@@ -13,7 +13,7 @@ pub const APP: &str = "Honryuu";
 /// The app's own source files, the only names an entry may give as its place. A test compares them
 /// with the folders in `SOURCES`.
 pub const FILES: &[&str] = &[
-    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "opens.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
+    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "firewall.rs", "gate.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "opens.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
     "records.rs", "relocate.rs", "sandbox.rs", "sockets.rs", "startup.rs", "store.rs", "supervisor.rs", "tray.rs", "view.rs", "wall.rs", "watch.rs", "watching.rs", "worker.rs",
 ];
 #[cfg(test)]
@@ -58,6 +58,7 @@ crate::problems! {
     StartWith = 57, "Starting with Windows", "Windows didn't accept the change.", "Try it again in the settings. If that doesn't help, restart the PC first.";
     ClockIcon = 58, "The icon next to the clock", "It couldn't be shown.", "Downloads aren't affected. Starting Honryuu again brings the window back.";
     Moving = 59, "Moving or renaming a torrent", "Its files couldn't be moved.", "Nothing is lost. Check that both drives are connected, that the new folder has enough room, and that no other program uses the files. Then try again.";
+    FirewallLock = 61, "The extra firewall lock", "It was there before, and now it's missing or changed.", "Honryuu still keeps to the VPN by itself. If you didn't remove it, run the setup again to put it back.";
     WatchedFolder = 60, "The watched folder", "It couldn't be read.", "Check that its drive is connected, or choose another folder in the settings.";
     OldLogs = 54, "Cleaning up", "Log files of an older version couldn't be deleted.", "Close Honryuu and open it again. They hold more than they should.";
 }

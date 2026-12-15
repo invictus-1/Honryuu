@@ -5,6 +5,7 @@
 //! window, and both are handled here. Torrents are read in the box, not here.
 #![cfg_attr(not(feature = "testing"), windows_subsystem = "windows")]
 
+mod firewall;
 mod gate;
 mod move_in;
 mod tray;
@@ -510,6 +511,46 @@ static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
 /// How many more there were than fit in there.
 static LEFT_OUT: AtomicU32 = AtomicU32::new(0);
 
+// ---------- the extra firewall lock ----------
+
+/// What the last look found. None: not looked yet.
+static FIREWALL: Mutex<Option<firewall::Lock>> = Mutex::new(None);
+
+/// Looks at the extra firewall lock now and then, and says it once when it goes missing or changes.
+fn watch_firewall(app: AppHandle) {
+    std::thread::sleep(Duration::from_secs(20));
+    loop {
+        let Some(a) = app.try_state::<App>() else { return };
+        let now = firewall::look(&a.home);
+        let before = lock(&FIREWALL).replace(now);
+        if before != Some(now) {
+            let words = match now {
+                firewall::Lock::Missing => Some("The extra firewall lock is gone. Honryuu still keeps to the VPN by itself, but the second lock isn't there any more. If you didn't remove it, another program did: run the setup again to put it back."),
+                firewall::Lock::Changed => Some("The extra firewall lock was changed: some of its rules are missing or switched off. Honryuu still keeps to the VPN by itself. If you didn't do this, run the setup again to put it back."),
+                firewall::Lock::Unreadable if before == Some(firewall::Lock::On) => Some("Windows doesn't say any more whether the extra firewall lock is there. Honryuu still keeps to the VPN by itself."),
+                _ => None,
+            };
+            if let Some(w) = words {
+                if now != firewall::Lock::Unreadable {
+                    note(Problem::FirewallLock, Detail::None);
+                }
+                lock(&a.view).notice("bad", w.into());
+            }
+        }
+        drop(a);
+        std::thread::sleep(Duration::from_secs(300));
+    }
+}
+
+/// "I took the lock away myself."
+#[tauri::command(async)]
+fn firewall_forget(app: State<App>) {
+    firewall::forget(&app.home);
+    if lock(&FIREWALL).is_some_and(|l| l == firewall::Lock::Missing) {
+        *lock(&FIREWALL) = Some(firewall::Lock::None);
+    }
+}
+
 /// Answers nothing but the password while the window is locked.
 fn gated(handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     move |invoke| {
@@ -755,7 +796,7 @@ fn settings(app: State<App>) -> Res<Value> {
     let mut v = json!({
         "vpn": c.vpn.guid, "vpn_name": c.vpn.friendly_name, "folder": c.download_dir.to_string_lossy(),
         "dht": c.dht, "pex": c.pex, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
-        "require_vpn": c.require_vpn, "gate": gate::has(), "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start,
+        "require_vpn": c.require_vpn, "gate": gate::has(), "firewall": lock(&FIREWALL).map(firewall::Lock::word), "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start,
     });
     for k in NUMBERS {
         v[k] = json!(c.number(k).map(|x| *x));
@@ -1015,7 +1056,7 @@ fn main() {
             watching::watch_there,
             boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end,
-            gate::gate_shut, gate::gate_enter, gate::gate_close, gate::gate_set
+            gate::gate_shut, gate::gate_enter, gate::gate_close, gate::gate_set, firewall_forget
         ]))
         .setup(move |app| {
             // Only here, a second copy of the program is gone already. Asked to close, and none is open: done.
@@ -1049,6 +1090,10 @@ fn main() {
                 crashed: AtomicBool::new(crashed),
                 separate: alone,
             });
+            {
+                let app = app.handle().clone();
+                std::thread::spawn(move || watch_firewall(app));
+            }
             // Switched on once, and the program has moved since.
             if !alone {
                 if let Ok(exe) = std::env::current_exe() {

@@ -947,6 +947,21 @@ function password(c, button) {
 for (const e of ["pointerdown", "pointermove", "keydown", "wheel"]) addEventListener(e, () => { used = Date.now(); }, { passive: true, capture: true });
 setInterval(() => { if (guarded && Date.now() - used > 600000) invoke("gate_close").catch(() => {}); }, 30000);
 
+/** The extra firewall lock from the setup, as Windows has it now. Honryuu only looks. */
+function firewallRow(c) {
+  const row = (note, ...put) => set("Extra firewall lock", note, ...put);
+  switch (c.firewall) {
+    case "on": return row("On. The download part can't use the network cable or Wi-Fi at all, only a VPN.");
+    case "changed": return row("Changed: some of its rules are missing or switched off. Run the setup again to put it back.");
+    case "unreadable": return row("Windows doesn't say right now whether it's there.");
+    case "missing": {
+      const b = h("button.plain", { onclick: () => invoke("firewall_forget").then(() => { b.closest(".set").remove(); }).catch(bad) }, "I removed it");
+      return row("Gone. It was there before. If you didn't remove it, run the setup again to put it back.", b);
+    }
+    default: return null;
+  }
+}
+
 /** "Only download through a VPN": on at once, off only after two warnings. */
 function vpnRule(c) {
   const b = h("button.switch", { role: "switch", "aria-checked": String(c.require_vpn) });
@@ -959,7 +974,7 @@ function vpnRule(c) {
   const sure = () => box(close => [
     h("h2", {}, "Are you sure?"),
     h("p", {}, "Honryuu then uses your PC's own internet connection, also for torrents in the queue and ones from your watched folder. The light says “No VPN” as long as it's off, and you can switch it back on here at any time."),
-    h("div.inside", {}, h("span.hint", {}, "If you added the extra firewall lock while installing, it still lets Honryuu through a VPN only, and nothing flows without one.")),
+    h("div.inside", {}, h("span.hint", {}, c.firewall === "on" ? "The extra firewall lock you added while installing is on: it lets Honryuu through a VPN only, so nothing flows without one until you remove it with the setup." : "If you added the extra firewall lock while installing, it still lets Honryuu through a VPN only, and nothing flows without one.")),
     h("footer", {}, h("span.left"), keep(close), h("button.bad", { onclick: () => { close(); put(false); } }, "Download without a VPN")),
   ]);
   b.addEventListener("click", () => c.require_vpn ? box(close => [
@@ -1069,6 +1084,7 @@ async function settings() {
       h("h3", {}, "VPN and folder"),
       set(c.vpn_name || "No VPN chosen", c.require_vpn ? "Everything goes through this VPN, or nowhere." : "Not used while “Only download through a VPN” is off.", h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
       set("Only download through a VPN", "Without it, everyone you connect to sees your own internet address.", vpnRule(c)),
+      firewallRow(c),
       set("Downloads go to", c.folder, h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
       h("h3", {}, "Speed"),
       set("Fastest download", "0 means no limit.", field(c, "down_limit"), "kB/s"),

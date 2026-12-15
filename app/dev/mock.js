@@ -16,7 +16,7 @@
   if (ask.get("light") === "no-vpn") for (const r of all) r[5] = r[8] = r[9] = 0; // nobody there, nothing flows
   // ?choose: a magnet link whose files arrived, ?choose=2 two of them: they wait for a choice.
   if (ask.has("choose")) all.slice(0, Number(ask.get("choose") || 1)).forEach(r => { r[2] = "choose"; r[4] = r[5] = r[8] = r[9] = r[10] = 0; r[17] = true; });
-  const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, pex: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, forget_days: 0, history: true, gate: ask.has("locked"), require_vpn: ask.get("light") !== "unguarded", on_close: 0, watch: { on: false, folder: "" }, watch_start: true };
+  const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, pex: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, forget_days: 0, history: true, gate: ask.has("locked"), firewall: ask.get("firewall"), require_vpn: ask.get("light") !== "unguarded", on_close: 0, watch: { on: false, folder: "" }, watch_start: true };
   const files = k => Array.from({ length: k }, (_, i) => [i, (i % 9 + 1) * 3.1e7, (i % 9 + 1) * 1.1e7, i % 6 === 4 ? 0 : 4, i === 1 ? "Extras\\Trailer.mp4.exe" : `Season 1\\Episode ${i + 1}.mkv`, i === 1 ? "a program dressed up as something else" : null]);
   const hourNow = Math.floor(Date.now() / 3600e3), traffic = [];
   if (!ask.has("new")) for (let hour = hourNow - 24 * 420; hour <= hourNow; hour++) {
@@ -98,6 +98,7 @@
     watch_set: ({ on, other }) => (conf.watch = { on, folder: other ? "D:\\Another folder" : conf.watch.folder || "C:\\Users\\me\\Desktop\\New torrents" }),
     settings: () => ({ ...conf }), set: ({ name, value }) => { conf[name] = value; },
     // ?locked: the window has a password, "open sesame"
+    firewall_forget: () => { conf.firewall = "none"; },
     gate_shut: () => gateShut, gate_close: () => { if (conf.gate) location.reload(); },
     gate_enter: ({ password }) => { if (password !== "open sesame") throw "That's not it."; gateShut = false; },
     gate_set: ({ old, new: now }) => { if (conf.gate && old !== "open sesame") throw "That's not it."; if (now && now.length < 6) throw "Use at least 6 characters."; conf.gate = !!now; },

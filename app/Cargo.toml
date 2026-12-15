@@ -30,6 +30,8 @@ tauri-plugin-window-state = "2"
 serde = { version = "1", features = ["derive"] }
 # The window's password, as in Hizou.
 argon2 = { version = "0.5", features = ["std"] }
+# Only to look at the extra firewall lock: the setup is the one that changes it.
+windows = { version = "0.62", features = ["Win32_NetworkManagement_WindowsFirewall", "Win32_Security_Authorization", "Win32_Security", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
 serde_json = "1"
 
 [profile.release]
