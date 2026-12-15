@@ -1001,7 +1001,7 @@ impl Supervisor {
         // Cut off in a move, see relocate.rs: it waits.
         let stuck = f.with_extension(relocate::NOTE).exists();
         let gone = !stuck && !magnet && prefs.finished > 0 && {
-            let all = relocate::own_places(&f, &prefs.folder);
+            let all = relocate::own_places(&f, &prefs.folder).unwrap_or_default();
             !all.is_empty() && !all.iter().any(|p| p.exists())
         };
         if prefs.forced && !prefs.paused && self.past_queue(&f) >= PAST {
@@ -1348,7 +1348,7 @@ impl Supervisor {
         let Some(t) = self.torrents.get_mut(id) else { return false };
         match act {
             Act::Resume | Act::Force => {
-                if !relocate::own_places(&t.file, &t.prefs.folder).iter().any(|p| p.exists()) {
+                if !relocate::own_places(&t.file, &t.prefs.folder).unwrap_or_default().iter().any(|p| p.exists()) {
                     let text = format!("“{}” wasn't started. {GONE}", t.name);
                     self.notice("bad", text);
                     return false;
@@ -1421,20 +1421,20 @@ impl Supervisor {
     }
 
     /// Which of these files another torrent in the list has too, in small letters.
-    fn used_by_others(&self, id: &str, folder: &Path, files: &[FileRow]) -> HashSet<String> {
+    /// True as well if that couldn't be told for one of them: then all of them count.
+    fn used_by_others(&self, id: &str, folder: &Path, files: &[FileRow]) -> (HashSet<String>, bool) {
         let low = |p: &Path| p.to_string_lossy().to_lowercase();
         let top = |p: &str| p.split('\\').next().unwrap_or("").to_lowercase();
         let mine: HashSet<String> = files.iter().map(|f| low(&folder.join(&f.path))).collect();
         let tops: HashSet<String> = files.iter().map(|f| top(&f.path)).collect();
         // Reading every .torrent would take long: first by the name of the folder or the file.
         let maybe = |t: &TorrentInfo| tops.contains(&t.own.to_lowercase()) || fs::read_to_string(t.file.with_extension("names")).is_ok_and(|n| n.lines().any(|l| tops.contains(&top(l))));
-        self.torrents
-            .iter()
-            .filter(|(i, t)| *i != id && maybe(t))
-            .flat_map(|(_, t)| relocate::own_places(&t.file, &t.prefs.folder))
-            .map(|p| low(&p))
-            .filter(|p| mine.contains(p))
-            .collect()
+        let mut used = HashSet::new();
+        for (_, t) in self.torrents.iter().filter(|(i, t)| *i != id && maybe(t)) {
+            let Some(places) = relocate::own_places(&t.file, &t.prefs.folder) else { return (mine, true) };
+            used.extend(places.iter().map(|p| low(p)).filter(|p| mine.contains(p)));
+        }
+        (used, false)
     }
 
     /// The files to throw away with it: only its own, and none that another one has too.
@@ -1449,7 +1449,11 @@ impl Supervisor {
         if files.is_empty() {
             self.notice("bad", format!("“{}” was removed, but its files are still there: the list of them is too long. Delete them in the Explorer.", t.name));
         }
-        let used = self.used_by_others(id, folder, &files);
+        let (used, unsure) = self.used_by_others(id, folder, &files);
+        if unsure {
+            self.notice("info", format!("“{}” was removed, but its files are still there: another torrent in your list may use them too, and that couldn't be checked right now. Delete them in the Explorer if they're no longer needed.", t.name));
+            return Vec::new();
+        }
         if !used.is_empty() {
             files.retain(|f| !used.contains(&folder.join(&f.path).to_string_lossy().to_lowercase()));
             self.notice("info", format!("“{}” was removed. Files that another torrent in your list uses too are still there.", t.name));
@@ -1610,8 +1614,9 @@ impl Supervisor {
     fn plan_move(&mut self, id: &str, blob: &[u8]) {
         let (Some(t), Some(m)) = (self.torrents.get(id), self.moving.as_ref().filter(|m| m.id == id && matches!(m.step, Step::Asking))) else { return };
         let job = self.job(id, t, m.to.clone());
-        if !self.used_by_others(id, &t.prefs.folder, &view::parse_files(blob, 0, true)).is_empty() {
-            self.no_move(id, &job.to, "Another torrent in your list uses the same files.");
+        let (used, unsure) = self.used_by_others(id, &t.prefs.folder, &view::parse_files(blob, 0, true));
+        if unsure || !used.is_empty() {
+            self.no_move(id, &job.to, if unsure { "It couldn't be checked whether another torrent in your list uses the same files. Try again in a moment." } else { "Another torrent in your list uses the same files." });
             self.moving = None;
             return;
         }
@@ -3397,6 +3402,29 @@ mod attack {
         s.cfg.download_dir = s.home.join("elsewhere");
         assert_eq!(s.to_throw_away(&a, blob), [top.join("a.txt")]);
         assert!(s.to_throw_away(&a, b"5 5 4 t\\a.txt\n3 3 4 taxes.pdf\n").is_empty());
+    }
+
+    #[test]
+    fn a_torrent_that_cant_be_read_keeps_its_files() {
+        let mut s = victim();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let blob = b"5 5 4 t\\a.txt\n3 3 4 t\\sub\\b.mp4\n";
+        with_files(&mut s, &a, "x");
+        let file = with_files(&mut s, &b, "y");
+        // A virus scanner or a backup holds the other one's .torrent right now.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(s.to_throw_away(&a, blob).is_empty());
+        assert!(s.used_by_others(&a, &s.cfg.download_dir.clone(), &view::parse_files(blob, 0, true)).1);
+        // A magnet link of the same name: its files may be on the way.
+        fs::remove_dir(&file).unwrap();
+        let magnet = file.with_extension("magnet");
+        fs::write(&magnet, "magnet:?xt=urn:btih:b").unwrap();
+        s.torrents.get_mut(&b).unwrap().file = magnet;
+        assert!(s.to_throw_away(&a, blob).is_empty());
+        // One with another name doesn't matter.
+        s.torrents.get_mut(&b).unwrap().own = "other".into();
+        assert_eq!(s.to_throw_away(&a, blob), [s.cfg.download_dir.join("t")]);
     }
 
     #[test]

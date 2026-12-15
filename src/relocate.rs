@@ -168,18 +168,22 @@ pub fn honest(j: &Job, blob: &[u8]) -> bool {
     open_to_box(j, &j.old) || told(blob).is_some_and(|f| same_as_ours(j, &f))
 }
 
-/// Where a torrent's files are, as our own notes say it. Empty if they can't tell.
-pub fn own_places(torrent: &Path, folder: &Path) -> Vec<PathBuf> {
-    let own = fs::read(torrent).ok().and_then(|b| moving::files_of(&b)).unwrap_or_default();
+/// Where a torrent's files are, as our own notes say it. None if they can't tell:
+/// its .torrent can't be read right now (a virus scanner, a backup), or it's a
+/// magnet link whose files aren't known yet.
+pub fn own_places(torrent: &Path, folder: &Path) -> Option<Vec<PathBuf>> {
+    let own = moving::files_of(&fs::read(torrent).ok()?)?;
     let names = fs::read_to_string(torrent.with_extension("names")).unwrap_or_default();
     let names: Vec<&str> = names.split('\n').collect();
-    own.iter()
-        .enumerate()
-        .filter(|(_, f)| !f.filler && f.size > 0)
-        .map(|(n, f)| names.get(n).filter(|n| !n.is_empty()).map_or(f.path.as_str(), |n| *n))
-        .filter(|p| name_ok(p))
-        .map(|p| folder.join(p))
-        .collect()
+    Some(
+        own.iter()
+            .enumerate()
+            .filter(|(_, f)| !f.filler && f.size > 0)
+            .map(|(n, f)| names.get(n).filter(|n| !n.is_empty()).map_or(f.path.as_str(), |n| *n))
+            .filter(|p| name_ok(p))
+            .map(|p| folder.join(p))
+            .collect(),
+    )
 }
 
 /// Other names for a new torrent whose own are taken in this folder, one for
