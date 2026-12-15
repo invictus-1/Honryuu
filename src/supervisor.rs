@@ -2913,6 +2913,7 @@ impl Supervisor {
             let all = self.cfg.stop_minutes > 0 && self.saves % 30 == 0;
             self.send(ToWorker::SaveResume { only_if_needed: !all });
             self.save_order();
+            self.forget_finished(crate::unix_now());
         }
         if self.last_book.elapsed() > BOOK_EVERY {
             self.save_book();
@@ -2935,6 +2936,31 @@ impl Supervisor {
         let late: Vec<String> = self.to_bin.iter().filter(|(_, (t, _))| t.elapsed() > Duration::from_secs(8)).map(|(id, _)| id.clone()).collect();
         for id in late {
             self.bin(&id);
+        }
+    }
+
+    /// Finished torrents that share no more leave the list once the chosen days have passed since they
+    /// finished. Their files stay, and History keeps them if it's on.
+    fn forget_finished(&mut self, now: u64) {
+        let days = self.cfg.forget_days;
+        if days == 0 {
+            return;
+        }
+        let old: Vec<(String, String)> = self
+            .torrents
+            .iter()
+            .filter(|(_, t)| t.state() == "done" && t.prefs.finished > 0 && now.saturating_sub(t.prefs.finished) >= u64::from(days) * 86_400)
+            .map(|(id, t)| (id.clone(), t.name.clone()))
+            .collect();
+        for (id, _) in &old {
+            self.remove(id, Vec::new());
+        }
+        let it = if old.len() == 1 { "it" } else { "them" };
+        let kept = if self.cfg.history { format!(" History still has {it}, to add again.") } else { String::new() };
+        match old.as_slice() {
+            [] => {}
+            [(_, name)] => self.notice("info", format!("“{name}” finished more than {days} days ago and left the list. Its files stay where they are.{kept}")),
+            _ => self.notice("info", format!("{} finished torrents left the list. Their files stay where they are.{kept}", old.len())),
         }
     }
 
@@ -3574,6 +3600,34 @@ mod attack {
         assert!(s.torrents[&id].gone && !s.torrents[&id].again);
         s.command(Command::Act { ids: vec![id.clone()], act: Act::Recheck });
         assert!(s.torrents[&id].again && s.torrents[&id].prefs.finished == 0);
+    }
+
+    #[test]
+    fn finished_ones_are_forgotten_only_when_asked_and_keep_their_files() {
+        let mut s = victim();
+        let day = 86_400;
+        let make = |s: &mut Supervisor, id: &str, stem: &str, finished: u64, paused: bool| {
+            let file = with_files(s, id, stem);
+            let t = s.torrents.get_mut(id).unwrap();
+            (t.prefs.finished, t.prefs.paused) = (finished, paused);
+            (t.n[at::META], t.n[at::PPM]) = (1, 1_000_000);
+            file
+        };
+        let now = 100 * day;
+        let (old, sharing, new) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        make(&mut s, &old, "old", now - 31 * day, true);
+        make(&mut s, &sharing, "sharing", now - 90 * day, false);
+        make(&mut s, &new, "new", now - 29 * day, true);
+        assert_eq!(s.torrents[&old].state(), "done");
+        // Off from the start: nothing happens.
+        s.forget_finished(now);
+        assert_eq!(s.torrents.len(), 3);
+        s.cfg.forget_days = 30;
+        s.forget_finished(now);
+        // Only the old one that no longer shares; its files stay.
+        assert!(!s.torrents.contains_key(&old) && s.torrents.contains_key(&sharing) && s.torrents.contains_key(&new));
+        assert!(s.cfg.download_dir.join("t\\a.txt").is_file() && s.cfg.download_dir.join("t\\sub\\b.mp4").is_file());
+        assert!(s.view.lock().unwrap().notices.back().unwrap().text.contains("files stay"));
     }
 
     /// More than the lid in the files: from a move, or from an older version.

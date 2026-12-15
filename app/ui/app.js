@@ -881,6 +881,18 @@ function flip(c, k, after) {
   });
   return b;
 }
+/** Finished torrents that share no more leave the list after some days. What it would take now is shown. */
+function forgetting(c) {
+  const f = field(c, "forget_days", { max: 3650 }), now = h("small");
+  const look = () => {
+    const days = Number(f.value) || 0, gone = [...rows.values()].filter(r => r.state === "done" && r.finished > 0 && Date.now() / 1000 - r.finished >= days * 86400).length;
+    now.textContent = !days ? "0 never forgets." : gone ? `Right now that would be ${gone === 1 ? "1 torrent" : gone + " torrents"}.` : "Right now that would be none.";
+  };
+  f.addEventListener("input", look);
+  look();
+  return h("div.set", {}, h("span", {}, "Forget finished torrents after", h("small", {}, "Only ones that no longer share leave the list. Their files stay, and History keeps them to add again."), now), h("div.put", {}, f, "days"));
+}
+
 /** "Only download through a VPN": on at once, off only after two warnings. */
 function vpnRule(c) {
   const b = h("button.switch", { role: "switch", "aria-checked": String(c.require_vpn) });
@@ -1016,6 +1028,7 @@ async function settings() {
       set("Sharing at the same time", null, field(c, "active_seeds", { max: 50 })),
       set("Stop sharing after", "Of the torrent's own size. 100% gives back as much as you took, 0 never stops.", field(c, "stop_percent", { max: 1000000 }), "%"),
       set("Or after", "0 never stops.", field(c, "stop_minutes", { max: 100000, times: 60 }), "hours"),
+      forgetting(c),
       h("h3", {}, "Watched folder"),
       watching(c),
       h("h3", {}, "Closing and starting"),
