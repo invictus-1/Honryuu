@@ -17,7 +17,7 @@ use std::os::windows::io::{FromRawHandle, IntoRawHandle};
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_NONE_MAPPED, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
@@ -25,7 +25,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{
-    DeriveCapabilitySidsFromName, EqualSid, FreeSid, GetAce, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+    DeriveCapabilitySidsFromName, EqualSid, FreeSid, GetAce, LookupAccountSidW, OWNER_SECURITY_INFORMATION, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERITED_ACE,
     PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
@@ -228,6 +228,34 @@ fn permissions(path: &Path) -> Result<(*mut ACL, PSECURITY_DESCRIPTOR), String> 
     if r == ERROR_SUCCESS { Ok((acl, sd)) } else { Err(format!("can't read permissions of {} ({r})", path.display())) }
 }
 
+/// Whether `path` belongs to a Windows account this PC doesn't know any more, as after Windows was
+/// installed again. Then only its owner or an administrator may change who may use it.
+pub fn owner_unknown(path: &Path) -> bool {
+    let p = wide(&path.to_string_lossy());
+    let (mut owner, mut sd): (PSID, PSECURITY_DESCRIPTOR) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let none = std::ptr::null_mut();
+    unsafe {
+        if GetNamedSecurityInfoW(p.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, none, std::ptr::null_mut(), std::ptr::null_mut(), &mut sd) != ERROR_SUCCESS {
+            return false;
+        }
+        let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
+        let (mut n, mut d, mut kind) = (256u32, 256u32, 0);
+        let known = owner.is_null() || LookupAccountSidW(std::ptr::null(), owner, name.as_mut_ptr(), &mut n, domain.as_mut_ptr(), &mut d, &mut kind) != 0;
+        let unmapped = !known && GetLastError() == ERROR_NONE_MAPPED;
+        LocalFree(sd as _);
+        unmapped
+    }
+}
+
+/// What to say then. Honryuu never takes a folder over by itself.
+pub fn former_owner(path: &Path) -> String {
+    format!(
+        "Windows doesn't let Honryuu give its download part the right to use “{}”: it belongs to a Windows account this PC doesn't know any more, for example from before Windows was installed again. \
+         Choose a new, empty folder. Or make it yours in Windows first: right-click it, Properties, Security, Advanced, and change its owner to you. Honryuu never does that by itself.",
+        path.display()
+    )
+}
+
 /// Whether the box was given a right on exactly this, not only through the folder it's in.
 pub fn has_own(path: &Path, sid: &ContainerSid) -> Result<bool, String> {
     const ALLOWED: u8 = 0;
@@ -288,6 +316,9 @@ fn change(path: &Path, sid: &ContainerSid, mode: i32, rights: u32) -> Result<(),
         );
         LocalFree(new as _);
         LocalFree(sd as _);
+        if r == ERROR_ACCESS_DENIED && owner_unknown(path) {
+            return Err(former_owner(path));
+        }
         if r != ERROR_SUCCESS {
             return Err(format!("can't set permissions on {} ({r})", path.display()));
         }
@@ -531,5 +562,24 @@ pub fn spawn(exe: &Path, workdir: &Path, sid: &ContainerSid, stderr: File, mitig
         let output = File::from_raw_handle(out_r.0 as _);
         std::mem::forget(out_r);
         Ok(Boxed { job, process, pid: pi.dwProcessId, input: Some(input), output: Some(output) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_owners_are_known() {
+        // Made by us, and one of Windows' own: both have owners this PC knows.
+        let mine = std::env::temp_dir().join(format!("honryuu-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&mine).unwrap();
+        assert!(!owner_unknown(&mine));
+        assert!(!owner_unknown(Path::new("C:\\Windows")));
+        // Not there: nothing to say about it.
+        assert!(!owner_unknown(&mine.join("not there")));
+        std::fs::remove_dir(&mine).unwrap();
+        let words = former_owner(Path::new("D:\\Old"));
+        assert!(words.contains("D:\\Old") && words.contains("never does that by itself"));
     }
 }

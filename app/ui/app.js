@@ -783,7 +783,7 @@ function lightSays() {
     case "connecting": return ["Connecting…", `Getting ready on ${vpn}`];
     case "no-vpn": return ["No VPN, everything stands still", `It flows again as soon as ${vpn} is on`];
     case "failed": return ["Can't get through", "Trying again in a moment"];
-    case "broken": return ["Can't start", l.problem || "Something is missing"];
+    case "broken": return ["Can't start", !l.problem ? "Something is missing" : l.problem.length > 70 ? "Click here to see why" : l.problem];
     default: return ["Starting…", "One moment"];
   }
 }
