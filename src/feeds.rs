@@ -321,7 +321,7 @@ pub fn reason(code: &str) -> String {
         "packed" => "It came packed (compressed), and Honryuu doesn't unpack feeds.".into(),
         "status" => match more.parse::<u16>().unwrap_or(0) {
             404 | 410 => "Its site says it isn't there (404).".into(),
-            401 | 403 => "Its site refused (403). Is the key in the address still right?".into(),
+            n @ (401 | 403) => format!("Its site refused ({n}). Some sites refuse programs or VPNs; if the address holds a key, is it still right?"),
             429 => "Its site asks to be read less often (429).".into(),
             n @ 100..=599 => format!("Its site answered with an error ({n})."),
             _ => "Its site's answer was broken.".into(),
