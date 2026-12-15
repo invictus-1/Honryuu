@@ -297,7 +297,7 @@ pub fn parse_from(bytes: &[u8], here: Option<&str>) -> Result<Vec<Entry>, &'stat
                         if let (Some(k), Some(v)) = (get("name"), get("value")) {
                             match k.to_ascii_lowercase().as_str() {
                                 "seeders" => it.seeders = v.parse().ok(),
-                                "magneturl" => it.links.insert(0, (v, false)),
+                                "magneturl" if it.links.len() < 16 => it.links.insert(0, (v, false)),
                                 "size" => it.size = it.size.max(v.parse().unwrap_or(0)),
                                 "infohash" => it.hash = v.to_ascii_lowercase(),
                                 _ => {}
@@ -369,7 +369,7 @@ pub fn parse_from(bytes: &[u8], here: Option<&str>) -> Result<Vec<Entry>, &'stat
                             "pubdate" if direct && plain => it.date = rfc822(v).unwrap_or(it.date),
                             "published" if direct && plain => it.date = rfc3339(v).unwrap_or(it.date),
                             "updated" if direct && plain && it.date == 0 => it.date = rfc3339(v).unwrap_or(0),
-                            "magneturi" => it.links.insert(0, (v.to_string(), false)),
+                            "magneturi" if it.links.len() < 16 => it.links.insert(0, (v.to_string(), false)),
                             "contentlength" => it.size = it.size.max(v.parse().unwrap_or(0)),
                             "size" if !plain => it.size = it.size.max(human_size(v).unwrap_or(0)),
                             "infohash" => it.hash = v.to_ascii_lowercase(),
@@ -703,7 +703,7 @@ pub fn rfc3339(s: &str) -> Option<u64> {
     }
     let off = match rest {
         "" | "Z" | "z" => 0,
-        z if z.len() == 6 && (z.starts_with('+') || z.starts_with('-')) && &z[3..4] == ":" => {
+        z if z.len() == 6 && z.is_ascii() && (z.starts_with('+') || z.starts_with('-')) && &z[3..4] == ":" => {
             let m: i64 = z[1..3].parse::<i64>().ok()? * 60 + z[4..6].parse::<i64>().ok()?;
             if z.starts_with('-') { -m } else { m }
         }
@@ -825,6 +825,9 @@ mod tests {
         assert_eq!(human_size("lots"), None);
         assert_eq!(human_size("1e400"), None);
         assert_eq!(rfc822("Mon, 14 Dec 2026 21:03:00 GMT"), rfc3339("2026-12-14T21:03:00Z"));
+        // A sign that isn't plain text where the zone should be: no date, and no harm.
+        assert_eq!(rfc3339("2026-12-14T21:03:00+1é00"), None);
+        assert_eq!(rfc3339("2026-12-14T21:03:00é1:00"), None);
         assert_eq!(rfc822("14 Dec 26 21:03 -0500"), rfc3339("2026-12-15T02:03:00Z"));
         assert_eq!(rfc3339("1970-01-01T00:00:00Z"), None);
         for bad in ["", "yesterday", "Mon, 99 Foo 2026", "2026-13-01T00:00:00Z", "2026-12-14T21:03:00+5"] {

@@ -167,7 +167,7 @@ fn get_once(w: &Way, u: &Url, accept: &str, most: u64, progress: &mut dyn FnMut(
             if size == 0 {
                 break;
             }
-            if body.len() as u64 + size > most {
+            if size > most || body.len() as u64 + size > most {
                 return Err(Fail::Odd);
             }
             take(&mut r, Some(size), &mut body)?;

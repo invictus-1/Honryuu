@@ -1103,7 +1103,7 @@ impl Supervisor {
             prefs.forced = false;
             prefs.save(&f);
         }
-        if prefs.look && !magnet && is_free(&bytes, &f, &prefs.folder) {
+        if prefs.look && !magnet && is_free(&bytes, &f, &prefs.folder, &self.others_places(&f)) {
             prefs.look = false;
             prefs.save(&f);
         }
@@ -1306,7 +1306,9 @@ impl Supervisor {
             }
             Command::Chosen { id, paused, in_order, prio } => {
                 let Some(t) = self.torrents.get_mut(&id).filter(|t| t.waits_for_choice()) else { return };
-                let n = fs::read(&t.file).ok().and_then(|b| moving::files_of(&b)).map_or(0, |f| f.len());
+                // A torrent we can't read file by file (v2 only, odd names): the choice as the window got it
+                // from libtorrent, never dropped.
+                let n = fs::read(&t.file).ok().and_then(|b| moving::files_of(&b)).map_or(prio.len(), |f| f.len());
                 // Files that weren't shown (over 20,000) download too, as when a .torrent is added.
                 let mut prio: Vec<u8> = prio.iter().take(n).map(|p| *p.min(&7)).collect();
                 if !prio.is_empty() {
@@ -1328,6 +1330,8 @@ impl Supervisor {
             Command::Bring { torrent, magnet, resume, names, prefs, reply } => {
                 let file = self.torrents_dir().join(rand::name());
                 if torrent.is_empty() {
+                    // Once its files are known, it looks first, like any other magnet link.
+                    let prefs = Prefs { look: true, ..prefs };
                     self.take_in(&file.with_extension("magnet"), magnet.as_bytes(), &prefs, &[], reply);
                 } else {
                     let names = if names.is_empty() { Vec::new() } else { names.join("\n").into_bytes() };
@@ -1413,7 +1417,8 @@ impl Supervisor {
                         self.notice("bad", format!("“{}” is being moved right now. Stop that first, or wait.", t.name));
                         continue;
                     }
-                    if files && t.n[at::META] == 1 {
+                    // While it looks, nothing in its place is its own yet.
+                    if files && t.n[at::META] == 1 && !t.prefs.look {
                         if self.worker.is_none() {
                             self.notice("bad", format!("“{}” is still in your list. {NOT_YET}", t.name));
                             continue;
@@ -1567,11 +1572,19 @@ impl Supervisor {
     /// Files with its names that have nothing right in them belong to something
     /// else: then it gets a place of its own, and nothing is overwritten.
     fn look_at(&mut self, id: &str, files: &[FileRow]) {
+        let others = match self.torrents.get(id) {
+            Some(t) => self.others_places(&t.file),
+            None => return,
+        };
         let Some(t) = self.torrents.get_mut(id).filter(|t| t.prefs.look && !t.again) else { return };
+        // Not its own: a file another torrent in the list has (or will have), and a file that's there
+        // but isn't all right. Only one that was in the list before may find half a file of its own.
         let foreign = |f: &FileRow| {
-            f.size > 0 && f.done == 0 && {
-                let len = store::inside(&t.prefs.folder, &f.path).and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len());
-                len > if t.known { f.size as u64 } else { 0 }
+            f.size > 0 && {
+                let place = store::inside(&t.prefs.folder, &f.path);
+                let len = place.as_ref().and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len());
+                others.contains(&t.prefs.folder.join(&f.path).to_string_lossy().to_lowercase())
+                    || if t.known { f.done == 0 && len > f.size as u64 } else { len > 0 && f.done < f.size }
             }
         };
         if !files.is_empty() && !files.iter().any(foreign) {
@@ -1582,7 +1595,7 @@ impl Supervisor {
             self.send(ToWorker::Command { id: id.into(), what: "flags".into(), arg });
             return;
         }
-        let new = relocate::beside(&t.prefs.folder, files).filter(|(names, _)| store::write_whole(&t.file.with_extension("names"), names.join("\n").as_bytes()));
+        let new = relocate::beside(&t.prefs.folder, files, &others).filter(|(names, _)| store::write_whole(&t.file.with_extension("names"), names.join("\n").as_bytes()));
         let Some((_, new)) = new else {
             t.error = "Your folder already has something with the same name, so it wasn't started.".into();
             self.changed.insert(id.into());
@@ -1595,6 +1608,22 @@ impl Supervisor {
         self.writer.put(t.file.with_extension("resume"), None);
         self.get_again(id);
         self.notice("info", text);
+    }
+
+    /// Where the other torrents in the list keep their files, in small letters. Read from the
+    /// torrents' folder, as this is also asked while they're taken in at the start. A magnet link
+    /// whose files aren't known yet looks for itself once they are.
+    fn others_places(&self, me: &Path) -> HashSet<String> {
+        let mut all = HashSet::new();
+        for f in fs::read_dir(self.torrents_dir()).into_iter().flatten().flatten().map(|e| e.path()) {
+            if f == me || !is_torrent(&f) {
+                continue;
+            }
+            if let Some(places) = Prefs::load(&f).and_then(|p| relocate::own_places(&f, &p.folder)) {
+                all.extend(places.iter().map(|p| p.to_string_lossy().to_lowercase()));
+            }
+        }
+        all
     }
 
     /// Which of these files another torrent in the list has too, in small letters.
@@ -2917,6 +2946,8 @@ impl Supervisor {
             if self.last_tick.elapsed() >= TICK {
                 self.last_tick = Instant::now();
                 self.tick();
+                // Outside tick(), which can end early (no VPN, sleep): a search always gets its answer.
+                self.search_tick();
                 if self.window.is_none() {
                     self.write_status();
                 }
@@ -3317,7 +3348,6 @@ impl Supervisor {
 
         self.finish_wake();
         self.feeds_tick();
-        self.search_tick();
 
         if self.last_heartbeat.elapsed() > Duration::from_secs(60) {
             self.last_heartbeat = Instant::now();
@@ -3493,10 +3523,17 @@ fn is_torrent(file: &Path) -> bool {
 
 /// Whether a new torrent's names are certainly free in this folder. The worker says the
 /// rest: which names it really uses, and what's in the files.
-fn is_free(torrent: &[u8], file: &Path, folder: &Path) -> bool {
-    let plain = |p: &str| moving::name_ok(p) && !p.contains(crate::proto::is_hidden);
+/// `others`: where the other torrents in the list keep their files (`others_places`), which
+/// may not be on the disk yet.
+/// Only for names libtorrent writes as they are: not with fillers (one marked by its name only is a
+/// real file), long parts (cut short) or two names that differ in capitals only (one gets ".1").
+fn is_free(torrent: &[u8], file: &Path, folder: &Path, others: &HashSet<String>) -> bool {
+    let plain = |p: &str| moving::name_ok(p) && !p.contains(crate::proto::is_hidden) && p.split('\\').all(|part| part.chars().count() <= 200);
+    let free = |p: &Path| fs::symlink_metadata(p).is_err() && !others.contains(&p.to_string_lossy().to_lowercase());
+    let Some(list) = moving::files_of(torrent) else { return false };
+    let mut seen = HashSet::new();
     !file.with_extension("names").exists()
-        && moving::files_of(torrent).is_some_and(|l| l.iter().filter(|f| !f.filler).all(|f| plain(&f.path) && fs::symlink_metadata(folder.join(&f.path)).is_err()))
+        && list.iter().all(|f| !f.filler && plain(&f.path) && seen.insert(f.path.to_lowercase()) && free(&folder.join(&f.path)))
 }
 
 /// The list itself remembers, also after a restart, and an emptied one notes it again.
@@ -3882,12 +3919,46 @@ mod attack {
     const TWO_FILES: &str = "d4:infod5:filesld6:lengthi5e4:pathl5:a.txteed6:lengthi3e4:pathl3:sub5:b.mp4eee4:name1:t12:piece lengthi8e6:pieces0:ee";
 
     #[test]
+    fn two_new_ones_with_the_same_names_never_share_files() {
+        let mut s = victim();
+        let id = "d".repeat(40);
+        let file = with_files(&mut s, &id, "x");
+        let empty = s.cfg.download_dir.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        // Another one with the same names goes into an empty folder: nothing of it on the disk yet.
+        let other = s.torrents_dir().join("y.torrent");
+        fs::write(&other, TWO_FILES).unwrap();
+        assert!(Prefs { added: 6, folder: empty.clone(), look: true, ..Prefs::default() }.save(&other));
+        assert!(is_free(TWO_FILES.as_bytes(), &other, &empty, &s.others_places(&other)));
+        assert!(!is_free(TWO_FILES.as_bytes(), &file, &empty, &s.others_places(&file)));
+        // This one then wants the same folder: it gets a place of its own.
+        let t = s.torrents.get_mut(&id).unwrap();
+        (t.prefs.folder, t.prefs.look, t.again) = (empty.clone(), true, false);
+        s.look_at(&id, &view::parse_files(b"5 0 4 t\\a.txt\n3 0 4 t\\sub\\b.mp4\n", 0, true));
+        assert_eq!(fs::read_to_string(file.with_extension("names")).unwrap(), "t (2)\\a.txt\nt (2)\\sub\\b.mp4");
+        // A magnet link whose files aren't known yet doesn't count, and nothing is unsure because of it.
+        fs::write(s.torrents_dir().join("z.magnet"), "magnet:?xt=urn:btih:".to_string() + &"e".repeat(40)).unwrap();
+        assert_eq!(s.others_places(&file).len(), 2);
+    }
+
+    #[test]
     fn a_new_one_never_writes_over_other_files() {
         let mut s = victim();
         let id = "c".repeat(40);
         let file = with_files(&mut s, &id, "x");
         let folder = s.cfg.download_dir.clone();
-        assert!(!is_free(TWO_FILES.as_bytes(), &file, &folder) && is_free(TWO_FILES.as_bytes(), &file, &folder.join("t")));
+        let none = HashSet::new();
+        assert!(!is_free(TWO_FILES.as_bytes(), &file, &folder, &none) && is_free(TWO_FILES.as_bytes(), &file, &folder.join("t"), &none));
+        // Names libtorrent wouldn't write as they are always get the look.
+        let empty = folder.join("nothing here");
+        let capitals = "d4:infod5:filesld6:lengthi5e4:pathl5:a.mkveed6:lengthi3e4:pathl5:A.mkveee4:name1:u12:piece lengthi8e6:pieces0:ee";
+        let long = format!("d4:infod6:lengthi5e4:name250:{}12:piece lengthi8e6:pieces0:ee", "x".repeat(250));
+        let padding = "d4:infod5:filesld6:lengthi5e4:pathl5:a.mkveed6:lengthi3e4:pathl19:_____padding_file_0eee4:name1:u12:piece lengthi8e6:pieces0:ee";
+        for t in [capitals, &long, padding] {
+            assert!(!is_free(t.as_bytes(), &file, &empty, &none), "{}", &t[..40]);
+        }
+        let fine = "d4:infod5:filesld6:lengthi5e4:pathl5:a.mkveed6:lengthi3e4:pathl5:b.mkveee4:name1:u12:piece lengthi8e6:pieces0:ee";
+        assert!(is_free(fine.as_bytes(), &file, &empty, &none));
         let look = |s: &mut Supervisor, blob: &[u8]| {
             let t = s.torrents.get_mut(&id).unwrap();
             (t.prefs.look, t.again) = (true, false);
@@ -3904,6 +3975,8 @@ mod attack {
         assert_eq!(look(&mut s, b"9 0 4 t\\a.txt\n"), (false, false));
         assert_eq!(look(&mut s, b"4 0 4 t\\a.txt\n"), (false, true));
         s.torrents.get_mut(&id).unwrap().known = false;
+        // A file with only a little right in it isn't its own either.
+        assert_eq!(look(&mut s, b"5 3 4 t\\a.txt\n"), (false, true));
         assert_eq!(look(&mut s, b"5 5 4 t\\a.txt\n-1 0 4 t\\.pad\\3\n3 0 4 t\\sub\\b.mp4\n"), (false, true));
         assert_eq!(fs::read_to_string(file.with_extension("names")).unwrap(), "t (2)\\a.txt\n\nt (2)\\sub\\b.mp4");
         assert!(!Prefs::load(&file).unwrap().look);

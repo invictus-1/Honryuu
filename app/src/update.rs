@@ -244,7 +244,11 @@ fn start(path: &Path, sig: &str, version: &str) -> Result<(), String> {
         note(Problem::UpdateStart, &e);
         "The update couldn't be started.".to_string()
     })?;
-    drop(held);
+    // Held a little longer, until the setup holds itself (the first thing it does).
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        drop(held);
+    });
     Ok(())
 }
 

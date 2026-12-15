@@ -259,7 +259,7 @@ pub fn local_get(url: &str, origin: &str, most: usize) -> Result<Local, String> 
             if size == 0 {
                 break;
             }
-            if body.len() + size > most {
+            if size > most || body.len() + size > most {
                 return Err("big".into());
             }
             let at = body.len();
@@ -351,6 +351,9 @@ mod tests {
         let o = serve([&b"HTTP/1.1 200 OK\r\n\r\n"[..], &vec![b'x'; 5000]].concat(), Duration::ZERO);
         assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("big".into()));
         let o = serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\n".to_vec(), Duration::ZERO);
+        assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("big".into()));
+        // A size that would overflow after a first small piece: refused, not a crash.
+        let o = serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nffffffffffffffff\r\n".to_vec(), Duration::ZERO);
         assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("big".into()));
         // Redirects: only to a magnet link.
         let m = format!("magnet:?xt=urn:btih:{}", "a".repeat(40));

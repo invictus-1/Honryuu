@@ -19,11 +19,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const FILES: [&str; 2] = [EXE, ENGINE];
 const FOLDERS: [&str; 1] = ["licenses"];
 /// Everything Honryuu writes into its own folder. A download folder in there isn't among them.
-const DATA: [&str; 20] = [
+const DATA: [&str; 28] = [
     "engine.conf", "order.txt", "watched.txt", "port.txt", "secret.txt", "records.bin", "records.key", "records.old", "box-folders.txt", "box-granted.txt", "box-again.txt",
     "box-test-write.tmp", "status.txt", "wakes.log", "worker-errors.log", "engine.log", "engine-old.log", "test-endpoint.txt", "stop", "water.txt",
+    // Since 1.0: feeds and search sources (their addresses can hold personal keys), what feeds found,
+    // the window's password, the firewall lock's note and the block list.
+    "feeds.conf", "feeds-found.txt", "feeds-done.txt", "search.conf", "window password", "firewall lock.txt", "block list", "block list.txt",
 ];
-const DATA_FOLDERS: [&str; 2] = ["torrents", "webview"];
+/// "update" holds a downloaded setup.
+const DATA_FOLDERS: [&str; 3] = ["torrents", "webview", "update"];
 /// So far the installing is when it waits for an open Honryuu. The page knows this number too.
 const CLOSING: f32 = 0.75;
 /// Saving many torrents can take 25 seconds.

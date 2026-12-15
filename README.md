@@ -33,6 +33,8 @@ At the first start you choose your VPN. From then on, the part that downloads ge
 ## What it does
 
 - Torrent files and magnet links, a watched folder, labels, search, and a queue
+- Feeds with rules, and search through sources you add yourself, like Jackett or Prowlarr: Honryuu brings no sites of its own
+- Makes torrents to share your own files, and takes block lists from a file
 - Choose single files, download in order, move, rename, check again
 - Speed limits, and a slower speed by the clock
 - Stops sharing after an amount or a time you choose

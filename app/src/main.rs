@@ -1238,6 +1238,8 @@ fn main() {
                     let _ = if tray::is_away() || window.is_minimized().unwrap_or(false) { page.hide() } else { page.show() };
                 }
             }
+            // While locked, a dropped file isn't even read: "already in your list" would tell too much.
+            WindowEvent::DragDrop(_) if gate::shut() => {}
             WindowEvent::DragDrop(e) => match e {
                 DragDropEvent::Enter { paths, .. } => {
                     let n = paths.iter().filter(|p| is_torrent(p)).count();

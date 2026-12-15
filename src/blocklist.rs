@@ -107,10 +107,11 @@ fn range(s: &str) -> Option<Range> {
 /// None: the line can't be read. Some(None): it blocks nothing (an eMule "allowed" line).
 fn line(l: &str) -> Option<Option<Range>> {
     // eMule: range, level, description.
+    // A P2P line whose description has a comma ("Foo, Inc:1.2.3.0-1.2.3.255") isn't one.
     if let Some((r, rest)) = l.split_once(',') {
-        let level: u32 = rest.split(',').next()?.trim().parse().ok()?;
-        let r = range(r)?;
-        return Some((level < 128).then_some(r));
+        if let (Some(level), Some(r)) = (rest.split(',').next().and_then(|v| v.trim().parse::<u32>().ok()), range(r)) {
+            return Some((level < 128).then_some(r));
+        }
     }
     if let Some(r) = range(l) {
         return Some(Some(r));
@@ -290,6 +291,7 @@ mod tests {
         let text = "# comment\n\
             ; another\n\
             Some company:1.2.3.0-1.2.3.255\n\
+            Foo, Inc:1.2.5.0-1.2.5.255\n\
             001.002.004.000 - 001.002.004.255 , 000 , eMule line\n\
             009.009.009.000 - 009.009.009.255 , 200 , allowed, blocks nothing\n\
             5.6.7.8\n\
@@ -297,8 +299,8 @@ mod tests {
             2001:db8::/32\n\
             2001:db9::1 - 2001:db9::ff\n\r\n";
         let l = read(text.as_bytes()).unwrap();
-        // 1.2.3.0-255 and 1.2.4.0-255 lie side by side: one range.
-        assert_eq!(l.v4, vec![(0x01020300, 0x010204ff), (0x05060708, 0x05060708), (0x0a000000, 0x0affffff)]);
+        // 1.2.3.0-255, 1.2.4.0-255 and 1.2.5.0-255 lie side by side: one range.
+        assert_eq!(l.v4, vec![(0x01020300, 0x010205ff), (0x05060708, 0x05060708), (0x0a000000, 0x0affffff)]);
         assert_eq!(l.v6.len(), 2);
         assert_eq!(l.skipped, 0);
         assert_eq!(decode(&encode(&l)), Some(l));

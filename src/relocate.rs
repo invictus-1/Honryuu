@@ -191,7 +191,8 @@ pub fn own_places(torrent: &Path, folder: &Path) -> Option<Vec<PathBuf>> {
 
 /// Other names for a new torrent whose own are taken in this folder, one for
 /// each of its files: "Film (2)\\film.mkv" or "film (2).mkv". And what it's called then.
-pub fn beside(folder: &Path, files: &[crate::view::FileRow]) -> Option<(Vec<String>, String)> {
+/// `others`: places other torrents in the list use, in small letters (they may not be on the disk yet).
+pub fn beside(folder: &Path, files: &[crate::view::FileRow], others: &std::collections::HashSet<String>) -> Option<(Vec<String>, String)> {
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     let (stem, end) = match (top(&paths), &paths[..]) {
         (Some(t), _) => (t, String::new()),
@@ -201,7 +202,11 @@ pub fn beside(folder: &Path, files: &[crate::view::FileRow]) -> Option<(Vec<Stri
         }
         _ => return None,
     };
-    let new = (2..1000).map(|n| format!("{stem} ({n}){end}")).find(|n| !there(&folder.join(n)))?;
+    let used = |p: &Path| {
+        let p = p.to_string_lossy().to_lowercase();
+        others.iter().any(|o| o.strip_prefix(&p).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
+    };
+    let new = (2..1000).map(|n| format!("{stem} ({n}){end}")).find(|n| !there(&folder.join(n)) && !used(&folder.join(n)))?;
     let mut names = vec![String::new(); files.last()?.index + 1];
     for f in files {
         *names.get_mut(f.index)? = f.path.split_once('\\').map_or(new.clone(), |(_, rest)| format!("{new}\\{rest}"));
@@ -698,10 +703,14 @@ mod tests {
         let rows = |b: &[u8]| crate::view::parse_files(b, 0, true);
         fs::write(job.old.join("film.mkv"), "x").unwrap();
         fs::create_dir(job.old.join("t (2)")).unwrap();
-        let (names, new) = beside(&job.old, &rows(FILES)).unwrap();
+        let none = std::collections::HashSet::new();
+        let (names, new) = beside(&job.old, &rows(FILES), &none).unwrap();
         assert_eq!((names.join("|").as_str(), new.as_str()), ("t (3)\\a.txt||t (3)\\sub\\b.mp4", "t (3)"));
-        assert_eq!(beside(&job.old, &rows(b"5 0 4 film.mkv\n")).unwrap().0, ["film (2).mkv"]);
-        assert!(beside(&job.old, &rows(b"5 0 4 a\\x\n5 0 4 b\\x\n")).is_none() && beside(&job.old, &[]).is_none());
+        // Another torrent in the list will put its files into "t (3)": not on the disk yet, but taken.
+        let others = std::collections::HashSet::from([job.old.join("t (3)\\a.txt").to_string_lossy().to_lowercase(), job.old.join("t (30)").to_string_lossy().to_lowercase()]);
+        assert_eq!(beside(&job.old, &rows(FILES), &others).unwrap().1, "t (4)");
+        assert_eq!(beside(&job.old, &rows(b"5 0 4 film.mkv\n"), &none).unwrap().0, ["film (2).mkv"]);
+        assert!(beside(&job.old, &rows(b"5 0 4 a\\x\n5 0 4 b\\x\n"), &none).is_none() && beside(&job.old, &[], &none).is_none());
         fs::remove_dir_all(dir).unwrap();
     }
     const FILES: &[u8] = b"5 5 4 t\\a.txt\n-1 0 4 t\\.pad\\3\n3 3 4 t\\sub\\b.mp4\n";

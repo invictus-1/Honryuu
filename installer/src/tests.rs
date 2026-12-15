@@ -34,11 +34,14 @@ impl Made {
         let dl = self.root.join("elsewhere").join("Torrents");
         fs::create_dir_all(dl.join("Film")).unwrap();
         fs::write(dl.join("Film").join("film.mkv"), "mine").unwrap();
-        for d in ["torrents", "webview", "Problems", "mine"] {
+        for d in ["torrents", "webview", "update", "Problems", "mine"] {
             fs::create_dir_all(self.p.home.join(d)).unwrap();
             fs::write(self.p.home.join(d).join("x.torrent"), "x").unwrap();
         }
-        for f in ["records.bin", "records.key", "order.txt", "order.txt.tmp", "records.bin.unreadable-1797230000"] {
+        for f in [
+            "records.bin", "records.key", "order.txt", "order.txt.tmp", "records.bin.unreadable-1797230000", "feeds.conf", "feeds-found.txt", "feeds-done.txt", "search.conf",
+            "search.conf.tmp", "window password", "firewall lock.txt", "block list", "block list.txt",
+        ] {
             fs::write(self.p.home.join(f), "x").unwrap();
         }
         fs::write(self.p.home.join("box-folders.txt"), format!("{}\n{}\n", dl.display(), self.root.join("deleted since").display())).unwrap();

@@ -57,7 +57,10 @@ pub fn search(app: State<App>, words: String) -> Res<Value> {
 #[tauri::command(async)]
 pub fn search_add(app: State<App>, n: usize, title: String) -> Res<Value> {
     let link = lock(&LINKS).get(n).cloned().ok_or("Search again: that result is gone.")?;
-    let got = app.ask(|reply| Command::SearchGet { link, reply })?;
+    // A source on this PC may take its time: longer than the usual wait for an answer.
+    let (tx, rx) = mpsc::channel();
+    app.send(Command::SearchGet { link, reply: tx })?;
+    let got = rx.recv_timeout(Duration::from_secs(search::SECONDS + 15)).map_err(|_| "No answer came. Try again.".to_string())??;
     match got {
         Got::Magnet(m) => {
             app.ask(|reply| Command::Add { source: Source::Magnet(m), paused: false, in_order: false, prio: vec![], choose: true, labels: vec![], reply }).map_err(|e| plain(&e))?;

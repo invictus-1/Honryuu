@@ -314,9 +314,9 @@ fn quietly(p: &Place, removing: bool) -> i32 {
     }
     let reopen = steps::running(p);
     let r = steps::install(p, &me(), None, admin, &|_| ());
-    // Whatever became of the update.
+    // Whatever became of the update. It was started with "Update now" in the window, so the window comes back.
     if reopen && p.exe().is_file() {
-        let _ = steps::launch(p, true);
+        let _ = steps::launch(p, false);
     }
     r.map_or_else(code, |_| 0)
 }
