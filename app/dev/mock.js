@@ -16,7 +16,7 @@
   if (ask.get("light") === "no-vpn") for (const r of all) r[5] = r[8] = r[9] = 0; // nobody there, nothing flows
   // ?choose: a magnet link whose files arrived, ?choose=2 two of them: they wait for a choice.
   if (ask.has("choose")) all.slice(0, Number(ask.get("choose") || 1)).forEach(r => { r[2] = "choose"; r[4] = r[5] = r[8] = r[9] = r[10] = 0; r[17] = true; });
-  const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, pex: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, forget_days: 0, history: true, require_vpn: ask.get("light") !== "unguarded", on_close: 0, watch: { on: false, folder: "" }, watch_start: true };
+  const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, pex: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, forget_days: 0, history: true, gate: ask.has("locked"), require_vpn: ask.get("light") !== "unguarded", on_close: 0, watch: { on: false, folder: "" }, watch_start: true };
   const files = k => Array.from({ length: k }, (_, i) => [i, (i % 9 + 1) * 3.1e7, (i % 9 + 1) * 1.1e7, i % 6 === 4 ? 0 : 4, i === 1 ? "Extras\\Trailer.mp4.exe" : `Season 1\\Episode ${i + 1}.mkv`, i === 1 ? "a program dressed up as something else" : null]);
   const hourNow = Math.floor(Date.now() / 3600e3), traffic = [];
   if (!ask.has("new")) for (let hour = hourNow - 24 * 420; hour <= hourNow; hour++) {
@@ -45,6 +45,7 @@
     { when: "2026-12-12 16:40", version: "0.1.0", place: "While downloading or sharing", what: "The download part stopped by itself.", fix: "Honryuu starts it again. If it keeps happening, copy the report and send it to whoever helps you with Honryuu.", code: 13, detail: "Windows error -1073740791", spot: "supervisor.rs 1520", times: 1 },
     { when: "2026-12-11 09:05", version: "0.1.0", place: "Saving a download", what: "A file couldn't be read or written.", fix: "Check that the disk isn't full and that no other program is using the file.", code: 41, detail: "", spot: "supervisor.rs 1210", times: 3 },
   ], report: "Honryuu 0.1.0, Windows 10.0.26300\n\n2026-12-12 16:40  Honryuu 0.1.0\nWhile downloading or sharing: The download part stopped by itself.\ncode 13, Windows error -1073740791, supervisor.rs 1520\n\n2026-12-11 09:05  Honryuu 0.1.0\nSaving a download: A file couldn't be read or written.\ncode 41, supervisor.rs 1210, 3 times\n" };
+  let gateShut = ask.has("locked");
   let steps = { at: 0, all: 1 }, opens = ask.has("chosen"), starts = ask.has("blocked");
   const answers = {
     problem_log: () => log, clear_problems: () => { if (ask.has("stuck")) return false; log.list = []; return true; }, record_problems: ({ on }) => { if (ask.has("stuck")) return false; log.on = on; log.list = []; return true; },
@@ -96,6 +97,10 @@
     startup_state: () => ({ can: !ask.has("home"), on: starts, blocked: starts && ask.has("blocked") }), startup_set: ({ on }) => { starts = on; }, startup_choose() {}, heard() {}, close_how() {},
     watch_set: ({ on, other }) => (conf.watch = { on, folder: other ? "D:\\Another folder" : conf.watch.folder || "C:\\Users\\me\\Desktop\\New torrents" }),
     settings: () => ({ ...conf }), set: ({ name, value }) => { conf[name] = value; },
+    // ?locked: the window has a password, "open sesame"
+    gate_shut: () => gateShut, gate_close: () => { if (conf.gate) location.reload(); },
+    gate_enter: ({ password }) => { if (password !== "open sesame") throw "That's not it."; gateShut = false; },
+    gate_set: ({ old, new: now }) => { if (conf.gate && old !== "open sesame") throw "That's not it."; if (now && now.length < 6) throw "Use at least 6 characters."; conf.gate = !!now; },
   };
   window.__TAURI__ = {
     core: { invoke: async (c, a) => answers[c](a || {}) },

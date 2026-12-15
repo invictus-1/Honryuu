@@ -893,6 +893,60 @@ function forgetting(c) {
   return h("div.set", {}, h("span", {}, "Forget finished torrents after", h("small", {}, "Only ones that no longer share leave the list. Their files stay, and History keeps them to add again."), now), h("div.put", {}, f, "days"));
 }
 
+// ---------- the password for the window ----------
+
+let guarded = false, used = Date.now();
+/** The lock in front of everything: the page has nothing else until the password is right. */
+function gate() {
+  guarded = true;
+  return new Promise(done => {
+    const pw = h("input.field.wide", { type: "password", autocomplete: "current-password", "aria-label": "Password" });
+    const wrong = h("p.wrong", { role: "alert" }), help = h("p.hint", { hidden: true }, "Close Honryuu with its icon next to the clock (right-click it). Then delete the file “window password” in %LOCALAPPDATA%\\Honryuu, and start Honryuu again. Your torrents stay as they are.");
+    const go = h("button.go", { type: "submit" }, "Open");
+    const shade = h("div.shade", {}, h("form.box", {
+      role: "dialog", "aria-modal": "true", "aria-label": "Honryuu is locked",
+      onsubmit: async ev => {
+        ev.preventDefault();
+        go.disabled = true;
+        try {
+          await invoke("gate_enter", { password: pw.value });
+          shade.remove();
+          done();
+        } catch (e) { wrong.textContent = String(e); pw.select(); } finally { go.disabled = false; }
+      },
+    }, h("h2", {}, "Honryuu is locked"), h("p", {}, "Downloads go on meanwhile."), h("div.inside", {}, pw, wrong, help),
+      h("footer", {}, h("span.left", {}, h("button.plain", { type: "button", onclick: () => { help.hidden = !help.hidden; } }, "Forgot it?")), go)));
+    $("layer").append(shade);
+    pw.focus();
+  });
+}
+/** Set, change or take off the password. */
+function password(c, button) {
+  const field = (label, auto) => h("input.field.wide", { type: "password", autocomplete: auto, "aria-label": label, placeholder: label, autofocus: label !== "Once more" && (auto === "current-password" || !c.gate) });
+  const old = c.gate && field("Your password now", "current-password"), now = field(c.gate ? "The new one" : "Password", "new-password"), again = field("Once more", "new-password");
+  const wrong = h("p.wrong", { role: "alert" });
+  const put = async (close, off) => {
+    if (!off && now.value !== again.value) { wrong.textContent = "The two don't match."; return; }
+    try {
+      await invoke("gate_set", { old: old ? old.value : "", new: off ? "" : now.value });
+      c.gate = !off;
+      guarded ||= c.gate;
+      close();
+      button.textContent = c.gate ? "Change" : "Set";
+      toast("good", off ? "The window has no password any more." : "Done. The window locks when it goes away to the clock, and after 10 minutes without use.");
+    } catch (e) { wrong.textContent = String(e); }
+  };
+  box(close => [
+    h("h2", {}, c.gate ? "Change the password" : "A password for the window"),
+    h("p", {}, "Honryuu asks for it when it starts, when the window comes back from the clock, and after 10 minutes without use. Downloads go on while it's locked. It doesn't encrypt anything: whoever can use your Windows account can still find the files."),
+    h("div.inside.stack", {}, old, now, again, wrong),
+    h("footer", {}, h("span.left", {}, c.gate && h("button.plain", { onclick: () => put(close, true) }, "Take it off")), h("button.plain", { onclick: close }, "Cancel"), h("button.go", { onclick: () => put(close, false) }, c.gate ? "Change" : "Set")),
+  ]);
+}
+// Ten minutes without a key or the mouse: locked.
+for (const e of ["pointerdown", "pointermove", "keydown", "wheel"]) addEventListener(e, () => { used = Date.now(); }, { passive: true, capture: true });
+setInterval(() => { if (guarded && Date.now() - used > 600000) invoke("gate_close").catch(() => {}); }, 30000);
+
 /** "Only download through a VPN": on at once, off only after two warnings. */
 function vpnRule(c) {
   const b = h("button.switch", { role: "switch", "aria-checked": String(c.require_vpn) });
@@ -1038,6 +1092,8 @@ async function settings() {
       o.can && opening(o),
       h("h3", {}, "From another app"),
       set("Move in from qBittorrent", "With folders, progress and labels. You choose which.", h("button.plain", { onclick: () => { close(); moveIn(); } }, "Look")),
+      h("h3", {}, "Privacy"),
+      set("Password for the window", "It keeps others out of this window. Downloads go on while it's locked, and nothing is encrypted.", h("button.plain", { onclick: ev => password(c, ev.currentTarget) }, c.gate ? "Change" : "Set")),
       h("h3", {}, "Records"),
       set("Keep a history", "Every torrent you add is remembered, encrypted, until you clear it.", flip(c, "history")),
       h("h3", {}, "Finding people"),
@@ -1238,6 +1294,10 @@ listen("looked", ev => { $("over").hidden = true; looked(ev.payload); });
 (async () => {
   Scene.start($("scene"));
   backdrop();
+  if (await invoke("gate_shut").catch(() => false)) {
+    requestAnimationFrame(() => invoke("show"));
+    await gate();
+  }
   try {
     const b = await invoke("boot");
     const first = !localStorage.getItem("water") && WATERS.find(w => w.id === b.water);

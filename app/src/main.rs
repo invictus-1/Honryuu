@@ -5,6 +5,7 @@
 //! window, and both are handled here. Torrents are read in the box, not here.
 #![cfg_attr(not(feature = "testing"), windows_subsystem = "windows")]
 
+mod gate;
 mod move_in;
 mod tray;
 mod watching;
@@ -509,6 +510,17 @@ static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
 /// How many more there were than fit in there.
 static LEFT_OUT: AtomicU32 = AtomicU32::new(0);
 
+/// Answers nothing but the password while the window is locked.
+fn gated(handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if gate::refuses(invoke.message.command()) {
+            invoke.resolver.reject("Honryuu is locked.");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 fn opened_with(args: &[String]) -> opens::Start {
     let s = opens::read(args);
     let mut o = lock(&OPENED);
@@ -743,7 +755,7 @@ fn settings(app: State<App>) -> Res<Value> {
     let mut v = json!({
         "vpn": c.vpn.guid, "vpn_name": c.vpn.friendly_name, "folder": c.download_dir.to_string_lossy(),
         "dht": c.dht, "pex": c.pex, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
-        "require_vpn": c.require_vpn, "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start,
+        "require_vpn": c.require_vpn, "gate": gate::has(), "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start,
     });
     for k in NUMBERS {
         v[k] = json!(c.number(k).map(|x| *x));
@@ -962,6 +974,7 @@ fn main() {
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
     let _ = std::fs::create_dir_all(&home);
+    gate::start(&home);
 
     #[allow(unused_mut)]
     let mut context = tauri::generate_context!();
@@ -993,7 +1006,7 @@ fn main() {
             .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::all() & !tauri_plugin_window_state::StateFlags::VISIBLE).build());
     }
     builder
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(gated(tauri::generate_handler![
             #[cfg(feature = "testing")]
             look_at,
             #[cfg(feature = "testing")]
@@ -1001,8 +1014,9 @@ fn main() {
             #[cfg(feature = "testing")]
             watching::watch_there,
             boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
-            move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end
-        ])
+            move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end,
+            gate::gate_shut, gate::gate_enter, gate::gate_close, gate::gate_set
+        ]))
         .setup(move |app| {
             // Only here, a second copy of the program is gone already. Asked to close, and none is open: done.
             if quit || !alone_with(&home) {

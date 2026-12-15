@@ -36,6 +36,7 @@ fn draws(app: &AppHandle, on: bool) {
 
 pub fn go_away(app: &AppHandle) {
     AWAY.store(true, Ordering::SeqCst);
+    crate::gate::lock(app);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }
@@ -131,6 +132,8 @@ fn speed(b: i64) -> String {
 /// What it says, and whether it's grey.
 fn says(v: &View) -> (String, bool) {
     let what = match v.light.state {
+        // Locked, it says no more than the light: not even how fast it goes.
+        "up" | "silent" if crate::gate::shut() => "Working",
         "up" | "silent" => {
             let (down, up) = v.rows.values().fold((0, 0), |(d, u), r| (d + r.down, u + r.up));
             return (format!("Honryuu\n↓ {}   ↑ {}", speed(down), speed(up)), false);
