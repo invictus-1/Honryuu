@@ -59,6 +59,8 @@ pub enum Command {
     /// `progress`: pieces done in the upper half, all in the lower.
     Make { path: PathBuf, trackers: String, web_seeds: String, private: bool, progress: Arc<AtomicU64>, reply: Reply<Vec<u8>> },
     StopMaking,
+    /// The block list in Honryuu's folder was changed or removed.
+    BlockList,
     /// `choose`: it waits, paused and with every file left out, until the user has chosen
     /// its files (`Chosen`). A magnet link always does once its files are known.
     /// `labels`: its labels from the start. The first one with a folder of its own decides where it goes.

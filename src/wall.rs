@@ -47,6 +47,8 @@ extern "C" {
     fn hr_session_free(s: *mut RawSession);
     fn hr_make_torrent(path: *const c_char, piece_size: c_int, out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, errlen: usize) -> c_int;
     fn hr_free_buf(p: *mut u8);
+    fn hr_blocked(s: *mut RawSession, addr: *const c_char) -> c_int;
+    fn hr_block_addresses(s: *mut RawSession, test_exception: *const c_char, v4: *const u8, n4: usize, v6: *const u8, n6: usize) -> c_int;
     fn hr_make_torrent_for(
         path: *const c_char,
         trackers: *const c_char,
@@ -253,6 +255,22 @@ impl Session {
         let c = test_exception.and_then(|a| CString::new(a.to_string()).ok());
         unsafe { hr_block_special_addresses(self.0, c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null())) == 0 }
     }
+    /// The same, and a block list (`blocklist.rs`).
+    pub fn block_addresses(&self, test_exception: Option<std::net::Ipv4Addr>, list: &crate::blocklist::List) -> bool {
+        let c = test_exception.and_then(|a| CString::new(a.to_string()).ok());
+        let v4: Vec<u8> = list.v4.iter().flat_map(|(a, b)| a.to_be_bytes().into_iter().chain(b.to_be_bytes())).collect();
+        let v6: Vec<u8> = list.v6.iter().flat_map(|(a, b)| a.to_be_bytes().into_iter().chain(b.to_be_bytes())).collect();
+        unsafe { hr_block_addresses(self.0, c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()), v4.as_ptr(), list.v4.len(), v6.as_ptr(), list.v6.len()) == 0 }
+    }
+    /// Whether libtorrent refuses this address.
+    pub fn blocked(&self, addr: &str) -> Option<bool> {
+        let c = cstr(addr).ok()?;
+        match unsafe { hr_blocked(self.0, c.as_ptr()) } {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        }
+    }
     pub fn pause(&self) {
         unsafe { hr_pause(self.0) }
     }
@@ -376,6 +394,32 @@ mod tests {
         let later = t + Duration::from_secs(3600);
         let free = (0..100).filter(|_| p.wait(later).is_zero()).count();
         assert_eq!(free, 20);
+    }
+
+    #[test]
+    fn a_block_list_comes_on_top_of_what_is_always_refused() {
+        let quiet = "listen_interfaces=\nenable_dht=false\nenable_lsd=false\nenable_upnp=false\nenable_natpmp=false\n";
+        let s = Session::new(quiet).unwrap();
+        let list = crate::blocklist::read(b"203.0.113.0/24\n2001:db8::/32\n10.0.0.0/8\n").unwrap();
+        assert!(s.block_addresses(Some("192.168.1.1".parse().unwrap()), &list));
+        for (a, refused) in [
+            ("203.0.113.7", true),
+            ("2001:db8::5", true),
+            ("198.51.100.1", false),
+            ("2001:db9::1", false),
+            // Always refused, with or without a list; the test's one exception stays open.
+            ("192.168.1.2", true),
+            ("192.168.1.1", false),
+            ("127.0.0.1", true),
+            ("::ffff:203.0.113.7", true),
+        ] {
+            assert_eq!(s.blocked(a), Some(refused), "{a}");
+        }
+        // Taken away again: only what's always refused.
+        assert!(s.block_addresses(None, &crate::blocklist::List::default()));
+        assert_eq!(s.blocked("203.0.113.7"), Some(false));
+        assert_eq!(s.blocked("10.1.2.3"), Some(true));
+        assert_eq!(s.blocked("not an address"), None);
     }
 
     #[test]

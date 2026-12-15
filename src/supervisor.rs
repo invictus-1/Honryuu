@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::rand;
+use crate::blocklist;
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, MOST};
 use crate::log;
@@ -836,6 +837,15 @@ impl Supervisor {
         }
     }
 
+    /// The user's block list, as Honryuu keeps it (`blocklist.rs`), or none.
+    fn send_block_list(&mut self) {
+        let l = blocklist::load(&self.home).unwrap_or_default();
+        if l.ranges() > 0 {
+            log!("block list: {} ranges", l.ranges());
+        }
+        self.send(ToWorker::BlockList(if l.ranges() > 0 { blocklist::encode(&l) } else { Vec::new() }));
+    }
+
     /// Whoever waits for an answer from a worker that's gone gets none.
     fn forget_questions(&mut self) {
         self.adding.clear();
@@ -917,6 +927,7 @@ impl Supervisor {
         let s = self.settings(false);
         self.send(ToWorker::Settings(s));
         self.wait_for("started", Duration::from_secs(15))?;
+        self.send_block_list();
         self.send(ToWorker::Pause);
         self.added_files.clear();
         // It reads what may only just have been changed.
@@ -1197,6 +1208,7 @@ impl Supervisor {
                 let path = path.to_string_lossy().into_owned();
                 self.send(ToWorker::Make { token: self.token, path, trackers, web_seeds, private });
             }
+            Command::BlockList => self.send_block_list(),
             Command::StopMaking => {
                 if let Some((token, _, _)) = &self.making {
                     self.send(ToWorker::StopMaking(*token));

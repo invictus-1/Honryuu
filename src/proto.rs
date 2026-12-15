@@ -46,6 +46,8 @@ pub enum ToWorker {
     /// one per line, checked before (`making.rs`).
     Make { token: u32, path: String, trackers: String, web_seeds: String, private: bool },
     StopMaking(u32),
+    /// The user's block list (`blocklist::encode`), empty for none.
+    BlockList(Vec<u8>),
     Quit,
 }
 
@@ -88,6 +90,7 @@ impl ToWorker {
                 *private as u8
             ),
             ToWorker::StopMaking(t) => format!("stop_making {t}"),
+            ToWorker::BlockList(b) => format!("block_list {}", some(b)),
             ToWorker::Quit => "quit".into(),
         }
     }
@@ -137,6 +140,7 @@ impl ToWorker {
                 private: it.next()? == "1",
             },
             "stop_making" => ToWorker::StopMaking(it.next()?.parse().ok()?),
+            "block_list" => ToWorker::BlockList(unsome(it.next()?)?),
             "quit" => ToWorker::Quit,
             _ => return None,
         };

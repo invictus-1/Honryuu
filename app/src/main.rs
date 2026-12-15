@@ -25,6 +25,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use honryuu::adapters::{self, Fingerprint};
+use honryuu::blocklist;
 use honryuu::config::{Config, NUMBERS};
 use honryuu::opens::{self, is_torrent, Opened};
 use honryuu::problem_list::Problem;
@@ -557,6 +558,37 @@ fn firewall_forget(app: State<App>) {
     }
 }
 
+/// The block list as the window shows it: its file's name and how many ranges.
+fn block_note(home: &Path) -> Option<Value> {
+    blocklist::load_note(home).map(|(name, ranges)| json!({ "name": name, "ranges": ranges }))
+}
+
+/// Reads a block list from a file the user picks, and keeps Honryuu's own copy.
+#[tauri::command(async)]
+fn block_pick(handle: AppHandle, window: tauri::WebviewWindow, app: State<App>) -> Res<Option<Value>> {
+    let picked = handle.dialog().file().set_parent(&window).set_title("Choose a block list").add_filter("Block lists", &["p2p", "dat", "txt", "list"]).add_filter("All files", &["*"]).blocking_pick_file();
+    let Some(p) = picked else { return Ok(None) };
+    let p = p.into_path().map_err(|e| e.to_string())?;
+    let big = std::fs::metadata(&p).map_err(|_| "It can't be read.".to_string())?.len();
+    if big > blocklist::MOST_BYTES {
+        return Err("It's over 50 MB. Block lists are smaller: is it the right file?".into());
+    }
+    let bytes = std::fs::read(&p).map_err(|_| "It can't be read.".to_string())?;
+    let list = blocklist::read(&bytes)?;
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    blocklist::keep(&app.home, &list, &name)?;
+    // Without a download part running, it takes the list when it starts.
+    let _ = app.send(Command::BlockList);
+    Ok(Some(json!({ "name": name, "ranges": list.ranges(), "skipped": list.skipped })))
+}
+
+#[tauri::command(async)]
+fn block_remove(app: State<App>) -> Res<()> {
+    blocklist::forget(&app.home)?;
+    let _ = app.send(Command::BlockList);
+    Ok(())
+}
+
 /// Answers nothing but the password while the window is locked.
 fn gated(handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     move |invoke| {
@@ -802,7 +834,7 @@ fn settings(app: State<App>) -> Res<Value> {
     let mut v = json!({
         "vpn": c.vpn.guid, "vpn_name": c.vpn.friendly_name, "folder": c.download_dir.to_string_lossy(),
         "dht": c.dht, "pex": c.pex, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
-        "require_vpn": c.require_vpn, "gate": gate::has(), "firewall": lock(&FIREWALL).map(firewall::Lock::word), "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start, "label_folders": c.label_folders,
+        "require_vpn": c.require_vpn, "gate": gate::has(), "firewall": lock(&FIREWALL).map(firewall::Lock::word), "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start, "label_folders": c.label_folders, "block_list": block_note(&app.home),
     });
     for k in NUMBERS {
         v[k] = json!(c.number(k).map(|x| *x));
@@ -1077,7 +1109,7 @@ fn main() {
             boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end,
             gate::gate_shut, gate::gate_enter, gate::gate_close, gate::gate_set, firewall_forget, update::update_check, update::update_install, leak::leak_check,
-            make::make_pick, make::make_torrent, make::make_stop
+            make::make_pick, make::make_torrent, make::make_stop, block_pick, block_remove
         ]))
         .setup(move |app| {
             // Only here, a second copy of the program is gone already. Asked to close, and none is open: done.

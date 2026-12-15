@@ -5,6 +5,7 @@
 //! libtorrent inside a locked-down box and only does what it's told).
 
 pub mod adapters;
+pub mod blocklist;
 pub mod config;
 pub mod crypto;
 pub mod dns;

@@ -106,6 +106,8 @@
       return { saved: "C:\\Users\\me\\Desktop\\Holiday photos.torrent", shared: true };
     },
     make_stop: async () => {},
+    block_pick: async () => ({ name: "level1.p2p", ranges: 218_432, skipped: 3 }),
+    block_remove: async () => {},
     leak_check: async () => { await new Promise(r => setTimeout(r, 600)); return { seen: "203.0.113.7", vpn: ask.get("leak") === "odd" ? "203.0.113.9" : "203.0.113.7", same: ask.get("leak") !== "odd" }; },
     update_check: async () => {
       await new Promise(r => setTimeout(r, 700));

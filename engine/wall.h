@@ -53,6 +53,10 @@ int hr_add_torrent(hr_session* s, const uint8_t* torrent, size_t len,
  * (peers and trackers alike). test_exception: NULL, or for test runs only
  * one single IPv4 address that stays allowed. */
 int hr_block_special_addresses(hr_session* s, const char* test_exception);
+/* The same, and also a block list: n4 IPv4 ranges (8 bytes each: first and last
+ * address, big-endian) and n6 IPv6 ranges (32 bytes each). Replaces the last one. */
+int hr_block_addresses(hr_session* s, const char* test_exception,
+                       const uint8_t* v4, size_t n4, const uint8_t* v6, size_t n6);
 
 /* Adds a torrent from a magnet link. Only what it is, its name, trackers and
  * web seeds are taken from the link; addresses of people in it are ignored.
@@ -107,6 +111,8 @@ void hr_report(hr_session* s);
 int hr_poll(hr_session* s, int wait_ms, hr_event_fn fn, void* ctx);
 /* Removes a torrent (files stay). */
 int hr_remove_torrent(hr_session* s, const char* id);
+/* Whether libtorrent refuses this address: 1 yes, 0 no, -1 not an address. */
+int hr_blocked(hr_session* s, const char* addr);
 /* Test tool only: connect a torrent to a given peer. */
 int hr_connect_peer(hr_session* s, const char* id, const char* ip, int port);
 /* Stops the session. Blocks until libtorrent has shut down. */

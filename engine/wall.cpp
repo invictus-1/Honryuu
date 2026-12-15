@@ -545,8 +545,29 @@ int hr_add_magnet(hr_session* s, const char* uri, const char* save_path, unsigne
 
 int hr_block_special_addresses(hr_session* s, const char* test_exception)
 {
+	return hr_block_addresses(s, test_exception, nullptr, 0, nullptr, 0);
+}
+
+namespace {
+uint32_t be32(uint8_t const* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+}
+
+int hr_block_addresses(hr_session* s, const char* test_exception,
+	const uint8_t* v4, size_t n4, const uint8_t* v6, size_t n6)
+{
 	try {
 		lt::ip_filter f;
+		// The user's block list first: the rules below win where they overlap.
+		for (size_t i = 0; i < n4; ++i) {
+			auto const a = be32(v4 + i * 8), b = be32(v4 + i * 8 + 4);
+			if (a <= b) f.add_rule(lt::address_v4(a), lt::address_v4(b), lt::ip_filter::blocked);
+		}
+		for (size_t i = 0; i < n6; ++i) {
+			lt::address_v6::bytes_type a, b;
+			std::memcpy(a.data(), v6 + i * 32, 16);
+			std::memcpy(b.data(), v6 + i * 32 + 16, 16);
+			if (a <= b) f.add_rule(lt::address_v6(a), lt::address_v6(b), lt::ip_filter::blocked);
+		}
 		char const* ranges[][2] = {
 			{"0.0.0.0", "0.255.255.255"},       // "this network"
 			{"10.0.0.0", "10.255.255.255"},     // private
@@ -572,6 +593,17 @@ int hr_block_special_addresses(hr_session* s, const char* test_exception)
 		}
 		s->ses.set_ip_filter(std::move(f));
 		return 0;
+	}
+	catch (...) { return -1; }
+}
+
+int hr_blocked(hr_session* s, const char* addr)
+{
+	try {
+		lt::error_code ec;
+		auto const a = lt::make_address(addr, ec);
+		if (ec) return -1;
+		return (s->ses.get_ip_filter().access(a) & lt::ip_filter::blocked) ? 1 : 0;
 	}
 	catch (...) { return -1; }
 }

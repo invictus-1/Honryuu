@@ -1025,6 +1025,29 @@ function labelFolders(c) {
   }));
 }
 
+/** A block list from a file: addresses nobody in a torrent may come from or be reached at. */
+function blockRow(c) {
+  const note = b => b ? `${b.name}: ${count(b.ranges, "range", "ranges")} of addresses are refused.` : "Off. From a file: a .p2p, eMule's .dat, or one address or range per line. Most lists are old and catch little: they don't replace the VPN.";
+  const buttons = h("span.buttons");
+  const row = set("Block list", note(c.block_list), buttons);
+  const draw = b => {
+    text(row.querySelector("small"), note(b));
+    buttons.replaceChildren(
+      h("button.plain", { onclick: async ev => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
+        try {
+          const r = await invoke("block_pick");
+          if (r) { draw(r); toast("good", r.skipped ? `Taken. ${count(r.skipped, "line was", "lines were")} unreadable and left out.` : "Taken. It counts at once."); }
+        } catch (e) { toast("bad", String(e)); }
+        finally { btn.disabled = false; }
+      } }, b ? "Another…" : "Choose…"),
+      b && h("button.plain", { onclick: () => invoke("block_remove").then(() => draw(null)).catch(bad) }, "Remove"));
+  };
+  draw(c.block_list);
+  return row;
+}
+
 /** Which address the outside sees, beside the one the VPN says is its own. */
 async function leakCheck(button) {
   const was = button.textContent, row = button.closest(".set"), note = row.querySelector("small");
@@ -1216,6 +1239,7 @@ async function settings() {
       set(c.vpn_name || "No VPN chosen", c.require_vpn ? "Everything goes through this VPN, or nowhere." : "Not used while “Only download through a VPN” is off.", h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
       set("Only download through a VPN", "Without it, everyone you connect to sees your own internet address.", vpnRule(c)),
       firewallRow(c),
+      blockRow(c),
       set("What others see", "Asks icanhazip.com which address you have, through the VPN and only now.", h("button.plain", { onclick: ev => leakCheck(ev.currentTarget) }, "Check")),
       set("Downloads go to", c.folder, h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
       h("h3", {}, "Speed"),

@@ -232,6 +232,7 @@ pub fn run() -> i32 {
     let mut ses: Option<Session> = None;
 
     let mut test_allow = None;
+    let mut block = crate::blocklist::List::default();
     let mut folders: HashMap<String, String> = HashMap::new();
     let mut unmarked: Vec<Unmarked> = Vec::new();
     let mut refused = Refusals::default();
@@ -300,7 +301,7 @@ pub fn run() -> i32 {
                     }
                     None => match Session::new(&text) {
                         Ok(s) => {
-                            if !s.block_special_addresses(test_allow) {
+                            if !s.block_addresses(test_allow, &block) {
                                 send(&mut out, FromWorker::Error("start: can't block home-network addresses".into()));
                                 return 3;
                             }
@@ -396,6 +397,18 @@ pub fn run() -> i32 {
                         let r = r.and_then(|b| if b.len() > crate::making::MOST_TORRENT { Err("too big".into()) } else { Ok(b) });
                         let _ = tx.send(FromWorker::Made(token, r));
                     });
+                }
+                ToWorker::BlockList(b) => {
+                    let Some(l) = (if b.is_empty() { Some(Default::default()) } else { crate::blocklist::decode(&b) }) else {
+                        send(&mut out, FromWorker::Error("block list: unreadable".into()));
+                        continue;
+                    };
+                    block = l;
+                    if let Some(s) = &ses {
+                        if !s.block_addresses(test_allow, &block) {
+                            send(&mut out, FromWorker::Error("block list: not taken".into()));
+                        }
+                    }
                 }
                 ToWorker::StopMaking(token) => {
                     if let Some((t, stop)) = &making {
