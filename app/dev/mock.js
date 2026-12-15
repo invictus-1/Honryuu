@@ -99,6 +99,7 @@
     settings: () => ({ ...conf }), set: ({ name, value }) => { conf[name] = value; },
     // ?locked: the window has a password, "open sesame"
     firewall_forget: () => { conf.firewall = "none"; },
+    leak_check: async () => { await new Promise(r => setTimeout(r, 600)); return { seen: "203.0.113.7", vpn: ask.get("leak") === "odd" ? "203.0.113.9" : "203.0.113.7", same: ask.get("leak") !== "odd" }; },
     update_check: async () => {
       await new Promise(r => setTimeout(r, 700));
       if (ask.get("update") === "none") throw "Honryuu only checks for updates through your VPN, and it isn't connected right now. Connect it, then try again.";

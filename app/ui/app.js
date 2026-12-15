@@ -968,6 +968,21 @@ function labelFolders(c) {
   }));
 }
 
+/** Which address the outside sees, beside the one the VPN says is its own. */
+async function leakCheck(button) {
+  const was = button.textContent, row = button.closest(".set"), note = row.querySelector("small");
+  button.disabled = true;
+  button.textContent = "Asking…";
+  try {
+    const r = await invoke("leak_check");
+    note.textContent = r.same === true ? `Others see ${r.seen}, the VPN's own address. Nothing leaks.`
+      : r.same === false ? `Others see ${r.seen}, but the VPN says its address is ${r.vpn}. Some VPNs use several; if it stays like this, check your VPN.`
+      : `Others see ${r.seen}. Your VPN doesn't say its own address, so compare it with what the VPN's app shows.`;
+    row.dataset.leak = r.same === false ? "odd" : "ok";
+  } catch (e) { toast("bad", String(e)); }
+  finally { button.disabled = false; button.textContent = was; }
+}
+
 /** Asks GitHub through the VPN whether there's a newer Honryuu, and offers it. */
 async function updates(button) {
   const was = button.textContent;
@@ -1144,6 +1159,7 @@ async function settings() {
       set(c.vpn_name || "No VPN chosen", c.require_vpn ? "Everything goes through this VPN, or nowhere." : "Not used while “Only download through a VPN” is off.", h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
       set("Only download through a VPN", "Without it, everyone you connect to sees your own internet address.", vpnRule(c)),
       firewallRow(c),
+      set("What others see", "Asks icanhazip.com which address you have, through the VPN and only now.", h("button.plain", { onclick: ev => leakCheck(ev.currentTarget) }, "Check")),
       set("Downloads go to", c.folder, h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
       h("h3", {}, "Speed"),
       set("Fastest download", "0 means no limit.", field(c, "down_limit"), "kB/s"),

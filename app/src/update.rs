@@ -12,27 +12,24 @@
 //! close, updates it and opens it again.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use honryuu::adapters::{self, Adapter};
 use honryuu::problem_list::Problem;
 use honryuu::problems::{note, Detail};
-use honryuu::view::Leaving;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State, Url};
 
+use crate::web::{get, plain_https, the_way, Fail};
 use crate::App;
 
 pub const REPO: &str = "invictus-1/Honryuu";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const AGENT: &str = concat!("Honryuu/", env!("CARGO_PKG_VERSION"));
 /// The suite's key (made with `tauri signer generate`): it never leaves the maintainer's PC.
 const KEY: &str = include_str!("../update-key.pub");
 /// Far more than a setup needs.
@@ -52,25 +49,6 @@ struct Found {
     sig: String,
 }
 
-/// The VPN, as far as fetching goes: its own address, its adapter, its name server.
-struct Way {
-    local: Ipv4Addr,
-    if_index: u32,
-    server: Ipv4Addr,
-}
-
-fn way(a: &Adapter) -> Option<Way> {
-    let v4 = |l: &[std::net::IpAddr]| l.iter().find_map(|i| if let std::net::IpAddr::V4(x) = i { Some(*x) } else { None });
-    Some(Way { local: *a.ipv4.first()?, if_index: a.if_index, server: v4(&a.dns).or_else(|| v4(&a.gateways))? })
-}
-
-const NO_VPN: &str = "Honryuu only checks for updates through your VPN, and it isn't connected right now. Connect it, then try again.";
-
-fn the_way(app: &App) -> Result<Way, String> {
-    let cfg = app.config().ok_or(NO_VPN)?;
-    adapters::find(&cfg.vpn).filter(|a| a.up).as_ref().and_then(way).ok_or_else(|| NO_VPN.into())
-}
-
 /// "v1.2.3-beta" → (1, 2, 3). Anything else counts as 0.
 fn parse(v: &str) -> (u64, u64, u64) {
     let v = v.trim().trim_start_matches(['v', 'V']);
@@ -83,18 +61,14 @@ fn setup_name(version: &str) -> String {
     format!("Honryuu-Setup-{version}.exe")
 }
 
-// ---------- https through the VPN ----------
+// ---------- only GitHub ----------
+
+const NO_VPN: &str = "Honryuu only checks for updates through your VPN, and it isn't connected right now. Connect it, then try again.";
 
 /// Only GitHub, over https on its own port.
 fn allowed(u: &Url) -> bool {
     let host = u.host_str().unwrap_or("");
-    u.scheme() == "https"
-        && u.port().is_none()
-        && u.username().is_empty()
-        && u.password().is_none()
-        && host.parse::<std::net::IpAddr>().is_err()
-        && !host.starts_with('[')
-        && (host == "api.github.com" || host == "github.com" || (host.ends_with(".githubusercontent.com") && host.len() > ".githubusercontent.com".len()))
+    plain_https(u) && (host == "api.github.com" || host == "github.com" || (host.ends_with(".githubusercontent.com") && host.len() > ".githubusercontent.com".len()))
 }
 
 /// Exactly a file of this repository's releases.
@@ -111,159 +85,6 @@ fn release_file(url: &str) -> bool {
         && segs[2] == "releases"
         && segs[3] == "download"
         && segs[4..].iter().all(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains('%'))
-}
-
-fn tls() -> Arc<rustls::ClientConfig> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            // ring has no post-quantum key exchange, but it builds without extra tools, and what's
-            // fetched is public and checked by its signature anyway.
-            #[allow(deprecated)]
-            let ring = rustls::crypto::ring::default_provider();
-            let c = rustls::ClientConfig::builder_with_provider(Arc::new(ring))
-                .with_safe_default_protocol_versions()
-                .expect("the ring provider knows TLS 1.2 and 1.3")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Arc::new(c)
-        })
-        .clone()
-}
-
-enum Fail {
-    /// Couldn't get there, or the line broke.
-    Reach,
-    /// An answer that isn't what it should be: too big, malformed, or sent elsewhere.
-    Odd,
-    Status(u16),
-}
-
-struct Answer {
-    status: u16,
-    location: Option<String>,
-    body: Vec<u8>,
-}
-
-/// One GET, no redirects followed. `progress` hears how much of the body has come.
-fn get_once(w: &Way, u: &Url, accept: &str, most: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<Answer, Fail> {
-    let host = u.host_str().ok_or(Fail::Odd)?.to_string();
-    let leaving = Leaving::default();
-    let ips = honryuu::dns::resolve(&host, w.server, w.local, w.if_index, &leaving).map_err(|_| Fail::Reach)?;
-    let tcp = ips
-        .iter()
-        .take(3)
-        .find_map(|ip| honryuu::natpmp::vpn_tcp(w.local, w.if_index, SocketAddrV4::new(*ip, 443), Duration::from_secs(10)).ok())
-        .ok_or(Fail::Reach)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(30))).map_err(|_| Fail::Reach)?;
-    tcp.set_write_timeout(Some(Duration::from_secs(30))).map_err(|_| Fail::Reach)?;
-    let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| Fail::Odd)?;
-    let conn = rustls::ClientConnection::new(tls(), name).map_err(|_| Fail::Odd)?;
-    let mut s = rustls::StreamOwned::new(conn, tcp);
-    let path = match u.query() {
-        Some(q) => format!("{}?{q}", u.path()),
-        None => u.path().to_string(),
-    };
-    let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: {accept}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
-    s.write_all(ask.as_bytes()).map_err(|_| Fail::Reach)?;
-    s.flush().map_err(|_| Fail::Reach)?;
-    let mut r = BufReader::new(s);
-
-    let line = |r: &mut BufReader<_>| -> Result<String, Fail> {
-        let mut l = Vec::new();
-        let n = r.by_ref().take(8 << 10).read_until(b'\n', &mut l).map_err(|_| Fail::Reach)?;
-        if n == 0 || !l.ends_with(b"\n") {
-            return Err(Fail::Odd);
-        }
-        String::from_utf8(l).map(|t| t.trim_end().to_string()).map_err(|_| Fail::Odd)
-    };
-    let first = line(&mut r)?;
-    let status: u16 = first.split(' ').nth(1).and_then(|c| c.parse().ok()).filter(|_| first.starts_with("HTTP/1.")).ok_or(Fail::Odd)?;
-    let (mut length, mut chunked, mut location) = (None::<u64>, false, None);
-    for _ in 0..100 {
-        let h = line(&mut r)?;
-        if h.is_empty() {
-            break;
-        }
-        let Some((k, v)) = h.split_once(':') else { return Err(Fail::Odd) };
-        let v = v.trim();
-        match k.trim().to_ascii_lowercase().as_str() {
-            "content-length" => length = Some(v.parse().map_err(|_| Fail::Odd)?),
-            "transfer-encoding" => chunked = v.eq_ignore_ascii_case("chunked"),
-            "location" => location = Some(v.to_string()),
-            _ => {}
-        }
-    }
-    if (300..400).contains(&status) || status >= 400 {
-        return Ok(Answer { status, location, body: Vec::new() });
-    }
-    if length.is_some_and(|l| l > most) {
-        return Err(Fail::Odd);
-    }
-    let total = length.unwrap_or(0);
-    let mut body = Vec::with_capacity(length.unwrap_or(0).min(most) as usize);
-    let mut buf = vec![0u8; 64 << 10];
-    let mut take = |r: &mut dyn Read, want: Option<u64>, body: &mut Vec<u8>| -> Result<(), Fail> {
-        let mut left = want;
-        loop {
-            let room = left.map_or(buf.len() as u64, |l| l.min(buf.len() as u64)) as usize;
-            if room == 0 {
-                return Ok(());
-            }
-            let n = match r.read(&mut buf[..room]) {
-                Ok(n) => n,
-                // Without a proper goodbye: fine only if nothing more was expected.
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && want.is_none() => 0,
-                Err(_) => return Err(Fail::Reach),
-            };
-            if n == 0 {
-                return if want.is_none() { Ok(()) } else { Err(Fail::Reach) };
-            }
-            body.extend_from_slice(&buf[..n]);
-            if body.len() as u64 > most {
-                return Err(Fail::Odd);
-            }
-            left = left.map(|l| l - n as u64);
-            progress(body.len() as u64, total);
-        }
-    };
-    if chunked {
-        loop {
-            let size = line(&mut r)?;
-            let size = u64::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16).map_err(|_| Fail::Odd)?;
-            if size == 0 {
-                break;
-            }
-            if body.len() as u64 + size > most {
-                return Err(Fail::Odd);
-            }
-            take(&mut r, Some(size), &mut body)?;
-            if !line(&mut r)?.is_empty() {
-                return Err(Fail::Odd);
-            }
-        }
-    } else {
-        take(&mut r, length, &mut body)?;
-    }
-    Ok(Answer { status, location: None, body })
-}
-
-/// A GET that follows up to five redirects, each one to GitHub over https again.
-fn get(w: &Way, url: &str, accept: &str, most: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, Fail> {
-    let mut at = Url::parse(url).map_err(|_| Fail::Odd)?;
-    for _ in 0..6 {
-        if !allowed(&at) {
-            return Err(Fail::Odd);
-        }
-        let a = get_once(w, &at, accept, most, progress)?;
-        match a.status {
-            200 => return Ok(a.body),
-            301 | 302 | 303 | 307 | 308 => at = at.join(a.location.as_deref().ok_or(Fail::Odd)?).map_err(|_| Fail::Odd)?,
-            s => return Err(Fail::Status(s)),
-        }
-    }
-    Err(Fail::Odd)
 }
 
 fn say(f: Fail, what: &str) -> String {
@@ -340,10 +161,10 @@ fn plain(notes: &str) -> String {
 
 #[tauri::command(async)]
 pub fn update_check(app: State<App>) -> Result<Value, String> {
-    let w = the_way(&app)?;
+    let w = the_way(&app, NO_VPN)?;
     *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let body = match get(&w, &url, "application/vnd.github+json", MOST_ANSWER, &mut |_, _| ()) {
+    let body = match get(&w, &url, "application/vnd.github+json", MOST_ANSWER, &allowed, &mut |_, _| ()) {
         Ok(b) => b,
         // No release yet.
         Err(Fail::Status(404)) => return Ok(json!({ "current": VERSION, "newer": false })),
@@ -375,11 +196,11 @@ fn folder(home: &Path) -> PathBuf {
 #[tauri::command(async)]
 pub fn update_install(app: AppHandle, state: State<App>) -> Result<(), String> {
     let found = FOUND.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("Check for updates first.")?;
-    let w = the_way(&state)?;
-    let sig = get(&w, &found.sig, "application/octet-stream", MOST_SIG, &mut |_, _| ()).map_err(|f| say(f, "the signature"))?;
+    let w = the_way(&state, NO_VPN)?;
+    let sig = get(&w, &found.sig, "application/octet-stream", MOST_SIG, &allowed, &mut |_, _| ()).map_err(|f| say(f, "the signature"))?;
     let sig = String::from_utf8(sig).map_err(|_| say(Fail::Odd, "the signature"))?;
     let mut last = Instant::now();
-    let data = get(&w, &found.setup, "application/octet-stream", MOST_SETUP, &mut |done, total| {
+    let data = get(&w, &found.setup, "application/octet-stream", MOST_SETUP, &allowed, &mut |done, total| {
         if last.elapsed() > Duration::from_millis(100) {
             let _ = app.emit("update-progress", json!({ "done": done, "total": total }));
             last = Instant::now();

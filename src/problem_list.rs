@@ -13,8 +13,8 @@ pub const APP: &str = "Honryuu";
 /// The app's own source files, the only names an entry may give as its place. A test compares them
 /// with the folders in `SOURCES`.
 pub const FILES: &[&str] = &[
-    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "firewall.rs", "gate.rs", "hex.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "opens.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
-    "records.rs", "relocate.rs", "sandbox.rs", "sockets.rs", "startup.rs", "store.rs", "supervisor.rs", "tray.rs", "update.rs", "view.rs", "wall.rs", "watch.rs", "watching.rs", "worker.rs",
+    "adapters.rs", "config.rs", "crypto.rs", "dns.rs", "firewall.rs", "gate.rs", "hex.rs", "leak.rs", "lib.rs", "log.rs", "main.rs", "move_in.rs", "moving.rs", "natpmp.rs", "opens.rs", "power.rs", "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs",
+    "records.rs", "relocate.rs", "sandbox.rs", "sockets.rs", "startup.rs", "store.rs", "supervisor.rs", "tray.rs", "update.rs", "view.rs", "wall.rs", "watch.rs", "watching.rs", "web.rs", "worker.rs",
 ];
 #[cfg(test)]
 pub const SOURCES: &[&str] = &["src", "app/src"];
@@ -60,6 +60,7 @@ crate::problems! {
     ClockIcon = 58, "The icon next to the clock", "It couldn't be shown.", "Downloads aren't affected. Starting Honryuu again brings the window back.";
     Moving = 59, "Moving or renaming a torrent", "Its files couldn't be moved.", "Nothing is lost. Check that both drives are connected, that the new folder has enough room, and that no other program uses the files. Then try again.";
     FirewallLock = 61, "The extra firewall lock", "It was there before, and now it's missing or changed.", "Honryuu still keeps to the VPN by itself. If you didn't remove it, run the setup again to put it back.";
+    LeakCheck = 65, "The leak check", "Its server couldn't be asked through the VPN, or answered oddly.", "Nothing changed. Try again in a little while.";
     UpdateReach = 62, "Checking for updates", "GitHub couldn't be reached through the VPN.", "Check that the VPN is connected, then try again in a little while.";
     UpdateRefused = 63, "Checking for updates", "What came back wasn't Honryuu's signed setup, so it wasn't used.", "Nothing was changed. Try again later.";
     UpdateStart = 64, "Installing an update", "The setup couldn't be saved or started.", "Check that the disk isn't full and try again. Nothing was changed.";
