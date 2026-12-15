@@ -30,8 +30,10 @@ for (const [name, data] of testing ? [] : [...files.filter(([n]) => n.endsWith('
   const all = CFG | NX | ASLR;
   if ((data.readUInt16LE(data.readUInt32LE(0x3c) + 94) & all) !== all) throw new Error(`${name} was built without the flags in .cargo/config.toml`);
 }
-const list = Buffer.from(JSON.stringify(files.map(([name, data]) => ({ name, size: data.length, sha256: createHash('sha256').update(data).digest('hex') }))));
 const packed = zstdCompressSync(Buffer.concat(files.map((f) => f[1])), { params: { [constants.ZSTD_c_compressionLevel]: 19, [constants.ZSTD_c_checksumFlag]: 1 } });
+let list = JSON.stringify(files.map(([name, data]) => ({ name, size: data.length, sha256: createHash('sha256').update(data).digest('hex') })));
+// A whole number of 8 bytes, so a code signature needs no padding before it (the setup copes with some anyway).
+list = Buffer.from(list.padEnd(list.length + ((8 - ((setup.length + packed.length + list.length + 20) % 8)) % 8)));
 const tail = Buffer.alloc(12);
 tail.writeBigUInt64LE(BigInt(setup.length), 0);
 tail.writeUInt32LE(list.length, 8);

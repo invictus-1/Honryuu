@@ -160,12 +160,12 @@ pub fn install(p: &Place, setup: &Path, desktop: Option<bool>, admin: bool, at: 
     let payload = Payload::open(setup).map_err(|e| Stop::Other(e.to_string()))?;
     let first = !p.exe().is_file();
     fs::create_dir_all(&p.program).map_err(other("The folder for Honryuu couldn't be made"))?;
-    let (own, total) = (payload.start, payload.total());
+    let (own, total, whole) = (payload.start, payload.total(), payload.signed);
     let written = other("Honryuu's files couldn't be written");
     // Honryuu may stay open until everything new lies ready.
     let mut ready = payload.beside(&p.program, &|x| at(x * 0.7)).map_err(|e| if e.kind() == ErrorKind::InvalidData { Stop::Other(e.to_string()) } else { written(e) })?;
-    // The uninstaller is this program without the files.
-    ready.add(setup, own, p.program.join(UNINSTALLER)).map_err(other("The uninstaller couldn't be written"))?;
+    // The uninstaller is this program without the files. A signed one stays whole, or its signature would be broken.
+    ready.add(setup, whole.unwrap_or(own), p.program.join(UNINSTALLER)).map_err(other("The uninstaller couldn't be written"))?;
     at(CLOSING);
     let _held = close(p)?;
     at(CLOSING + 0.05);

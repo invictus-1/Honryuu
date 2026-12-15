@@ -1,5 +1,7 @@
 //! Honryuu's files, packed onto the end of the setup by `pack.mjs`:
 //!   [this program][zstd of all files, one after another][list, JSON][length of the program, 8 bytes][length of the list, 4 bytes][HONRYUP1]
+//! A Windows code signature (Authenticode) goes after all that, with up to 7 zero bytes before it, and
+//! covers everything before it: the files are signed too.
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -24,6 +26,8 @@ pub struct Payload {
     /// Where the program ends and its files begin.
     pub start: u64,
     len: u64,
+    /// Where a Windows code signature ends, so the whole file: None if it has none.
+    pub signed: Option<u64>,
     pub files: Vec<Packed>,
 }
 
@@ -36,11 +40,56 @@ fn plain(name: &str) -> bool {
     !name.is_empty() && !name.contains([':', '\\']) && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+/// Where a Windows program's code signature starts and how long it is, if it has one at its very end.
+/// Anything that isn't such a program has none.
+fn signature(file: &mut File, size: u64) -> io::Result<Option<(u64, u64)>> {
+    let mut head = vec![0u8; size.min(4096) as usize];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut head)?;
+    let u16_at = |i: usize| head.get(i..i + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()));
+    let u32_at = |i: usize| head.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if head.get(..2) != Some(b"MZ") {
+        return Ok(None);
+    }
+    let Some(pe) = u32_at(0x3c).map(|p| p as usize) else { return Ok(None) };
+    if head.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Ok(None);
+    }
+    // The table of directories: the fifth one is the signature's, as a place in the file.
+    let dirs = match u16_at(pe + 24) {
+        Some(0x10b) => pe + 24 + 96,
+        Some(0x20b) => pe + 24 + 112,
+        _ => return Ok(None),
+    };
+    let (Some(count), Some(at), Some(len)) = (u32_at(dirs - 4), u32_at(dirs + 32), u32_at(dirs + 36)) else { return Ok(None) };
+    let (at, len) = (at as u64, len as u64);
+    if count < 5 || len == 0 {
+        return Ok(None);
+    }
+    // Signing tools put it at the very end. Anywhere else, this file isn't what it claims.
+    if at + len != size || at < 20 {
+        return Err(bad("signature"));
+    }
+    Ok(Some((at, len)))
+}
+
 impl Payload {
     pub fn open(file: &Path) -> io::Result<Payload> {
         let mut file = File::open(file)?;
-        let end = file.seek(SeekFrom::End(-20)).map_err(|_| bad("too short"))?;
+        let size = file.seek(SeekFrom::End(0))?;
+        let signature = signature(&mut file, size)?;
+        let mut last = signature.map_or(size, |(at, _)| at);
+        // The padding before a signature
+        if signature.is_some() {
+            let back = last.min(7);
+            let mut pad = vec![0u8; back as usize];
+            file.seek(SeekFrom::Start(last - back))?;
+            file.read_exact(&mut pad)?;
+            last -= pad.iter().rev().take_while(|&&b| b == 0).count() as u64;
+        }
+        let end = last.checked_sub(20).ok_or_else(|| bad("too short"))?;
         let mut tail = [0u8; 20];
+        file.seek(SeekFrom::Start(end))?;
         file.read_exact(&mut tail)?;
         let start = u64::from_le_bytes(tail[..8].try_into().unwrap());
         let list = u32::from_le_bytes(tail[8..12].try_into().unwrap()) as u64;
@@ -54,7 +103,7 @@ impl Payload {
         if files.iter().any(|f| !plain(&f.name)) || files.iter().try_fold(0u64, |a, f| a.checked_add(f.size)).is_none_or(|n| n > MOST) {
             return Err(bad("names"));
         }
-        Ok(Payload { file, start, len: end - list - start, files })
+        Ok(Payload { file, start, len: end - list - start, files, signed: signature.map(|_| size) })
     }
 
     pub fn total(&self) -> u64 {

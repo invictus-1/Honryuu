@@ -64,9 +64,12 @@ fn zstd(data: &[u8]) -> Vec<u8> {
 }
 
 fn pack(files: &[(&str, &[u8])]) -> Vec<u8> {
+    pack_as(b"the setup itself", files)
+}
+
+fn pack_as(own: &[u8], files: &[(&str, &[u8])]) -> Vec<u8> {
     let list: Vec<_> = files.iter().map(|(n, d)| serde_json::json!({ "name": n, "size": d.len(), "sha256": Sha256::digest(d).iter().map(|b| format!("{b:02x}")).collect::<String>() })).collect();
     let list = serde_json::to_vec(&list).unwrap();
-    let own = b"the setup itself";
     let mut v = own.to_vec();
     v.extend(zstd(&files.iter().flat_map(|f| f.1).copied().collect::<Vec<u8>>()));
     v.extend(&list);
@@ -157,6 +160,54 @@ fn a_damaged_setup_costs_nothing() {
         fs::write(&m.setup, pack(&[(bad, b"x")])).unwrap();
         assert!(Payload::open(&m.setup).is_err(), "{bad}");
     }
+}
+
+/// A made-up program with a Windows code signature after the files, the way signing tools add one:
+/// zero bytes up to a whole number of 8, then the signature, and the program's header pointing at it.
+fn signed(files: &[(&str, &[u8])], sig_at: Option<usize>) -> (Vec<u8>, usize) {
+    let mut own = vec![0u8; 512];
+    own[..2].copy_from_slice(b"MZ");
+    own[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    own[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let opt = 0x80 + 24;
+    own[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    own[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let mut v = pack_as(&own, files);
+    v.extend(b"\0"); // so the padding can't be a whole number of 8 by chance
+    while v.len() % 8 != 0 {
+        v.push(0);
+    }
+    let at = sig_at.unwrap_or(v.len());
+    let sig = b"\x20\0\0\0\0\x02\x02\0 not a real signature..";
+    v.extend(sig);
+    let dir = opt + 112 + 4 * 8;
+    v[dir..dir + 4].copy_from_slice(&(at as u32).to_le_bytes());
+    let len = (v.len() - at) as u32;
+    v[dir + 4..dir + 8].copy_from_slice(&len.to_le_bytes());
+    (v, own.len())
+}
+
+#[test]
+fn a_signed_setup_still_finds_its_files() {
+    let m = Made::new("signed");
+    let (setup, own) = signed(&[(EXE, b"the window"), (ENGINE, b"the download part"), ("licenses/a.txt", b"text")], None);
+    fs::write(&m.setup, &setup).unwrap();
+    let payload = Payload::open(&m.setup).unwrap();
+    assert_eq!((payload.start, payload.signed), (own as u64, Some(setup.len() as u64)));
+    m.install();
+    assert_eq!(fs::read(m.p.exe()).unwrap(), b"the window");
+    // The uninstaller keeps the whole signed setup, so its signature stays whole too.
+    assert_eq!(fs::read(m.p.program.join(UNINSTALLER)).unwrap(), setup);
+    // Unsigned, the same program finds no signature, and the uninstaller is only the program.
+    let mut head = setup[..own].to_vec();
+    head[0x80 + 24 + 112 + 32..0x80 + 24 + 112 + 40].fill(0);
+    let plain = pack_as(&head, &[(EXE, b"the window")]);
+    fs::write(&m.setup, &plain).unwrap();
+    assert_eq!(Payload::open(&m.setup).unwrap().signed, None);
+    // A signature that isn't at the end: something was added after signing.
+    let (moved, _) = signed(&[(EXE, b"the window")], Some(600));
+    fs::write(&m.setup, moved).unwrap();
+    assert!(Payload::open(&m.setup).is_err());
 }
 
 #[test]
