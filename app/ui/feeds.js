@@ -83,7 +83,7 @@ function showFeeds() {
     if (document.activeElement !== minutes) minutes.value = s.minutes;
 
     found.replaceChildren(...s.found.map(f => h("div.feeditem" + (f.state === "failed" ? ".failed" : ""), {},
-      h("div.words", {}, h("b", {}, f.title), h("span", {}, [feedWhat(f.size, f.date, f.kind), f.host, f.rule && `rule “${f.rule}”`].filter(Boolean).join(" · ")),
+      h("div.words", {}, h("b", {}, f.title || "No title"), h("span", {}, [feedWhat(f.size, f.date, f.kind), f.host, f.rule && `rule “${f.rule}”`].filter(Boolean).join(" · ")),
         f.state === "failed" && h("span.why", {}, f.said), f.state === "adding" && h("span", {}, "Being added…")),
       h("div.put", {},
         f.state === "waiting" && h("button.go", { onclick: ev => busy({ do: "take", n: f.n }, ev.currentTarget), disabled: !s.running }, "Add"),
@@ -100,7 +100,7 @@ function showFeeds() {
             f.entries.length > 0 && h("button.plain", { "aria-expanded": String(seen), onclick: () => { seen ? open.delete(f.id) : open.add(f.id); draw(); } }, seen ? "Hide entries" : "Entries"),
             h("button.plain", { disabled: !s.running || !s.on || !f.on || f.busy, onclick: ev => busy({ do: "read_now", id: f.id }, ev.currentTarget) }, "Read now"),
             h("button.plain", { disabled: !s.running, onclick: ev => busy({ do: "remove_feed", id: f.id }, ev.currentTarget) }, "Remove")),
-          seen && h("div.entries", {}, f.entries.map(([title, size, date, kind, page]) => h("div.entry", {}, h("b", {}, title), h("span", {}, feedWhat(size, date, kind)), page && h("span.weblink", {}, page))))),
+          seen && h("div.entries", {}, f.entries.map(([title, size, date, kind, page]) => h("div.entry", {}, h("b", {}, title || "No title"), h("span", {}, feedWhat(size, date, kind)), page && h("span.weblink", {}, page))))),
         h("div.put", {}, sw));
     }));
     if (!s.feeds.length) feeds.append(h("p.hint", {}, "No feed yet. Add one by its address below."));
@@ -179,7 +179,7 @@ function editRule(old) {
     if (n !== asked) return;
     wrong.textContent = "";
     sum.textContent = list.length ? `From what the feeds have now, it would have taken ${list.length === 1 ? "this one" : `these ${list.length.toLocaleString()}`}${list.length > r.day ? `; at most ${r.day} a day, the first ones first` : ""}:` : "From what the feeds have now, it would take nothing.";
-    preview.replaceChildren(...list.slice(0, 200).map(([host, title, size, date, kind]) => h("div.entry", {}, h("b", {}, title), h("span", {}, `${feedWhat(size, date, kind)} · ${host}`))));
+    preview.replaceChildren(...list.slice(0, 200).map(([host, title, size, date, kind]) => h("div.entry", {}, h("b", {}, title || "No title"), h("span", {}, `${feedWhat(size, date, kind)} · ${host}`))));
   };
   const save = async on => {
     try { await feedsDo({ do: "save_rule", rule: { ...r, on } }); await feedsState(); close(); } catch (e) { wrong.textContent = String(e); }
