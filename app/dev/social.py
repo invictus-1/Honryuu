@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
 
     def shoot(page, size, scale, file):
         subprocess.run([EDGE, '--headless=new', f'--user-data-dir={tmp / "profile"}', '--no-first-run', f'--window-size={size}', f'--force-device-scale-factor={scale}',
-                        '--virtual-time-budget=6000', f'--screenshot={file}', f'http://127.0.0.1:{server.server_port}{page}'], capture_output=True, timeout=90, check=True)
+                        '--virtual-time-budget=6000', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', f'--screenshot={file}', f'http://127.0.0.1:{server.server_port}{page}'], capture_output=True, timeout=90, check=True)
 
     shoot('/ui/index.html?water=keiryu&calm&n=7&light=up', '1080,720', 2, tmp / 'window.png')
     shoot('/dev/social.html', '1280,640', 2, tmp / 'social.png')

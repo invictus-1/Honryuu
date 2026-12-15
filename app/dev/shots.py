@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
 
     def shoot(ask, clicks, file, size='1200,760'):
         more = ''.join('&click=' + urllib.parse.quote(c) for c in clicks)
-        subprocess.run([EDGE, '--headless=new', f'--user-data-dir={tmp / "profile"}', '--no-first-run', f'--window-size={size}', '--force-device-scale-factor=1.5', '--virtual-time-budget=9000',
+        subprocess.run([EDGE, '--headless=new', f'--user-data-dir={tmp / "profile"}', '--no-first-run', f'--window-size={size}', '--force-device-scale-factor=1.5', '--virtual-time-budget=9000', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
                         f'--screenshot={file}', f'http://127.0.0.1:{server.server_port}/ui/index.html?calm&{ask}{more}'], capture_output=True, timeout=90, check=True)
         return Image.open(file).convert('RGB')
 
