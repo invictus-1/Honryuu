@@ -4,7 +4,7 @@
 
 **Honryuu is a torrent app for Windows that only works through your VPN. If the VPN drops, everything stands still until it's back.**
 
-> **There's no download yet.** The first release is being finished and checked. Until then, this is where the code lives.
+> **There's no download yet.** The first release is being finished and checked. Until then, this is where the code lives, and you can [build it yourself on Windows](BUILDING.md).
 
 ![Honryuu in its autumn water: a list of torrents that fill up like water, with a light that says "Protected"](docs/window.jpg)
 
@@ -24,7 +24,7 @@ At the first start you choose your VPN. From then on, the part that downloads ge
 ## Careful with what strangers send
 
 - **The part that talks to strangers is locked in a box.** It's a program of its own with very few rights. It can reach your downloads and the VPN, but not your documents.
-- **Dangerous files are marked before you download them,** also when they're dressed up as something else.
+- **Files that could harm your PC are marked when you add a torrent,** also when they're dressed up as something else. Magnet links and the watched folder show them as soon as the file list arrives, before anything downloads.
 - **Your other files stay as they are.** If a name is already taken, the new download goes into "Name (2)".
 - There's no web page for remote control, and nothing is ever started by itself after a download.
 
