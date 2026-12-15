@@ -539,6 +539,9 @@ function lookAt(found) {
   const cancel = close => { unchosen(found); close(); };
   const known = found.some(f => f.choose) && h("p", {}, found.length === 1 ? "Its list of files has arrived. Nothing has been downloaded yet: choose what you want." : "Their lists of files have arrived. Nothing has been downloaded yet: choose what you want.");
   const extras = h("div.inside", {}, h("label.check", {}, later, "Add it paused"), h("label.check", {}, inOrder, "Download in order, from start to end"));
+  // The window only gets the first 20,000 files of each, also when several come together.
+  const limited = found.some(f => f.files.length >= 20000);
+  const limit = limited && h("div.alert", {}, "Only the first 20,000 files are shown and checked. The others download too, without a warning.");
   const warn = n => n > 0 && h("div.alert", {}, n === 1 ? "One file in here can harm your PC if you open it. It's marked below." : `${n} files in here can harm your PC if you open them. They're marked below.`);
   if (found.length === 1) {
     const f = found[0];
@@ -546,7 +549,7 @@ function lookAt(found) {
     const files = fileList(f.files, false, () => refresh());
     const refresh = () => {
       const on = f.files.filter(x => x[3] > 0);
-      text(sum, `${bytes(on.reduce((s, x) => s + x[1], 0))} in ${count(on.length, "file", "files")}`);
+      text(sum, `${bytes(on.reduce((s, x) => s + x[1], 0))} in ${count(on.length, "file", "files")}${limited ? " shown" : ""}`);
       every.checked = on.length === f.files.length;
       every.indeterminate = on.length > 0 && !every.checked;
       go.disabled = !on.length;
@@ -557,8 +560,8 @@ function lookAt(found) {
       go.addEventListener("click", () => add(close, [f]));
       return [
         h("h2", {}, f.name), known, warn(f.files.filter(x => x[5]).length),
-        f.files.length >= 20000 && h("div.alert", {}, "Only the first 20,000 files are shown. The others are downloaded too."),
-        f.files.length > 1 && h("label.allfiles", {}, every, "All files"), files.e, extras,
+        limit,
+        f.files.length > 1 && h("label.allfiles", {}, every, limited ? "All files shown" : "All files"), files.e, extras,
         h("footer", {}, sum, h("button.plain", { onclick: () => cancel(close) }, "Cancel"), go),
       ];
     }, how);
@@ -581,7 +584,7 @@ function lookAt(found) {
   extras.firstChild.lastChild.data = "Add them paused";
   box(close => {
     go.addEventListener("click", () => add(close, found.filter((_, i) => asFiles[i][3] > 0)));
-    return [h("h2", {}, `Add ${found.length} torrents`), known, files.e, extras, h("footer", {}, sum, h("button.plain", { onclick: () => cancel(close) }, "Cancel"), go)];
+    return [h("h2", {}, `Add ${found.length} torrents`), known, limit, files.e, extras, h("footer", {}, sum, h("button.plain", { onclick: () => cancel(close) }, "Cancel"), go)];
   }, how);
   refresh();
 }

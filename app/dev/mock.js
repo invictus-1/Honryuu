@@ -28,6 +28,19 @@
   const now = Math.floor(Date.now() / 1000);
   let past = Array.from({ length: Number(ask.get("past") ?? 60) }, (_, i) => ["p" + i, names[i % names.length] + (i > 13 ? ` (${i})` : ""), (i % 9 + 1) * 7e8, (i % 9 + 1) * 7e8, (i % 5) * 3e8, now - i * 86400 * 5, i % 8 === 7 ? 0 : now + 3000 - i * 86400 * 5, i < 8 ? 0 : now + 1e5 - i * 86400 * 5, i % 11 === 10, i % 11 !== 10]);
   const on = {};
+  // ?show=limit, limits (beside a second one), toasts: one window or message to look at.
+  const sample = (id, k) => ({ id, name: id, size: k * 100, token: 0, files: Array.from({ length: k }, (_, i) => [i, 100, 0, 4, `Field notes ${i + 1}.txt`, null]) });
+  if (ask.has("show")) addEventListener("load", () => setTimeout(() => {
+    const what = ask.get("show"), k = Number(ask.get("files") ?? 20000);
+    if (what === "limit") looked([sample("River survey", k)]);
+    if (what === "limits") looked([sample("River survey", k), sample("Notes", 2)]);
+    if (what === "toasts") {
+      toast("bad", "Your watched folder can't be read right now. Honryuu keeps looking for it. If it was on a USB stick or a network drive, connect it again, or choose another folder in the settings.", 1e9);
+      toast("bad", "A_very_long_name.that.goes.on.and.on.without.any.spaces.so.that.it.has.to.be.cut.somewhere.in.the.middle.of.nowhere.2026.mkv, in your watched folder: That isn't a torrent.", 1e9);
+      toast("info", "“Some Series, Season 1” waits until you've seen its files and chosen which ones to download.", 1e9);
+      toast("good", "Finished: Big Buck Bunny 2008 1080p", 1e9);
+    }
+  }, 1500));
   const log = { on: true, list: ask.has("calm") ? [] : [
     { when: "2026-12-12 16:40", version: "0.1.0", place: "While downloading or sharing", what: "The download part stopped by itself.", fix: "Honryuu starts it again. If it keeps happening, copy the report and send it to whoever helps you with Honryuu.", code: 13, detail: "Windows error -1073740791", spot: "supervisor.rs 1520", times: 1 },
     { when: "2026-12-11 09:05", version: "0.1.0", place: "Saving a download", what: "A file couldn't be read or written.", fix: "Check that the disk isn't full and that no other program is using the file.", code: 41, detail: "", spot: "supervisor.rs 1210", times: 3 },
