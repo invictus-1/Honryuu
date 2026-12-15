@@ -4,7 +4,7 @@
 
 **Honryuu is a torrent app for Windows that only works through your VPN. If the VPN drops, everything stands still until it's back.**
 
-> **There's no download yet.** The first release is being finished and checked. Until then, this is where the code lives, and you can [build it yourself on Windows](BUILDING.md).
+> **There's no download yet.** Version 1.0 is finished and in daily use; the first release follows once that's gone well. Until then, you can [build it yourself on Windows](BUILDING.md).
 
 ![Honryuu in its autumn water: a list of torrents that fill up like water, with a light that says "Protected"](docs/window.jpg)
 
@@ -18,6 +18,8 @@ At the first start you choose your VPN. From then on, the part that downloads ge
 - **The VPN is back, also after sleep:** Honryuu connects again by itself.
 - **Website names** are looked up through the VPN too, never past it.
 - If your VPN hands out ports the usual way (NAT-PMP), Honryuu asks for one by itself. You can also type one in.
+- **An extra lock, if you want one:** the setup can add firewall rules that let the downloading part out only through a VPN. Honryuu tells you if they go missing.
+- **"What others see"** shows the address that strangers in a torrent see, so you can check it's your VPN's.
 
 ![Without a VPN: the light says "No VPN, everything stands still", and nothing goes up or down](docs/no-vpn.jpg)
 
@@ -40,6 +42,8 @@ At the first start you choose your VPN. From then on, the part that downloads ge
 - Stops sharing after an amount or a time you choose
 - Moves in from qBittorrent: your torrents, their progress and your totals come along, and nothing is downloaded again
 - Statistics, and a history that's locked to your Windows account. You can turn it off
+- A password for the window, if others use your PC
+- "Check for updates": only updates signed with the suite's key are installed
 
 ![Statistics in the Great wave water: amounts by hour, day, week, month and year, and a chart of the last 7 days](docs/statistics.jpg)
 
@@ -56,7 +60,8 @@ All pictures show made-up torrents.
 - No app can make you anonymous. Other people in a torrent see your VPN's address, and your VPN company sees your traffic.
 - A downloaded file can still be harmful when you open it.
 - Only download and share what you're allowed to.
-- Honryuu has no ads, no account and no statistics about you.
+- Honryuu has no ads, no account and no statistics about you. Besides torrents, it only goes online for what you set up or click, and only through your VPN. [SECURITY.md](SECURITY.md) lists everything.
+- It runs on Windows 10 and 11, 64 bit.
 
 ## Building it
 
