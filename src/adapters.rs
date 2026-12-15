@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+    GetAdaptersAddresses, GetBestInterface, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
     GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -191,6 +191,18 @@ impl Fingerprint {
     }
 }
 
+/// The adapter Windows sends the internet's traffic through now: with a VPN that takes everything,
+/// that's the VPN. Only for "Only download through a VPN" switched off. Asking sends nothing.
+pub fn default_route() -> Option<Adapter> {
+    let mut index = 0u32;
+    // Any address out on the internet does: only Windows' own table is looked at.
+    let far = u32::from_ne_bytes([1, 1, 1, 1]);
+    if unsafe { GetBestInterface(far, &mut index) } != NO_ERROR {
+        return None;
+    }
+    list().into_iter().find(|a| a.if_index == index && a.up && !a.ipv4.is_empty())
+}
+
 /// Finds the chosen VPN among the current adapters.
 pub fn find(fp: &Fingerprint) -> Option<Adapter> {
     let all = list();
@@ -204,5 +216,18 @@ pub fn find(fp: &Fingerprint) -> Option<Adapter> {
         Some(by_name[0].clone())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_way_out_is_one_of_the_adapters() {
+        // Only looks: whether this PC is online decides if there is one.
+        if let Some(a) = default_route() {
+            assert!(list().iter().any(|b| b.guid == a.guid) && a.up && !a.ipv4.is_empty());
+        }
     }
 }

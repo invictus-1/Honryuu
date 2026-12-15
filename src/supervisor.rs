@@ -1836,6 +1836,7 @@ impl Supervisor {
             incoming: self.incoming,
             outside: self.outside_total,
             slow: self.slow,
+            unguarded: !self.cfg.require_vpn,
             problem: String::new(),
         };
         let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
@@ -2422,7 +2423,8 @@ impl Supervisor {
                 outside.push(format!("{:?} port {}", s.kind, s.port));
             }
         }
-        if !outside.is_empty() {
+        // Switched off, there's nothing to keep to.
+        if !outside.is_empty() && self.cfg.require_vpn {
             self.outside_total += outside.len() as u64;
             log!("ALERT: {} socket(s) outside the VPN: {} — ending the worker at once", outside.len(), outside.join(", "));
             if let Some(w) = self.worker.as_mut() {
@@ -2450,8 +2452,7 @@ impl Supervisor {
             if self.cfg.require_vpn { "on" } else { "off" }
         );
         if !self.cfg.require_vpn {
-            log!("\"Only download through a VPN\" is off, which this first version doesn't support yet. Stopping.");
-            return 2;
+            log!("\"Only download through a VPN\" is OFF: everything goes through the PC's own internet connection");
         }
         if !power::register() {
             log!("note: Windows didn't accept our sleep/wake subscription; checking the clock only");
@@ -2527,7 +2528,7 @@ impl Supervisor {
             log!("stopped, in a hurry.");
             return;
         }
-        if let (true, Some(_), Some(a)) = (self.cfg.natpmp, self.port, self.vpn.clone()) {
+        if let (true, Some(_), Some(a)) = (self.cfg.natpmp && self.cfg.require_vpn, self.port, self.vpn.clone()) {
             if let Ok(sock) = natpmp::vpn_udp_socket(a.ipv4[0], a.if_index) {
                 let gw = self.gateway(&a);
                 natpmp::give_back(&sock, gw, Proto::Udp, self.local_port);
@@ -2657,10 +2658,11 @@ impl Supervisor {
 
         self.chores();
 
-        // The VPN, looked up fresh every tick.
-        let found = adapters::find(&self.cfg.vpn);
+        // The VPN, looked up fresh every tick. With "Only download through a VPN" off, whatever
+        // Windows uses for the internet takes its place.
+        let found = if self.cfg.require_vpn { adapters::find(&self.cfg.vpn) } else { adapters::default_route() };
         let usable = found.as_ref().map(Self::vpn_usable).unwrap_or(false);
-        if let Some(a) = &found {
+        if let Some(a) = found.as_ref().filter(|_| self.cfg.require_vpn) {
             if usable {
                 self.known_vpn_addrs.extend(a.all.iter().copied());
                 if !a.guid.eq_ignore_ascii_case(&self.cfg.vpn.guid) {
@@ -2707,7 +2709,7 @@ impl Supervisor {
                 self.port_error_logged = false;
             }
             State::Starting => {
-                if self.cfg.natpmp {
+                if self.cfg.natpmp && self.cfg.require_vpn {
                     match self.natpmp_round(&a) {
                         Ok(p) => {
                             if self.port != Some(p) {
@@ -2797,7 +2799,7 @@ impl Supervisor {
             }
             State::Up => {
                 // Keep the port.
-                if self.cfg.natpmp && self.last_renew.elapsed() >= self.renew_every() {
+                if self.cfg.natpmp && self.cfg.require_vpn && self.last_renew.elapsed() >= self.renew_every() {
                     let here = self.local_port;
                     match self.natpmp_round(&a) {
                         Ok(p) => {

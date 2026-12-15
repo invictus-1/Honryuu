@@ -381,7 +381,7 @@ fn news(app: State<App>, since: u64) -> Value {
     let l = &v.light;
     json!({
         "rev": v.rev, "fresh": fresh, "rows": rows, "gone": gone, "notices": notices,
-        "light": { "state": l.state, "vpn": l.vpn, "port": l.port, "nodes": l.dht_nodes, "incoming": l.incoming, "outside": l.outside, "slow": l.slow, "problem": l.problem },
+        "light": { "state": l.state, "vpn": l.vpn, "port": l.port, "nodes": l.dht_nodes, "incoming": l.incoming, "outside": l.outside, "slow": l.slow, "unguarded": l.unguarded, "problem": l.problem },
     })
 }
 
@@ -743,7 +743,7 @@ fn settings(app: State<App>) -> Res<Value> {
     let mut v = json!({
         "vpn": c.vpn.guid, "vpn_name": c.vpn.friendly_name, "folder": c.download_dir.to_string_lossy(),
         "dht": c.dht, "require_encryption": c.require_encryption, "slow_on": c.slow_on, "slow_plan": c.slow_plan,
-        "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start,
+        "require_vpn": c.require_vpn, "natpmp": c.natpmp, "manual_port": c.manual_port, "history": c.history, "watch": watching::state(&c), "watch_start": c.watch_start,
     });
     for k in NUMBERS {
         v[k] = json!(c.number(k).map(|x| *x));
@@ -766,6 +766,11 @@ fn set(app: State<App>, name: String, value: Value) -> Res<()> {
         "watch_start" => c.watch_start = flag()?,
         "natpmp" => {
             c.natpmp = flag()?;
+            again = true;
+        }
+        // Off only through the window's two warnings. Everything starts again either way.
+        "require_vpn" => {
+            c.require_vpn = flag()?;
             again = true;
         }
         "manual_port" => {

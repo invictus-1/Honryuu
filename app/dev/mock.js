@@ -16,7 +16,7 @@
   if (ask.get("light") === "no-vpn") for (const r of all) r[5] = r[8] = r[9] = 0; // nobody there, nothing flows
   // ?choose: a magnet link whose files arrived, ?choose=2 two of them: they wait for a choice.
   if (ask.has("choose")) all.slice(0, Number(ask.get("choose") || 1)).forEach(r => { r[2] = "choose"; r[4] = r[5] = r[8] = r[9] = r[10] = 0; r[17] = true; });
-  const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, history: true, on_close: 0, watch: { on: false, folder: "" }, watch_start: true };
+  const conf = { vpn: "a", vpn_name: "ProtonVPN", folder: "C:\\Users\\me\\Downloads\\Honryuu", dht: true, require_encryption: false, slow_on: false, slow_plan: true, natpmp: true, manual_port: 0, down_limit: 0, up_limit: 0, slow_down: 500, slow_up: 200, slow_from: 480, slow_to: 1020, slow_days: 62, active_downloads: 5, active_seeds: 10, stop_percent: 0, stop_minutes: 0, history: true, require_vpn: ask.get("light") !== "unguarded", on_close: 0, watch: { on: false, folder: "" }, watch_start: true };
   const files = k => Array.from({ length: k }, (_, i) => [i, (i % 9 + 1) * 3.1e7, (i % 9 + 1) * 1.1e7, i % 6 === 4 ? 0 : 4, i === 1 ? "Extras\\Trailer.mp4.exe" : `Season 1\\Episode ${i + 1}.mkv`, i === 1 ? "a program dressed up as something else" : null]);
   const hourNow = Math.floor(Date.now() / 3600e3), traffic = [];
   if (!ask.has("new")) for (let hour = hourNow - 24 * 420; hour <= hourNow; hour++) {
@@ -54,7 +54,7 @@
       for (const r of all) if (r[2] === "downloading") { r[10] = Math.min(r[11], r[10] + r[8] / 2); r[4] = Math.floor(r[10] / r[11] * 1e6); r[8] *= .95 + Math.random() * .1; if (r[4] >= 1e6) { r[2] = "sharing"; r[8] = 0; r[13] = -1; notices.push(["good", r[1]]); } }
       const g = gone, k = notices;
       gone = []; notices = [];
-      return { rev: ++rev, fresh: !since, rows: all, gone: since ? g : [], notices: k, light: { state: ask.get("light") || "up", vpn: "ProtonVPN", port: 51820, nodes: 412, incoming: 37, outside: 0, slow: conf.slow_on, problem: ask.get("light") === "broken" ? "honryuu-engine.exe is missing next to the program." : "" } };
+      return { rev: ++rev, fresh: !since, rows: all, gone: since ? g : [], notices: k, light: { state: (ask.get("light") || "up").replace("unguarded", "up"), unguarded: !conf.require_vpn, vpn: "ProtonVPN", port: 51820, nodes: 412, incoming: 37, outside: 0, slow: conf.slow_on, problem: ask.get("light") === "broken" ? "honryuu-engine.exe is missing next to the program." : "" } };
     },
     vpns: () => [{ id: "a", name: "ProtonVPN", up: true }, { id: "b", name: "Work VPN", up: false }], first_folder: () => conf.folder, pick_folder: () => null, choose: () => { first = false; },
     pick_torrents: () => ask.has("many") ? [0, 1, 2].map(i => ({ token: i, id: "n" + i, name: names[i], size: 5e8, files: files(i + 1), there: false })) : [{ token: 1, id: "new", name: "Some Series, Season 1", size: 2e9, files: files(24), there: false }],

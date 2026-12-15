@@ -772,6 +772,11 @@ async function sidePoll() {
 
 function lightSays() {
   const l = light, vpn = l.vpn || "your VPN";
+  if (l.unguarded) switch (l.state) {
+    case "up": case "silent": return ["No VPN", "Others see your own internet address"];
+    case "connecting": return ["Connecting…", "Without a VPN"];
+    case "no-vpn": return ["No internet connection", "It flows again as soon as there is one"];
+  }
   switch (l.state) {
     case "up": return ["Protected", l.port ? `Through ${vpn}${l.incoming ? ", others can reach you" : ""}` : `Through ${vpn}, without an open port`];
     case "silent": return ["Protected", `Through ${vpn}, waiting for the first answer`];
@@ -786,9 +791,9 @@ function lightCard() {
   const b = $("light").getBoundingClientRect(), [t, s] = lightSays(), l = light;
   const row = (n, v) => [h("dt", {}, n), h("dd", {}, v)];
   const ok = l.state === "up" || l.state === "silent";
-  const card = h("div.card", { role: "dialog", tabIndex: -1 }, h("h3", {}, t), h("p", {}, l.state === "broken" ? l.problem : ok ? "Everything goes through your VPN. If it drops, the downloads stop at once and go on when it's back." : s + "."),
-    h("dl", {}, row("VPN", l.vpn || "–"), row("Open port", l.port ? String(l.port) : "None"), row("Connections that came to you", (l.incoming || 0).toLocaleString()), row("Found without trackers through", l.nodes > 0 ? `${l.nodes.toLocaleString()} PCs` : "–"),
-      row("Attempts past the VPN", l.outside ? `${l.outside.toLocaleString()}, all stopped` : "None")));
+  const card = h("div.card", { role: "dialog", tabIndex: -1 }, h("h3", {}, t), h("p", {}, l.state === "broken" ? l.problem : l.unguarded ? "“Only download through a VPN” is off in the settings. Everything goes through your PC's own internet connection, and everyone you connect to sees your address." : ok ? "Everything goes through your VPN. If it drops, the downloads stop at once and go on when it's back." : s + "."),
+    h("dl", {}, row("VPN", l.unguarded ? "Not used" : l.vpn || "–"), row("Open port", l.port ? String(l.port) : "None"), row("Connections that came to you", (l.incoming || 0).toLocaleString()), row("Found without trackers through", l.nodes > 0 ? `${l.nodes.toLocaleString()} PCs` : "–"),
+      !l.unguarded && row("Attempts past the VPN", l.outside ? `${l.outside.toLocaleString()}, all stopped` : "None")));
   closeFloat();
   float(card, b.right - 340, b.bottom + 8);
   card.focus({ preventScroll: true });
@@ -840,8 +845,8 @@ function top_() {
   text($("s-down-u"), u + "/s");
   text($("s-up"), speed(up));
   text($("s-sum"), rows.size ? [busy && `${busy} downloading`, share && `${share} sharing`].filter(Boolean).join(", ") : "");
-  const l = $("light"), [t, s] = lightSays();
-  if (l.dataset.state !== light.state) l.dataset.state = light.state;
+  const l = $("light"), [t, s] = lightSays(), shown = light.unguarded && ["up", "silent"].includes(light.state) ? "unguarded" : light.state;
+  if (l.dataset.state !== shown) l.dataset.state = shown;
   text($("l-title"), t);
   text($("l-text"), s);
   const runs = light.state === "up" || light.state === "silent";
@@ -874,6 +879,28 @@ function flip(c, k, after) {
     b.setAttribute("aria-checked", c[k]);
     invoke("set", { name: k, value: c[k] }).then(() => { after?.(); news(); }).catch(bad);
   });
+  return b;
+}
+/** "Only download through a VPN": on at once, off only after two warnings. */
+function vpnRule(c) {
+  const b = h("button.switch", { role: "switch", "aria-checked": String(c.require_vpn) });
+  const put = on => {
+    c.require_vpn = on;
+    b.setAttribute("aria-checked", on);
+    invoke("set", { name: "require_vpn", value: on }).then(news).catch(e => { c.require_vpn = !on; b.setAttribute("aria-checked", !on); bad(e); });
+  };
+  const keep = close => h("button.plain", { onclick: close, autofocus: true }, "Keep the VPN");
+  const sure = () => box(close => [
+    h("h2", {}, "Are you sure?"),
+    h("p", {}, "Honryuu then uses your PC's own internet connection, also for torrents in the queue and ones from your watched folder. The light says “No VPN” as long as it's off, and you can switch it back on here at any time."),
+    h("div.inside", {}, h("span.hint", {}, "If you added the extra firewall lock while installing, it still lets Honryuu through a VPN only, and nothing flows without one.")),
+    h("footer", {}, h("span.left"), keep(close), h("button.bad", { onclick: () => { close(); put(false); } }, "Download without a VPN")),
+  ]);
+  b.addEventListener("click", () => c.require_vpn ? box(close => [
+    h("h2", {}, "Download without a VPN?"),
+    h("p", {}, "Everyone you download from or share with then sees your own internet address, and so does whoever watches torrents. In many countries that can lead to letters or fines."),
+    h("footer", {}, h("span.left"), keep(close), h("button.bad", { onclick: () => { close(); sure(); } }, "Go on")),
+  ]) : put(true));
   return b;
 }
 const set = (name, note, ...put) => h("div.set", {}, h("span", {}, name, note && h("small", {}, note)), h("div.put", {}, put));
@@ -974,7 +1001,8 @@ async function settings() {
     h("h2", {}, "Settings"),
     h("div.inside.sets", {},
       h("h3", {}, "VPN and folder"),
-      set(c.vpn_name || "No VPN chosen", "Everything goes through this VPN, or nowhere.", h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
+      set(c.vpn_name || "No VPN chosen", c.require_vpn ? "Everything goes through this VPN, or nowhere." : "Not used while “Only download through a VPN” is off.", h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
+      set("Only download through a VPN", "Without it, everyone you connect to sees your own internet address.", vpnRule(c)),
       set("Downloads go to", c.folder, h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
       h("h3", {}, "Speed"),
       set("Fastest download", "0 means no limit.", field(c, "down_limit"), "kB/s"),

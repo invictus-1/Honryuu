@@ -177,6 +177,8 @@ pub struct Light {
     /// How often something outside the VPN was seen (and stopped).
     pub outside: u64,
     pub slow: bool,
+    /// "Only download through a VPN" is off: the PC's own connection is used, and the light says so.
+    pub unguarded: bool,
     /// Why it can't run at all (state "broken").
     pub problem: String,
 }
