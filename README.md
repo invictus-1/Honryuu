@@ -66,4 +66,4 @@ All pictures show made-up torrents.
 
 Honryuu will be one of the apps in the 生活 Suite. [**Seikatsu**](https://github.com/invictus-1/Seikatsu) is the hub that installs them and keeps them up to date.
 
-[GPLv3](LICENSE) · [Parts by others](licenses/others.txt)
+[GPLv3](LICENSE) with [additional terms](ADDITIONAL-TERMS.md) · [Security](SECURITY.md) · [Parts by others](licenses/others.txt)
