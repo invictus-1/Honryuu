@@ -44,6 +44,11 @@ vec3 world(vec2 u,float a){
   vec2 m=u-vec2(a*.79,.74);float d=length(m);
   c+=vec3(.36,.52,.50)*exp(-d*5.5)*.55;
   c=mix(c,vec3(.93,.95,.86)-.10*fbm(m*16.+4.),smoothstep(.118,.111,d));
+  // An outer ice halo and a cool rim on the moon.
+  c+=vec3(.10,.21,.26)*exp(-abs(d-.20)*50.)*.38;
+  c+=vec3(.16,.28,.25)*exp(-abs(d-.114)*108.);
+  vec2 dust=vec2(u.x*.6,(y-.91+.12*sin(u.x*1.4))*6.);
+  c+=vec3(.10,.22,.30)*(.20+.50*noise(dust*4.))*exp(-dust.y*dust.y);
   // drifting cloud in front of it
   float cl=fbm(vec2(u.x*1.4-T*.018,y*6.));
   c=mix(c,vec3(.07,.19,.235),smoothstep(.52,.82,cl)*.5*smoothstep(.45,.7,y));
@@ -118,7 +123,16 @@ vec3 world(vec2 u,float a){
   // trees along the bank
   float r3=H+.022+.075*ridge(u.x,3.3,23.)+.032*noise(vec2(u.x*42.,1.));
   r3-=.10*exp(-pow((u.x-x0)*3.2,2.));
+  // Pines along the ragged edge. The stream leaves a gap in the middle.
+  float pine=u.x*22., tree=hash(vec2(floor(pine),6.));
+  float base=H+.034+.028*noise(vec2(floor(pine)*.12,3.));
+  float v=(y-base)/(.052+.088*tree);
+  float limb=abs(fract(pine)-.5)+.34*v-.06*fract(4.*v);
+  float grove=(1.-smoothstep(.34,.44,limb))*step(0.,v)*step(v,1.)*smoothstep(.14,.50,abs(gx));
+  c=mix(c,vec3(.020,.080,.100)+vec3(.025,.079,.09)*fract(pine),grove*.92);
   c=mix(c,vec3(.012,.046,.062),smoothstep(.004,-.004,y-r3));
+  float shelf=abs(y-H-.006-.008*sin(gx*55.));
+  c+=vec3(.09,.24,.27)*(1.-smoothstep(.001,.008,shelf))*smoothstep(.12,.28,abs(gx))*gl;
   float mist=fbm(vec2(u.x*1.1-T*.03,y*4.+2.));
   c+=vec3(.12,.23,.25)*smoothstep(.16,.0,abs(y-H-.05))*mist*.55;
   return c;
@@ -126,7 +140,15 @@ vec3 world(vec2 u,float a){
       water: mirror({
         deep: ".020,.105,.135", crest: ".42,.76,.80", glint: ".90,.92,.78",
         // below the waterfall
-        foam: "float fo=exp(-pow((u.x-a*.52)*2.6,2.))*smoothstep(.55,.0,dep);c+=vec3(.62,.80,.82)*fo*smoothstep(.40,.70,n2)*live*(.35+.45*F);",
+        foam: `
+  float fo=exp(-pow(abs(u.x-a*.52)*2.6,2.))*smoothstep(.55,.0,dep);
+  c+=vec3(.62,.80,.82)*fo*smoothstep(.40,.70,n2)*live*(.35+.45*F);
+  float r=length(vec2(u.x-a*.52,dep*1.18))+.035*n;
+  float rings=1.-smoothstep(.02,.15,abs(fract(r*6.-P*1.2)-.5));
+  c+=vec3(.40,.82,.94)*rings*(1.-smoothstep(.08,.66,r))*live*(.33+.28*F);
+  float path=abs(u.x-a*.79+.075*(n-.45))/(.07+.32*dep);
+  c+=vec3(.78,.86,.69)*exp(-path*path)*smoothstep(.47,.73,n2)*(.34+.34*live);
+  `,
       }),
       grey: ".80,1.,1.12", drop: "190,240,245", air: "maple", many: 9,
     },
