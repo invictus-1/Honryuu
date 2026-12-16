@@ -281,6 +281,13 @@ vec3 world(vec2 u,float a){
     float g=smoothstep(-.012,.02,up)*exp(-max(up,0.)*(5.6-k))*ray*smoothstep(.22,.62,v+.12);
     c+=mix(vec3(.10,.82,.55),vec3(.42,.26,.86),smoothstep(.0,.30,up)+k*.12)*g*(.72-.16*k);
   }
+  // A thin mint hem and filaments where the curtain folds back on itself.
+  float bow=.76+.07*sin(u.x*3.+T*.09)+.04*sin(u.x*6.7-T*.06);
+  float dy=y-bow;
+  float spokes=noise(vec2(u.x*126.+dy*2.+sin(u.x*6.+T*.13),T*.21));
+  float veil=exp(-abs(dy)*10.)*smoothstep(-.012,.015,dy)*(.35+.65*spokes);
+  c+=mix(vec3(.06,.62,.38),vec3(.46,.175,.70),smoothstep(.0,.16,dy))*veil*.63;
+  c+=vec3(.12,.65,.47)*exp(-abs(dy)*80.)*.16;
   // snowy peaks
   float r1=.46+.33*ridge(u.x,1.05,53.);
   // the side that faces the light is bright, the other blue
@@ -295,6 +302,8 @@ vec3 world(vec2 u,float a){
   float up=(y-H-.006)/max(th,.001);
   float fir=step(0.,up)*step(up,1.)*step(abs(tf),(1.-up)*.30*(.72+.28*step(.5,fract(up*5.)))+.015);
   c=mix(c,mix(vec3(.035,.085,.14),vec3(.55,.68,.82),step(.62,fract(up*5.))*.45),fir);
+  c+=vec3(.24,.40,.64)*fir*smoothstep(.67,.94,fract(up*5.));
+  c+=vec3(.34,.54,.70)*exp(-abs(y-r2)*120.)*.36*(1.-fir);
   c+=vec3(.16,.25,.36)*smoothstep(.10,.0,abs(y-H-.02))*fbm(vec2(u.x*1.2-T*.03,y*4.))*.6;
   return c;
 }`,
