@@ -390,6 +390,9 @@ struct Frame {
 
 static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
 static FIRST_SHOW: AtomicBool = AtomicBool::new(true);
+/// Started with Windows: then it comes back exactly as it was left, minimized too. Started by
+/// hand, it opens normally (maximized if it was before it was minimized), size and place kept.
+static WITH_WINDOWS: AtomicBool = AtomicBool::new(false);
 
 fn area(m: &tauri::Monitor) -> Bounds {
     let work = m.work_area();
@@ -493,7 +496,7 @@ fn show(window: tauri::WebviewWindow) {
     if tray::is_away() {
         return;
     }
-    let minimize = FIRST_SHOW.swap(false, Ordering::SeqCst)
+    let minimize = FIRST_SHOW.swap(false, Ordering::SeqCst) && WITH_WINDOWS.load(Ordering::SeqCst)
         && lock(&FRAME).as_ref().is_some_and(|f| f.minimized);
     let _ = window.show();
     if minimize {
@@ -1214,7 +1217,8 @@ fn leave() {
 fn main() {
     // `args()` would give up on a file name that isn't proper Unicode.
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    let opens::Start { home: own_home, quit, .. } = opened_with(&args);
+    let opens::Start { home: own_home, quit, quiet, .. } = opened_with(&args);
+    WITH_WINDOWS.store(quiet, Ordering::SeqCst);
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
     let _ = std::fs::create_dir_all(&home);
