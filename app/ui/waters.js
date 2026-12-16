@@ -460,6 +460,16 @@ vec3 world(vec2 u,float a){
     vec2 w=vec2(f*(5.+floor(h2*4.)),(y-H)*(30.-5.*k)),wi=floor(w),wf=fract(w);
     float on=step(.66-.06*k,hash(wi+vec2(id*3.1,k*17.)))*step(.22,wf.x)*step(wf.x,.80)*step(.28,wf.y)*step(wf.y,.74)*step(y,top-.02);
     wall+=mix(vec3(.95,.66,.34),vec3(.40,.72,.90),step(.72,hash(wi+id)))*on*(.30+.16*k);
+    // Cool rooflines, aerials and slow red beacons behind the next row.
+    float ay=y-top, ax=(f-.30-.38*h2)/s;
+    float mast=step(.56,h2)*step(0.,ay)*step(ay,.048)*step(abs(ax),.0025);
+    c=mix(c,wall,mast);
+    if(ay>0.&&ay<.12&&h2>.56){
+      vec2 b=vec2(ax,ay-.048);
+      c+=vec3(1.,.045,.135)*(.63+.28*sin(T*1.8+h*10.))*exp(-length(b)*78.);
+    }
+    wall+=vec3(.26,.15,.46)*smoothstep(-.009,0.,ay);
+    wall+=vec3(.14,.21,.34)*smoothstep(.04,.014,f);
     c=mix(c,wall,house);
     // signs
     if(i>0&&h2>.28){
@@ -473,6 +483,10 @@ vec3 world(vec2 u,float a){
       c=mix(c,n*1.15,smoothstep(.0035,.0015,abs(d))*lit);
     }
   }
+  // Rails in front of the signs. A trace of reflected neon on the wet top.
+  float rail=1.-smoothstep(.001,.004,abs(y-H-.031));
+  c=mix(c,vec3(.21,.15,.35)+vec3(.05,.18,.20)*sin(u.x*19.),rail*.87);
+  c=mix(c,vec3(.02,.01,.05),step(.94,fract(u.x*16.))*step(y,H+.031));
   // quay and lamps
   c=mix(c,vec3(.025,.016,.045),smoothstep(H+.020,H+.017,y));
   vec2 lp=vec2((fract(u.x*3.2)-.5)/3.2,y-H-.052);
