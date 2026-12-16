@@ -178,13 +178,24 @@ vec3 world(vec2 u,float a){
   gate=max(gate,step(gx,.62)*step(abs(g.y-.93-.16*gx*gx),.055));
   vec3 red=mix(vec3(.42,.055,.030),vec3(.86,.19,.08),smoothstep(-.1,.45,g.x)*.75+.12);
   red=mix(red,vec3(.10,.03,.035),step(.955+.16*gx*gx,g.y));
-  c=mix(c,red,gate*step(0.,g.y));
+  // Vermilion joinery with brass collars on the posts, sunlit roof and name tablet.
+  float band=step(abs(gx-.350+.03*g.y),.047)*step(abs(g.y-.595),.021);
+  float tab=step(gx,.066)*step(abs(g.y-.79),.089);
+  red=mix(red,vec3(.14,.043,.042),max(band,tab));
+  float rim=1.-smoothstep(.007,.017,abs(g.y-.98-.16*gx*gx));
+  float gilt=max(tab*step(.047,gx),max(band*.8,rim*step(gx,.63)));
+  c=mix(c,red,max(gate,max(band,tab))*step(0.,g.y));
+  c+=vec3(.86,.46,.10)*gilt*(.63+.34*smoothstep(-.5,.5,g.x));
+  c+=vec3(1.,.66,.12)*tab*step(gx,.025)*step(.32,fract(g.y*24.));
   // maples on both banks
   float side=smoothstep(a*.30,0.,u.x)+smoothstep(a*.74,a*1.02,u.x)*.8;
   float r3=H+.018+.030*noise(vec2(u.x*30.,5.))+side*(.19+.20*fbm(vec2(u.x*5.5,9.)));
   float leaf=fbm(u*vec2(24.,27.)+3.);
   vec3 tree=mix(vec3(.17,.028,.030),mix(vec3(.80,.15,.045),vec3(.95,.45,.09),noise(u*vec2(5.,6.)+8.)),smoothstep(.36,.72,leaf)*(.45+.55*smoothstep(H,r3,y)));
-  c=mix(c,tree,smoothstep(.006,-.006,y-r3+.05*(leaf-.5)));
+  float tips=y-r3+.05*(leaf-.5);
+  tree+=vec3(.80,.32,.035)*smoothstep(.50,.73,leaf)*smoothstep(-.12,.01,tips);
+  c=mix(c,tree,smoothstep(.006,-.006,tips));
+  c+=vec3(.60,.18,.02)*exp(-abs(tips)*95.)*leaf*side;
   float mist=fbm(vec2(u.x*1.1-T*.03,y*4.+2.));
   c+=vec3(.45,.20,.08)*smoothstep(.13,.0,abs(y-H-.04))*mist*.45;
   return c;
