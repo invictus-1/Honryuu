@@ -579,7 +579,11 @@ int hr_block_addresses(hr_session* s, const char* test_exception,
 			{"192.168.0.0", "192.168.255.255"}, // private (home networks)
 			{"198.18.0.0", "198.19.255.255"},   // benchmarking
 			{"224.0.0.0", "255.255.255.255"},   // multicast, reserved, broadcast
-			{"::", "::1"},                      // unspecified, loopback
+			{"::", "::ffff:ffff"},              // unspecified, loopback and IPv4-compatible
+			{"64:ff9b::", "64:ff9b::ffff:ffff"}, // well-known NAT64
+			{"64:ff9b:1::", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff"}, // local-use translation
+			{"2002::", "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}, // 6to4
+			{"2001::", "2001:0:ffff:ffff:ffff:ffff:ffff:ffff"}, // Teredo
 			{"::ffff:0.0.0.0", "::ffff:255.255.255.255"}, // IPv4 in IPv6 clothing
 			{"fc00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}, // private
 			{"fe80::", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}, // link-local

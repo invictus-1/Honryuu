@@ -412,6 +412,11 @@ mod tests {
             ("2001:db8::5", true),
             ("198.51.100.1", false),
             ("2001:db9::1", false),
+            ("64:ff9b::a00:1", true),
+            ("64:ff9b:1:1234::1", true),
+            ("2002:c0a8:101::", true),
+            ("2001:0::1", true),
+            ("::a00:1", true),
             // Always refused, with or without a list; the test's one exception stays open.
             ("192.168.1.2", true),
             ("192.168.1.1", false),
