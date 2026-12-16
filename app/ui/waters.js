@@ -406,9 +406,20 @@ vec3 world(vec2 u,float a){
     float w=(.055+.055*hash(vec2(id,k+5.)))*(1.+.9*smoothstep(H+.16,H,y))*step(.34-.04*k,hash(vec2(id,k+9.)));
     vec3 t=mix(vec3(.062,.135,.085),vec3(.010,.030,.022),k*.5);
     c=mix(c,t,smoothstep(w,w-.012*s,f)*(.80+.10*k));
+    // A fine line of light on the side of each trunk facing the clearing.
+    float inward=step(0.,(.5-fract(x))*m.x);
+    t+=vec3(.014,.024,.006)*ray;
+    c+=vec3(.15,.26,.08)*exp(-abs(w-f)*43.)*step(.01,w)*inward*(.23+ray);
     float lf=fbm(u*vec2(6.+3.*k,7.+3.*k)+k*13.);
     c=mix(c,t*1.25,smoothstep(.50,.60,lf+(y-.83)*(.9+.3*k))*.85);
   }
+  // A scattering of distant lights behind the larger moving ones.
+  vec2 swarm=vec2(u.x*5.5,(y-H)*7.);
+  vec2 box=floor(swarm);
+  float l=hash(box+9.);
+  vec2 off=fract(swarm)-.5+.23*sin(vec2(18.,30.)*l+T*.4);
+  float flash=step(.46,l)*(.55+.45*sin(l*30.+T*1.5))*smoothstep(.91,.52,y);
+  c+=vec3(.71,.96,.17)*(exp(-dot(off,off)*420.)+.18*exp(-dot(off,off)*24.))*flash;
   // ferns on the bank
   float r3=H+.018+.030*noise(vec2(u.x*9.,4.))+.050*pow(abs(sin(u.x*38.+3.*noise(vec2(u.x*6.,1.)))),5.)*noise(vec2(u.x*11.,7.));
   c=mix(c,vec3(.012,.040,.026),smoothstep(.004,-.004,y-r3));
@@ -422,7 +433,10 @@ vec3 world(vec2 u,float a){
         foam: `
   vec2 lc=vec2(q.x*1.9,q.y*2.6),li=floor(lc),lf=fract(lc)-.5-(vec2(hash(li+1.),hash(li+6.))-.5)*.36;
   float pad=smoothstep(.34,.31,length(lf))*step(.52,hash(li+3.))*smoothstep(.16,.36,abs(u.x/a-.5))*step(.12,abs(atan(lf.y,lf.x)-.6));
-  c=mix(c,mix(vec3(.050,.135,.065),vec3(.14,.29,.12),smoothstep(-.3,.3,lf.x+lf.y)),pad*.94);`,
+  c=mix(c,mix(vec3(.050,.135,.065),vec3(.14,.29,.12),smoothstep(-.3,.3,lf.x+lf.y)),pad*.94);
+  float rib=abs(sin(atan(lf.y,lf.x+.0001)*4.));
+  c+=vec3(.16,.26,.07)*pad*((1.-smoothstep(.02,.10,rib))*.38+smoothstep(.26,.34,length(lf))*.55);
+  `,
       }),
       grey: ".95,1.05,.97", drop: "225,250,190", air: "firefly", many: 34,
     },
