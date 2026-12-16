@@ -1392,7 +1392,7 @@ async function setup(first) {
     });
     return [
       h("h2", {}, first ? "Welcome to Honryuu" : "VPN and folder"),
-      h("p", {}, first ? "A torrent app that only ever flows through your VPN. Two things first." : "Changing these starts the connections again."),
+      h("p", {}, first ? "A torrent app with VPN protection on by default. Two things first." : "Changing these starts the connections again."),
       h("div.inside", {}, h("h3", {}, "Which VPN?"), vpns, h("h3", { style: "margin-top:18px" }, "Where should downloads go?"), h("div.where", {}, where, change),
         !first && h("p.hint", { style: "margin:8px 0 0" }, "Torrents already in the list stay in their old folder."), wrong),
       h("footer", {}, h("span.left"), first ? troubled && h("button.plain", { onclick: showProblems }, "Problems") : h("button.plain", { onclick: close }, "Cancel"), go),
