@@ -1189,6 +1189,42 @@ fn alone_with(home: &Path) -> bool {
     m.is_null() || e != Some(ALREADY_EXISTS)
 }
 
+/// While this copy closes, it can't take a new start any more: that one waits until it's gone.
+pub fn closing_sign(home: &Path) {
+    use std::os::raw::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(security: *const c_void, owned: i32, name: *const u16) -> *mut c_void;
+    }
+    static SIGN: OnceLock<usize> = OnceLock::new();
+    // Kept until the process ends, which takes the sign away.
+    SIGN.get_or_init(|| {
+        let name = honryuu::wide(&format!("{} closing", honryuu::lock_name(home)));
+        unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) as usize }
+    });
+}
+
+/// Started while another copy closes: handed to it, nothing would open. So wait until it's gone.
+fn wait_while_closing(home: &Path) {
+    use std::os::raw::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name = honryuu::wide(&format!("{} closing", honryuu::lock_name(home)));
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+        if h.is_null() {
+            return;
+        }
+        unsafe { CloseHandle(h) };
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 static WINDOW: OnceLock<AppHandle> = OnceLock::new();
 
 /// Windows signs out or shuts down, and may end us right after saying so: the
@@ -1233,6 +1269,7 @@ fn main() {
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
     let _ = std::fs::create_dir_all(&home);
+    wait_while_closing(&home);
     gate::start(&home);
 
     #[allow(unused_mut)]
@@ -1245,10 +1282,16 @@ fn main() {
     // A test copy has an identifier of its own, so it never talks to the normal one.
     if !alone || cfg!(feature = "testing") {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            let start = opened_with(args.get(1..).unwrap_or_default());
             if app.try_state::<App>().is_some_and(|a| a.closing.load(Ordering::SeqCst)) {
+                // Opened again just as this one closes: a new copy, which waits until this one is gone.
+                if !start.quit && !start.quiet {
+                    if let Ok(me) = std::env::current_exe() {
+                        let _ = std::process::Command::new(me).args(args.get(1..).unwrap_or_default()).spawn();
+                    }
+                }
                 return;
             }
-            let start = opened_with(args.get(1..).unwrap_or_default());
             if start.quit {
                 return tray::quit(app);
             }

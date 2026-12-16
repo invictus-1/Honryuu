@@ -57,6 +57,7 @@ pub fn come_back(app: &AppHandle) {
 
 /// Saves and ends. Gone from sight at once; saving takes a moment longer.
 pub fn quit(app: &AppHandle) {
+    crate::closing_sign(&app.state::<App>().home);
     if app.state::<App>().closing.swap(true, Ordering::SeqCst) {
         return;
     }
