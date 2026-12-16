@@ -213,32 +213,64 @@ pub fn update_install(app: AppHandle, state: State<App>) -> Result<(), String> {
         note(Problem::UpdateStart, &e);
         "The update couldn't be saved. Check that the disk isn't full.".to_string()
     };
-    fs::create_dir_all(&dir).map_err(saved)?;
-    // Older ones that are still there.
-    if let Ok(all) = fs::read_dir(&dir) {
-        for e in all.flatten() {
-            let _ = fs::remove_file(e.path());
-        }
-    }
-    let path = dir.join(setup_name(&found.version));
-    fs::write(&path, &data).map_err(saved)?;
+    let (path, guards) = save_new(&dir, &found.version, &data).map_err(saved)?;
     drop(data);
-    start(&path, &sig, &found.version)
+    start(&path, &sig, &found.version, guards)
 }
 
-/// Opens it so that nobody may change, move or delete it, checks those bytes again, and starts it
-/// while that holds.
-fn start(path: &Path, sig: &str, version: &str) -> Result<(), String> {
-    const FILE_SHARE_READ: u32 = 1;
-    let mut held = File::options().read(true).share_mode(FILE_SHARE_READ).open(path).map_err(|e| {
+fn hold(path: &Path, directory: bool) -> std::io::Result<File> {
+    use std::os::windows::fs::MetadataExt;
+    let mut options = File::options();
+    // OPEN_REPARSE_POINT and BACKUP_SEMANTICS. Hold directory names against renames.
+    options.custom_flags(0x00200000 | 0x02000000);
+    if directory { options.access_mode(0x80).share_mode(3); } else { options.read(true).share_mode(1); }
+    let file = options.open(path)?;
+    let m = file.metadata()?;
+    if m.file_attributes() & 0x400 != 0 || m.is_dir() != directory {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+fn save_new(dir: &Path, version: &str, data: &[u8]) -> std::io::Result<(PathBuf, Vec<File>)> {
+    use std::io::{ErrorKind, Write};
+    let home = dir.parent().ok_or(ErrorKind::InvalidInput)?;
+    if !home.is_absolute() || home.components().any(|c| c == std::path::Component::ParentDir)
+        || honryuu::store::on_the_network(&home.to_string_lossy()) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut guards = Vec::new();
+    for p in home.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        guards.push(hold(p, true)?);
+    }
+    if let Err(e) = fs::create_dir(dir) {
+        if e.kind() != ErrorKind::AlreadyExists { return Err(e); }
+    }
+    guards.push(hold(dir, true)?);
+    let fresh = dir.join(honryuu::rand::name());
+    fs::create_dir(&fresh)?;
+    guards.push(hold(&fresh, true)?);
+    let path = fresh.join(setup_name(version));
+    let mut out = File::options().write(true).create_new(true).share_mode(0).open(&path)?;
+    out.write_all(data)?;
+    out.sync_all()?;
+    Ok((path, guards))
+}
+
+/// Recheck the bytes the setup will start with, holding all the parents too.
+fn start(path: &Path, sig: &str, version: &str, guards: Vec<File>) -> Result<(), String> {
+    let held = hold(path, false).map_err(|e| {
         note(Problem::UpdateStart, &e);
         "The update was changed or removed by another program, so it wasn't used.".to_string()
     })?;
     let mut again = Vec::new();
-    held.read_to_end(&mut again).map_err(|e| {
+    (&held).take(MOST_SETUP + 1).read_to_end(&mut again).map_err(|e| {
         note(Problem::UpdateStart, &e);
         "The update couldn't be read back.".to_string()
     })?;
+    if again.len() as u64 > MOST_SETUP || crate::gate::shut() {
+        return Err("The update couldn't start. Unlock Honryuu and check again.".into());
+    }
     verify(&again, sig, version).inspect_err(|_| note(Problem::UpdateRefused, Detail::None))?;
     std::process::Command::new(path).arg("--silent").creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW).spawn().map_err(|e| {
         note(Problem::UpdateStart, &e);
@@ -247,7 +279,7 @@ fn start(path: &Path, sig: &str, version: &str) -> Result<(), String> {
     // Held a little longer, until the setup holds itself (the first thing it does).
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(15));
-        drop(held);
+        drop((held, guards));
     });
     Ok(())
 }
@@ -270,6 +302,19 @@ mod tests {
         assert!(signed_name(DATA, "not a signature").is_err());
         assert!(parse("v1.0.1") > parse("1.0.0") && parse("1.0.0") > parse("0.99.99"));
         assert_eq!(parse("1.2.0-beta"), parse("1.2.0"));
+    }
+
+    #[test]
+    fn an_update_never_reuses_the_previous_setup() {
+        let home = std::env::temp_dir().join(honryuu::rand::name());
+        fs::create_dir(&home).unwrap();
+        let dir = folder(&home);
+        let (one, _first) = save_new(&dir, "2.0.0", b"first").unwrap();
+        let (two, _second) = save_new(&dir, "2.0.0", b"second").unwrap();
+        assert_ne!(one, two);
+        assert_eq!(fs::read(one).unwrap(), b"first");
+        let _held = hold(&two, false).unwrap();
+        assert!(File::options().write(true).open(two).is_err());
     }
 
     #[test]
