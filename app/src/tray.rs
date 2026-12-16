@@ -76,6 +76,8 @@ pub fn close(app: &AppHandle) {
     match app.state::<App>().config().map(|c| c.on_close) {
         Some(1) => go_away(app),
         None | Some(2) => quit(app),
+        // Keep the close preference untouched until the window is unlocked.
+        Some(_) if crate::gate::shut() => go_away(app),
         Some(_) => {
             come_back(app);
             UNHEARD.store(true, Ordering::SeqCst);
@@ -150,6 +152,9 @@ fn says(v: &View) -> (String, bool) {
 /// The same as the turtle in the window.
 fn turtle(app: &AppHandle) {
     let Ok(_change) = crate::PREFERENCES.try_lock() else { return };
+    if crate::gate::shut() {
+        return;
+    }
     let state = app.state::<App>();
     let Some(mut c) = state.config() else { return };
     if lock(&state.view).light.slow && !c.slow_on {
@@ -176,7 +181,7 @@ fn put_up(app: &AppHandle, menu: &Menu<Wry>, (tip, grey): &(String, bool)) -> ta
 
 /// Puts the icon there and keeps it right. Without one, starting Honryuu again brings the window back.
 pub fn start(app: &AppHandle) -> tauri::Result<()> {
-    let slow = CheckMenuItem::with_id(app, "slow", "Slower speed", true, false, None::<&str>)?;
+    let slow = CheckMenuItem::with_id(app, "slow", "Slower speed", !crate::gate::shut(), false, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
@@ -207,6 +212,11 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
                 let v = lock(&state.view);
                 (says(&v), v.light.slow)
             };
+            let enabled = !crate::gate::shut();
+            if slow.is_enabled().is_ok_and(|on| on != enabled) {
+                let _ = slow.set_enabled(enabled);
+            }
+            let is_slow = enabled && is_slow;
             // A click ticks it by itself, also when nothing changed.
             if slow.is_checked().is_ok_and(|c| c != is_slow) {
                 let _ = slow.set_checked(is_slow);

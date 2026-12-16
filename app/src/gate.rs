@@ -17,7 +17,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use tauri::{AppHandle, Manager};
 
 /// What the page may ask for while it's locked. None of these say anything about the torrents.
-const OPEN: [&str; 7] = ["gate_shut", "gate_enter", "show", "backdrop", "heard", "close_how", "page_problem"];
+const OPEN: [&str; 6] = ["gate_shut", "gate_enter", "show", "backdrop", "heard", "page_problem"];
 /// Where the hash is kept, beside the settings.
 const FILE: &str = "window password";
 pub const WRONG: &str = "That's not it.";
@@ -42,7 +42,7 @@ fn now() -> i64 {
 /// When Honryuu starts: locked if there's a password. One that can't be read locks too.
 pub fn start(home: &Path) {
     let _ = HOME.set(home.to_path_buf());
-    HAS.store(file().is_some_and(|f| f.exists()), Ordering::SeqCst);
+    HAS.store(file().is_none_or(|f| f.try_exists().unwrap_or(true)), Ordering::SeqCst);
     INSIDE.store(false, Ordering::SeqCst);
 }
 
@@ -178,7 +178,7 @@ mod tests {
         // Honryuu starts again.
         start(&home);
         assert!(shut());
-        for c in ["news", "details", "settings", "set", "gate_set", "opened", "add_magnet", "plugin:dialog|open", "history"] {
+        for c in ["news", "details", "settings", "set", "gate_set", "close_how", "opened", "add_magnet", "plugin:dialog|open", "history"] {
             assert!(refuses(c), "{c}");
         }
         for c in ["gate_enter", "gate_shut", "show", "plugin:window|minimize"] {

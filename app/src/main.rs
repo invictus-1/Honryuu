@@ -942,6 +942,9 @@ fn heard() {
 fn close_how(handle: AppHandle, app: State<App>, keep: bool) -> Res<()> {
     let _change = lock(&PREFERENCES);
     let mut c = app.config().ok_or("No settings yet.")?;
+    if gate::shut() {
+        return Err("Unlock Honryuu first.".into());
+    }
     c.on_close = if keep { 1 } else { 2 };
     let r = app.keep(c);
     if keep {
