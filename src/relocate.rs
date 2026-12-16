@@ -176,17 +176,18 @@ pub fn honest(j: &Job, blob: &[u8]) -> bool {
 /// magnet link whose files aren't known yet.
 pub fn own_places(torrent: &Path, folder: &Path) -> Option<Vec<PathBuf>> {
     let own = moving::files_of(&fs::read(torrent).ok()?)?;
-    let names = fs::read_to_string(torrent.with_extension("names")).unwrap_or_default();
+    let names = match fs::read_to_string(torrent.with_extension("names")) {
+        Ok(names) => names,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
     let names: Vec<&str> = names.split('\n').collect();
-    Some(
-        own.iter()
-            .enumerate()
-            .filter(|(_, f)| !f.filler && f.size > 0)
-            .map(|(n, f)| names.get(n).filter(|n| !n.is_empty()).map_or(f.path.as_str(), |n| *n))
-            .filter(|p| name_ok(p))
-            .map(|p| folder.join(p))
-            .collect(),
-    )
+    own.iter()
+        .enumerate()
+        .filter(|(_, f)| !f.filler && f.size > 0)
+        .map(|(n, f)| names.get(n).filter(|n| !n.is_empty()).map_or(f.path.as_str(), |n| *n))
+        .map(|p| name_ok(p).then(|| folder.join(p)))
+        .collect()
 }
 
 /// Other names for a new torrent whose own are taken in this folder, one for

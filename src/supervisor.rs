@@ -1634,8 +1634,21 @@ impl Supervisor {
         let top = |p: &str| p.split('\\').next().unwrap_or("").to_lowercase();
         let mine: HashSet<String> = files.iter().map(|f| low(&folder.join(&f.path))).collect();
         let tops: HashSet<String> = files.iter().map(|f| top(&f.path)).collect();
-        // Reading every .torrent would take long: first by the name of the folder or the file.
-        let maybe = |t: &TorrentInfo| tops.contains(&t.own.to_lowercase()) || fs::read_to_string(t.file.with_extension("names")).is_ok_and(|n| n.lines().any(|l| tops.contains(&top(l))));
+        // Relative top names are comparable only for identical roots. A second
+        // download rooted one level further in can share the same absolute path.
+        let root = low(folder);
+        let maybe = |t: &TorrentInfo| {
+            let other = low(&t.prefs.folder);
+            let overlap = Path::new(&root).starts_with(&other) || Path::new(&other).starts_with(&root);
+            if !overlap { return false; }
+            if root != other || is_torrent(&t.file) || tops.contains(&t.own.to_lowercase()) {
+                return true;
+            }
+            match fs::read_to_string(t.file.with_extension("names")) {
+                Ok(n) => n.lines().any(|l| tops.contains(&top(l))),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            }
+        };
         let mut used = HashSet::new();
         for (_, t) in self.torrents.iter().filter(|(i, t)| *i != id && maybe(t)) {
             let Some(places) = relocate::own_places(&t.file, &t.prefs.folder) else { return (mine, true) };
@@ -4156,6 +4169,23 @@ mod attack {
         s.cfg.download_dir = s.home.join("elsewhere");
         assert_eq!(s.to_throw_away(&a, blob), [top.join("a.txt")]);
         assert!(s.to_throw_away(&a, b"5 5 4 t\\a.txt\n3 3 4 taxes.pdf\n").is_empty());
+    }
+
+    #[test]
+    fn nested_folders_can_share_a_file() {
+        let mut s = victim();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        with_files(&mut s, &a, "one");
+        let file = with_files(&mut s, &b, "two");
+        let other = s.torrents.get_mut(&b).unwrap();
+        other.prefs.folder.push("t");
+        other.own = "a.txt".into();
+        fs::write(&file, b"d4:infod6:lengthi5e4:name5:a.txt12:piece lengthi8e6:pieces0:ee").unwrap();
+        let rows = view::parse_files(b"5 5 4 t\\a.txt\n", 0, true);
+        let (used, unsure) = s.used_by_others(&a, &s.cfg.download_dir, &rows);
+        assert!(!unsure && used.contains(&s.cfg.download_dir.join("t\\a.txt").to_string_lossy().to_lowercase()));
+        fs::create_dir(file.with_extension("names")).unwrap();
+        assert!(s.used_by_others(&a, &s.cfg.download_dir, &rows).1);
     }
 
     #[test]
