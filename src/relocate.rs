@@ -777,6 +777,9 @@ impl Plan {
                     .and_then(|mut f| { f.write_all(&sealed)?; f.sync_all() }).is_err() {
                     return false;
                 }
+            } else {
+                // Only empty folders go; remove_dir refuses anything else.
+                sweep(self.steps.iter().map(|s| &s.1), &self.folder);
             }
             return true;
         }
@@ -1071,7 +1074,7 @@ mod tests {
         fs::write(&dst, "aaaaa").unwrap();
         let id = |p: &Path| identity(fs::File::open(p).unwrap().as_raw_handle()).unwrap();
         let receipt = format!("{}\t{}\t{}\t{}", id(&src), id(&dst), src.display(), dst.display());
-        fs::rename(&dst, dir.join("old")).unwrap();
+        fs::rename(&dst, dir.join("set aside")).unwrap();
         fs::write(&dst, "aaaaa").unwrap();
         assert!(clear_verified(&receipt).is_none());
         assert_eq!(fs::read(&dst).unwrap(), b"aaaaa");
