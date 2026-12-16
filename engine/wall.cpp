@@ -24,6 +24,8 @@
 #include <libtorrent/write_resume_data.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +47,8 @@ struct hr_session {
 	// A handle stays a good key after its torrent is gone.
 	std::map<lt::torrent_handle, std::string> ids;
 	// Peer exchange: people a torrent's others know about. libtorrent never uses it for private torrents.
+	std::set<lt::torrent_handle> magnets;
+	std::map<lt::torrent_handle, std::chrono::steady_clock::time_point> pending_layers;
 	bool pex = true;
 	explicit hr_session(lt::session_params&& p) : ses(std::move(p)) {}
 };
@@ -314,7 +318,38 @@ void handle_alert(hr_session* s, lt::alert* a, hr_event_fn fn, void* ctx)
 		if (sr->params.ti) {
 			// Only there when asked for: a magnet link turns into a .torrent.
 			try {
-				std::vector<char> t = lt::write_torrent_file_buf(sr->params, lt::write_flags::allow_missing_piece_layer);
+				bool const strict = s->magnets.count(sr->handle) != 0
+					&& sr->params.ti->v2() && !sr->params.ti->v1();
+				auto const later = [&] {
+					s->pending_layers[sr->handle] = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+				};
+				std::vector<char> t;
+				try {
+					t = lt::write_torrent_file_buf(sr->params,
+						strict ? lt::write_torrent_flags_t{} : lt::write_flags::allow_missing_piece_layer);
+				}
+				catch (lt::system_error const& e) {
+					if (!strict || (e.code() != lt::errors::torrent_missing_piece_layer
+						&& e.code() != lt::errors::torrent_invalid_piece_layer)) throw;
+					later();
+					return;
+				}
+				// Even a full-length sparse layer can still contain holes. Check
+				// the roots with the same reader that will reopen it on restart.
+				if (strict) {
+					lt::error_code ec;
+					auto parsed = lt::load_torrent_buffer(
+						{t.data(), static_cast<std::ptrdiff_t>(t.size())}, ec, limits());
+					if (ec == lt::errors::torrent_missing_piece_layer || ec == lt::errors::torrent_invalid_piece_layer) {
+						later();
+						return;
+					}
+					if (ec || !parsed.ti || parsed.ti->info_hashes() != sr->params.ti->info_hashes()) {
+						emit(fn, ctx, "resume_fail", id(sr->handle) + " invalid metadata");
+						return;
+					}
+				}
+				s->pending_layers.erase(sr->handle);
 				emit(fn, ctx, "torrent_file", id(sr->handle), &t);
 			}
 			catch (std::exception const& ex) { emit(fn, ctx, "resume_fail", id(sr->handle) + " " + ex.what()); }
@@ -348,6 +383,8 @@ void handle_alert(hr_session* s, lt::alert* a, hr_event_fn fn, void* ctx)
 	}
 	else if (auto* rm = lt::alert_cast<lt::torrent_removed_alert>(a)) {
 		emit(fn, ctx, "removed", id(rm->handle));
+		s->pending_layers.erase(rm->handle);
+		s->magnets.erase(rm->handle);
 		s->ids.erase(rm->handle);
 	}
 	else if (auto* tr = lt::alert_cast<lt::tracker_reply_alert>(a)) {
@@ -536,6 +573,7 @@ int hr_add_magnet(hr_session* s, const char* uri, const char* save_path, unsigne
 		lt::torrent_handle h = s->ses.add_torrent(std::move(p), ec);
 		if (ec) { set_err(err, errlen, ec.message()); return -1; }
 		remember(s, h, id_out);
+		s->magnets.insert(h);
 		return 0;
 	}
 	catch (std::exception const& ex) { set_err(err, errlen, ex.what()); }
@@ -669,6 +707,16 @@ void hr_report(hr_session* s)
 		s->ses.post_torrent_updates({});
 		s->ses.post_dht_stats();
 		s->ses.post_session_stats();
+		// At most one retry per report. Pick the oldest so a big batch
+		// doesn't keep the last magnet waiting forever.
+		auto& pending = s->pending_layers;
+		auto const next = std::min_element(pending.begin(), pending.end(),
+			[](auto const& a, auto const& b) { return a.second < b.second; });
+		if (next != pending.end() && next->second <= std::chrono::steady_clock::now()) {
+			auto const h = next->first;
+			pending.erase(next);
+			if (h.is_valid()) h.save_resume_data(lt::torrent_handle::save_info_dict);
+		}
 	}
 	catch (...) {}
 }
