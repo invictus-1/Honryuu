@@ -55,13 +55,21 @@ async function showStats(again) {
   let s, hist;
   try { [s, hist] = await Promise.all([invoke("stats"), invoke("history")]); } catch (e) { bad(e); return; }
   if (place !== "stats") return;
-  const key = JSON.stringify([range, s, hist.length, new Date().getHours()]);
-  if (again && key === statsKey) return;
-  statsKey = key;
-  const box = $("paper"), at = box.scrollTop, hours = s.traffic.map(([h, v, t]) => [h * HOUR, v, t]);
-  const now = new Date(), first = hours.length ? new Date(hours[0][0]) : null;
+  const now = new Date(), hours = s.traffic.map(([h, v, t]) => [h * HOUR, v, t]);
   const sum = (from, to) => hours.reduce((a, [h, , t]) => h >= from && h < to ? plus(a, t) : a, zeros());
   const since = { hour: Math.floor(now / HOUR) * HOUR, today: +day0(now), week: +spans("week")[0][0], month: +spans("month")[0][0], year: +spans("year")[0][0], all: 0 };
+  // Single torrents, for the chosen tile. All time: their whole totals from the history.
+  let tops;
+  if (range === "all") {
+    const best = i => hist.filter(x => x[i] > 0).sort((a, b) => b[i] - a[i]).slice(0, 5).map(x => [x[1], x[i]]);
+    tops = { on: true, all: true, down: best(3), up: best(4) };
+  } else {
+    try { tops = await invoke("stats_top", { from: Math.ceil(since[range] / HOUR), to: Math.floor(now / HOUR) + 1 }); } catch (e) { bad(e); return; }
+    if (place !== "stats") return;
+  }
+  const key = JSON.stringify([range, s, hist.length, now.getHours(), tops]);
+  if (again && key === statsKey) return;
+  statsKey = key;
   // What the app they came from had counted. No hour is known for it.
   const [d0, u0] = s.before || [0, 0], moved = d0 + u0 > 0;
   const amounts = (d, u) => [h("span.amount.d", {}, h("i.key.d"), bytes(d)), h("span.amount.u", {}, h("i.key.u"), bytes(u))];
@@ -69,6 +77,8 @@ async function showStats(again) {
     role: "radio", "aria-checked": String(range === id), onclick: () => { range = id; localStorage.setItem("range", id); showStats(); },
   }, h("b", {}, name), amounts(...total(sum(since[id], Infinity)).map((n, i) => n + (id === "all" ? [d0, u0][i] : 0))))));
 
+  const box = $("paper"), at = box.scrollTop;
+  const first = hours.length ? new Date(hours[0][0]) : null;
   const cols = spans(range, first), from = +cols[0][0], end = +cols.at(-1)[1];
   const per = cols.map(([a, b]) => total(sum(+a, +b))), all = sum(from, end), [down, up] = total(all).map((n, i) => n + (range === "all" ? [d0, u0][i] : 0));
   const byVpn = s.vpns.map((name, i) => [name, hours.reduce((a, [h, v, t]) => v === i && h >= from && h < end ? plus(a, t) : a, zeros())]).map(([n, t]) => [n, null, ...total(t)]);
@@ -94,7 +104,16 @@ async function showStats(again) {
   const facts = h("div.facts", {}, fact(down ? `${Math.round(up / down * 100)}%` : "–", "given back"), fact(done.toLocaleString(), done === 1 ? "torrent finished" : "torrents finished"), fact(bytes(all[8]), earlier ? "were files you got, since the move" : "of it were files you got"),
     best && best[1] > 0 && fact(bytes(best[1]), `on the busiest day, ${new Date(best[0]).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}`));
 
-  box.replaceChildren(h("h2", {}, "Statistics"), tiles, chart(RANGES.find(r => r[0] === range)[2], cols, per, !again), earlier || "", facts, h("div.splits", {}, split("By connection", kinds), split("By VPN", byVpn)),
+  // Which torrents, for the chosen tile.
+  const WHEN = { hour: "this hour", today: "today", week: "in the last 7 days", month: "in the last 30 days", year: "in the last 12 months", all: "of all time" };
+  const top = (title, list, kind) => h("section.split.top", {}, h("h3", {}, title),
+    list.map(([name, n]) => h("div.part", { title: `${name || "No name yet"}: ${bytes(n)} ${kind === "d" ? "down" : "up"}` },
+      h("div.line1", {}, h("b", {}, name || "No name yet"), h("span", {}, bytes(n))),
+      h("div.track", {}, h("i." + kind, { style: `width:${n / list[0][1] * 100}%` })))),
+    !list.length && h("p.hint", {}, tops.on ? "Nothing yet." : "Single torrents aren't counted while the history is off in Settings."));
+  const tops2 = h("div.splits", {}, top(`Most downloaded ${WHEN[range]}`, tops.down, "d"), top(`Most uploaded ${WHEN[range]}`, tops.up, "u"));
+
+  box.replaceChildren(h("h2", {}, "Statistics"), tiles, chart(RANGES.find(r => r[0] === range)[2], cols, per, !again), earlier || "", facts, tops2, h("div.splits", {}, split("By connection", kinds), split("By VPN", byVpn)),
     h("footer.small", {}, h("span", {}, "Counted on this PC, kept encrypted, sent to nobody."), h("button.link", { onclick: askForgetStats }, "Start counting from zero")));
   box.scrollTop = at;
 }

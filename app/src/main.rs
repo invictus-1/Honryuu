@@ -935,6 +935,17 @@ fn stats(app: State<App>) -> Value {
     json!({ "vpns": b.vpns, "traffic": t, "before": b.before })
 }
 
+/// The five torrents that moved the most from hour `from` to before hour `to`:
+/// [name, bytes] each, down and up. `on`: the history is on (without it none are counted).
+#[tauri::command(async)]
+fn stats_top(app: State<App>, from: u64, to: u64) -> Value {
+    let on = app.config().is_some_and(|c| c.history);
+    let b = lock(&app.book);
+    let named = |v: Vec<(String, u64)>| v.into_iter().map(|(id, n)| json!([b.history.get(&id).map_or("", |e| e.name.as_str()), n])).collect::<Vec<_>>();
+    let [down, up] = b.tops(from, to, 5);
+    json!({ "on": on, "down": named(down), "up": named(up) })
+}
+
 #[tauri::command(async)]
 fn history(app: State<App>) -> Vec<Value> {
     let b = lock(&app.book);
@@ -1261,7 +1272,7 @@ fn main() {
             move_there,
             #[cfg(feature = "testing")]
             watching::watch_there,
-            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
+            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, stats_top, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end,
             gate::gate_shut, gate::gate_enter, gate::gate_close, gate::gate_set, firewall_forget, update::update_check, update::update_install, leak::leak_check,
             make::make_pick, make::make_torrent, make::make_stop, block_pick, block_remove, feeds::feeds_state, feeds::feeds_do,

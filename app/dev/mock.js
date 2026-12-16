@@ -94,7 +94,12 @@
     pick_torrents: () => ask.has("many") ? [0, 1, 2].map(i => ({ token: i, id: "n" + i, name: names[i], size: 5e8, files: files(i + 1), there: false })) : [{ token: 1, id: "new", name: "Some Series, Season 1", size: 2e9, files: files(24), there: false }],
     add: () => { all.unshift(Object.assign(row(0), { 0: String(Math.random()), 1: "Some Series, Season 1", 4: 0, 10: 0, 14: 1765600000 })); }, add_magnet: ({ link }) => { if (link.length < 30) throw "That magnet link doesn't work."; },
     label: ({ ids, label, on }) => { for (const r of all) if (ids.includes(r[0])) { r[18] = r[18].filter(l => l !== label); if (on) r[18] = [...r[18], label].sort(); } rev = 0; },
-    stats: () => ({ vpns: ["ProtonVPN", "Work VPN"], traffic, before: ask.has("before") ? [38.4e12, 171.25e12, 1] : [0, 0, 0] }), history: () => past, add_again: ({ id }) => { past.find(p => p[0] === id)[7] = 0; },
+    stats: () => ({ vpns: ["ProtonVPN", "Work VPN"], traffic, before: ask.has("before") ? [38.4e12, 171.25e12, 1] : [0, 0, 0] }), history: () => past, stats_top: ({ from, to }) => {
+      // Made up, but steady: each torrent of the history gets a share of every hour.
+      const live = traffic.length ? past : [], hours = Math.max(1, Math.min(to - from, 24 * 400));
+      const pick = (i, k) => live.map((p, j) => [p[1], Math.round(((j * 7919 + k) % 97 + 3) * 4.1e7 * Math.sqrt(hours))]).filter((_, j) => (j + k + i) % 3).sort((a, b) => b[1] - a[1]).slice(0, 5);
+      return { on: !ask.has("nohistory"), down: ask.has("nohistory") ? [] : pick(0, 11), up: ask.has("nohistory") ? [] : pick(1, 53) };
+    }, add_again: ({ id }) => { past.find(p => p[0] === id)[7] = 0; },
     forget_history: ({ ids }) => { past = past.filter(p => ids.length ? !ids.includes(p[0]) : p[7] === 0); }, forget_stats: () => { traffic.length = 0; },
     files_to_choose: ({ id }) => { const r = all.find(r => r[0] === id); return { choose: id, id, name: r[1], size: r[11], private: false, later: false, files: files(id.endsWith("0") ? 24 : 3) }; },
     chosen: ({ id, paused }) => { const r = all.find(r => r[0] === id); r[2] = paused ? "paused" : "downloading"; rev = 0; },

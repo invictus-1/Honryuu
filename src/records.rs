@@ -2,7 +2,7 @@
 //! One file, encrypted as a whole (see crypto.rs). Numbers and names come from
 //! the boxed worker, so nothing in here trusts them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,8 @@ const HOURS_KEPT: u64 = 100 * 24;
 /// More than any home connection does in a second (80 Gbit/s).
 const FASTEST: u64 = 10_000_000_000;
 const MOST_ENTRIES: usize = 200_000;
+/// Hours (or folded days) of single torrents kept at most; the oldest go first.
+const MOST_TORRENT_HOURS: usize = 300_000;
 
 pub type Book = Arc<Mutex<Records>>;
 
@@ -49,6 +51,13 @@ pub struct Records {
     pub traffic: BTreeMap<(u64, u16), Traffic>,
     pub vpns: Vec<String>,
     pub history: BTreeMap<String, Entry>,
+    /// (hour since 1970, torrent) -> [down, up]: what each torrent moved, for
+    /// "most downloaded / uploaded" in a time range. Folded to days like `traffic`.
+    pub torrents: BTreeMap<(u64, String), [u64; 2]>,
+    /// Not kept: when each torrent's counters were last seen in this run. The
+    /// first look only sets the start, so totals brought from another app, or
+    /// counted before a restart, never land in one hour.
+    seen: HashMap<String, u64>,
     /// Down, up and since when we know it: what the app they came from had
     /// counted in all. Only a sum, so it isn't in any hour.
     pub before: [u64; 3],
@@ -63,7 +72,7 @@ pub fn now() -> u64 {
 
 impl Records {
     pub fn open(home: &Path) -> Records {
-        let mut r = Records { home: home.into(), key: None, traffic: BTreeMap::new(), vpns: vec![], history: BTreeMap::new(), before: [0; 3], changed: false, problem: None };
+        let mut r = Records { home: home.into(), key: None, traffic: BTreeMap::new(), vpns: vec![], history: BTreeMap::new(), torrents: BTreeMap::new(), seen: HashMap::new(), before: [0; 3], changed: false, problem: None };
         let (key_file, file) = (r.key_file(), r.file());
         let locked = fs::read(&key_file).ok();
         r.key = locked.as_deref().and_then(Key::unlock);
@@ -154,7 +163,14 @@ impl Records {
         if self.history.len() >= MOST_ENTRIES && !self.history.contains_key(id) {
             return;
         }
+        let new = !self.history.contains_key(id);
         let e = self.history.entry(id.to_string()).or_default();
+        // Just added (not brought from another app, not one that was there
+        // while the history was off): all it has moved is from now, so the
+        // first look counts too.
+        if (new || e.removed > 0) && had == (0, 0) && now().saturating_sub(added) < 600 {
+            self.seen.entry(id.to_string()).or_insert_with(now);
+        }
         if e.removed > 0 {
             // Back again: it counts from zero, we go on from before.
             (e.down_before, e.up_before) = (e.down.saturating_sub(had.0), e.up.saturating_sub(had.1));
@@ -201,7 +217,46 @@ impl Records {
         if finished > 0 {
             e.finished = finished;
         }
+        let moved = [e.down - before.1, e.up - before.2];
         self.changed |= before != (e.size, e.down, e.up, e.finished);
+        let t = now();
+        if let Some(last) = self.seen.insert(id.to_string(), t) {
+            // A lying worker can't make one torrent faster than any line.
+            let most = FASTEST.saturating_mul(t.saturating_sub(last).clamp(1, 3600));
+            let moved = moved.map(|x| x.min(most));
+            if moved != [0, 0] {
+                self.count_torrent(t / 3600, id, moved);
+            }
+        }
+    }
+
+    fn count_torrent(&mut self, hour: u64, id: &str, moved: [u64; 2]) {
+        let key = (hour, id.to_string());
+        if self.torrents.len() >= MOST_TORRENT_HOURS && !self.torrents.contains_key(&key) {
+            let Some(oldest) = self.torrents.keys().next().cloned() else { return };
+            self.torrents.remove(&oldest);
+        }
+        let b = self.torrents.entry(key).or_default();
+        b[0] = b[0].saturating_add(moved[0]);
+        b[1] = b[1].saturating_add(moved[1]);
+        self.changed = true;
+    }
+
+    /// The torrents that moved the most from hour `from` to before hour `to`:
+    /// (id, down) and (id, up), largest first, at most `n` each.
+    pub fn tops(&self, from: u64, to: u64, n: usize) -> [Vec<(String, u64)>; 2] {
+        let mut sum: HashMap<&str, [u64; 2]> = HashMap::new();
+        for ((_, id), m) in self.torrents.range((from, String::new())..(to, String::new())) {
+            let s = sum.entry(id).or_default();
+            s[0] = s[0].saturating_add(m[0]);
+            s[1] = s[1].saturating_add(m[1]);
+        }
+        [0, 1].map(|i| {
+            let mut v: Vec<(String, u64)> = sum.iter().filter(|(_, m)| m[i] > 0).map(|(id, m)| (id.to_string(), m[i])).collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            v.truncate(n);
+            v
+        })
     }
 
     /// It was in the list once, and isn't now.
@@ -219,17 +274,22 @@ impl Records {
     pub fn forget(&mut self, ids: &[String]) {
         for id in ids {
             self.changed |= self.history.remove(id).is_some();
+            self.seen.remove(id);
         }
+        self.torrents.retain(|(_, id), _| !ids.contains(id));
     }
 
     /// Everything that isn't in the list any more.
     pub fn forget_history(&mut self) {
         self.history.retain(|_, e| e.removed == 0);
+        let h = &self.history;
+        self.torrents.retain(|(_, id), _| h.contains_key(id));
         self.changed = true;
     }
 
     pub fn forget_traffic(&mut self) {
         self.traffic.clear();
+        self.torrents.clear();
         self.vpns.clear();
         self.before = [0; 3];
         self.changed = true;
@@ -247,6 +307,13 @@ impl Records {
             for (to, from) in b.iter_mut().zip(t) {
                 *to = to.saturating_add(from);
             }
+        }
+        let old: Vec<_> = self.torrents.range(..(edge, String::new())).filter(|((h, _), _)| h % 24 != 12).map(|(k, v)| (k.clone(), *v)).collect();
+        for ((h, id), m) in old {
+            self.torrents.remove(&(h, id.clone()));
+            let b = self.torrents.entry((h - h % 24 + 12, id)).or_default();
+            b[0] = b[0].saturating_add(m[0]);
+            b[1] = b[1].saturating_add(m[1]);
         }
     }
 
@@ -284,6 +351,9 @@ impl Records {
             }
             s.push('\n');
         }
+        for ((h, id), m) in &self.torrents {
+            let _ = writeln!(s, "p\t{h}\t{}\t{}\t{id}", m[0], m[1]);
+        }
         if self.before != [0; 3] {
             let _ = writeln!(s, "b\t{}\t{}\t{}", self.before[0], self.before[1], self.before[2]);
         }
@@ -307,6 +377,9 @@ impl Records {
                     self.traffic.insert((n(1), n(2) as u16), std::array::from_fn(|i| n(3 + i)));
                 }
                 "b" if f.len() == 4 => self.before = [n(1), n(2), n(3)],
+                "p" if f.len() == 5 && !f[4].is_empty() && self.torrents.len() < MOST_TORRENT_HOURS => {
+                    self.torrents.insert((n(1), f[4].into()), [n(2), n(3)]);
+                }
                 "h" if f.len() == 13 => {
                     self.history.insert(
                         f[1].into(),
@@ -448,6 +521,43 @@ mod tests {
         r.fold(5000);
         r.fold(5000);
         assert_eq!(r.traffic.iter().map(|((h, _), t)| (*h, t[0])).collect::<Vec<_>>(), [(12, 24), (36, 24), (5000, 3)]);
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn each_torrent_counts_by_the_hour() {
+        let d = home("tops");
+        let mut r = Records::open(&d);
+        let h = now() / 3600;
+        // Just added: its first look counts.
+        r.here("new", now(), "New", (0, 0));
+        r.progress("new", 100, 50, 7, 0);
+        // There before (or while the history was off): only what comes after the first look.
+        r.here("old", 1, "Old", (0, 0));
+        r.progress("old", 100, 1000, 0, 0);
+        r.progress("old", 100, 1500, 30, 0);
+        // Brought from another app: its old totals never land in an hour.
+        r.here("moved", now(), "Moved", (9000, 9000));
+        r.progress("moved", 100, 9000, 9000, 0);
+        r.progress("moved", 100, 9010, 9000, 0);
+        assert_eq!(r.tops(h, h + 1, 5), [vec![("old".into(), 500), ("new".into(), 50), ("moved".into(), 10)], vec![("old".into(), 30), ("new".into(), 7)]]);
+        assert_eq!(r.tops(h, h + 1, 1)[0], [("old".to_string(), 500)]);
+        assert!(r.tops(h + 1, h + 2, 5).iter().all(Vec::is_empty));
+        // A lying worker is capped.
+        r.progress("new", 100, i64::MAX, 7, 0);
+        assert!(r.tops(h, h + 1, 1)[0][0].1 <= FASTEST * 3600);
+        // Kept, folded like the rest, and forgotten with the torrent or the statistics.
+        assert!(r.save());
+        let mut r = Records::open(&d);
+        assert_eq!(r.tops(h, h + 1, 5)[1], [("old".into(), 30), ("new".into(), 7)]);
+        let day = (h - HOURS_KEPT - 72) - (h - HOURS_KEPT - 72) % 24;
+        r.torrents.insert((day + 1, "old".into()), [1, 2]);
+        r.torrents.insert((day + 20, "old".into()), [1, 2]);
+        r.fold(h);
+        assert_eq!(r.torrents.range(..(h - HOURS_KEPT, String::new())).map(|(_, m)| *m).collect::<Vec<_>>(), [[2, 4]]);
+        r.forget(&["old".into()]);
+        assert!(r.torrents.keys().all(|(_, id)| id != "old"));
+        r.forget_traffic();
+        assert!(r.torrents.is_empty() && r.save() && Records::open(&d).torrents.is_empty());
         fs::remove_dir_all(d).unwrap();
     }
 }
