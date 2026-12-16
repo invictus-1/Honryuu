@@ -221,6 +221,12 @@ vec3 world(vec2 u,float a){
   float fuji=H+.50-.30*pow(mx/.62,.72)-.012*noise(vec2(u.x*26.,3.));
   float snow=smoothstep(.0,.03,y-(H+.315+.050*noise(vec2(u.x*23.,8.))+.02*sin(u.x*41.)));
   c=mix(c,mix(mix(vec3(.80,.80,.88),vec3(.55,.62,.79),smoothstep(H,H+.25,y)),vec3(.99,.98,1.),snow),smoothstep(.004,-.004,y-fuji)*step(H,fuji)*.96);
+  // Morning light catches the radial cuts in the snow on Fuji.
+  float flank=(u.x-a*.47)/max(.08,H+.55-y);
+  float ravine=noise(vec2(flank*22.+sin(y*48.)*.35,y*9.));
+  float onPeak=(1.-smoothstep(-.008,.003,y-fuji))*smoothstep(H+.05,H+.34,y);
+  c+=mix(vec3(-.16,-.13,-.05),vec3(.15,.105,.07),smoothstep(-1.,1.,flank))*ravine*onPeak;
+  c+=vec3(.18,.17,.13)*smoothstep(.59,.76,ravine)*onPeak*(1.-snow);
   float r1=H+.02+.15*ridge(u.x,1.3,31.);
   c=mix(c,vec3(.69,.74,.83),smoothstep(.006,-.006,y-r1)*.85);
   // blossoming trees, like clouds
@@ -228,6 +234,11 @@ vec3 world(vec2 u,float a){
   float puff=fbm(u*vec2(7.,8.)+21.),tip=fbm(u*vec2(30.,32.)+2.);
   float r3=H+.016+.03*noise(vec2(u.x*16.,5.))+side*(.22+.20*noise(vec2(u.x*6.,2.)));
   vec3 bloom=mix(vec3(.86,.50,.62),vec3(1.,.90,.93),smoothstep(.30,.62,puff*.55+tip*.45+.25*(y-H)));
+  // Tiny five-lobed blossoms at the crowns, warm white with carmine hearts.
+  vec2 bud=u*32., bc=fract(bud)-.5;
+  float petals=.26+.065*cos(5.*atan(bc.y,bc.x+.0001));
+  float flower=(1.-smoothstep(petals,petals+.09,length(bc)))*step(.53,hash(floor(bud)));
+  bloom=mix(bloom,mix(vec3(.92,.30,.48),vec3(1.,.98,.96),smoothstep(.05,.15,length(bc))),flower*.82);
   c=mix(c,bloom,smoothstep(.010,-.010,y-r3+.10*(tip-.5)));
   float mist=fbm(vec2(u.x*1.1-T*.03,y*4.+2.));
   c=mix(c,vec3(1.,.95,.94),smoothstep(.11,.0,abs(y-H-.03))*mist*.8);
