@@ -399,6 +399,22 @@ pub fn parse_from(bytes: &[u8], here: Option<&str>) -> Result<Vec<Entry>, &'stat
     Ok(out)
 }
 
+// A download page may carry a private key in the path as well as the query.
+// Only show the origin, even for records saved by earlier versions.
+pub(crate) fn display_page(s: &str) -> String {
+    let Ok(mut url) = parse_https(s) else { return String::new() };
+    url.path.clear();
+    url.text()
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_site_is_shown() {
+    assert_eq!(display_page("https://EXAMPLE.org:8443/private/key?id=5"), "https://example.org:8443");
+    assert_eq!(display_page("https://example.org/download.torrent?key=sample"), "https://example.org");
+    assert_eq!(display_page("file:///private"), "");
+}
+
 fn finish(it: Item, here: Option<&str>) -> Option<Entry> {
     let mut link = String::new();
     for (l, typed) in &it.links {

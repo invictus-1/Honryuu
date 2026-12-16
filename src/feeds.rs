@@ -862,7 +862,7 @@ impl Feeds {
 
     pub fn board(&self, ready: bool, vpn: &'static str) -> Board {
         let host = |id: u32| self.conf.feeds.iter().find(|f| f.id == id).map(|f| host_of(&f.url)).unwrap_or_else(|| "a feed that was removed".into());
-        let row = |e: &Entry| EntryRow { title: e.title.clone(), size: e.size, date: e.date, kind: e.kind(), page: e.page.clone() };
+        let row = |e: &Entry| EntryRow { title: e.title.clone(), size: e.size, date: e.date, kind: e.kind(), page: feedxml::display_page(&e.page) };
         Board {
             rev: self.rev,
             ready,
