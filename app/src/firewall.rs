@@ -159,6 +159,16 @@ mod tests {
         assert_eq!(judge(Some(&other), true), Lock::Changed);
     }
 
+    /// Only on a test machine (the sandbox): says what Settings would say about the lock now, for the
+    /// home in HONRYUU_FW_HOME (so "seen whole before" is kept between runs).
+    #[test]
+    #[ignore]
+    fn says_what_windows_has_now() {
+        let Ok(home) = std::env::var("HONRYUU_FW_HOME") else { return };
+        std::fs::create_dir_all(&home).unwrap();
+        println!("LOCK {}", look(Path::new(&home)).word());
+    }
+
     #[test]
     fn looking_changes_nothing() {
         // Whatever this PC has: looking twice gives the same, and never an error.
