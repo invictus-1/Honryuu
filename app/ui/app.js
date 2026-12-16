@@ -1179,7 +1179,7 @@ function opening(o) {
 /** Started by Windows, and what to do if Windows was told not to. */
 function starting(s) {
   const b = h("button.switch", { role: "switch", "aria-label": "Start with Windows" });
-  const all = h("div", {}, set("Start with Windows", "Quietly, as the small icon next to the clock. It waits until your VPN is on.", b),
+  const all = h("div", {}, set("Start with Windows", "The window opens as you left it, even if it was minimized.", b),
     set("", "Honryuu is switched off in Windows' own list, so it doesn't start. Only you can switch it on there.", h("button.plain", { onclick: () => invoke("startup_choose").catch(bad) }, "Open the list")));
   const draw = () => { b.setAttribute("aria-checked", s.on); all.lastChild.hidden = !s.blocked; };
   const look = async () => { try { s = await invoke("startup_state"); draw(); } catch (e) { bad(e); } };

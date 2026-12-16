@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, Manager, Wry};
 use super::{lock, App};
 
 const ID: &str = "clock";
-/// The window is closed, or was never opened: started with Windows.
+/// The window was sent to the tray.
 static AWAY: AtomicBool = AtomicBool::new(false);
 /// The page was asked what closing means, and hasn't said yet that it heard.
 static UNHEARD: AtomicBool = AtomicBool::new(false);
@@ -35,6 +35,7 @@ fn draws(app: &AppHandle, on: bool) {
 }
 
 pub fn go_away(app: &AppHandle) {
+    crate::save_frame(&app.state::<App>());
     AWAY.store(true, Ordering::SeqCst);
     crate::gate::lock(app);
     if let Some(w) = app.get_webview_window("main") {
@@ -59,6 +60,7 @@ pub fn quit(app: &AppHandle) {
     if app.state::<App>().closing.swap(true, Ordering::SeqCst) {
         return;
     }
+    crate::save_frame(&app.state::<App>());
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }

@@ -378,13 +378,129 @@ fn boot(app: State<App>) -> Value {
     json!({ "water": first, "ready": app.config().is_some(), "version": env!("CARGO_PKG_VERSION"), "problem": lock(&app.book).problem.take(), "crashed": app.crashed.swap(false, Ordering::Relaxed) })
 }
 
+type Bounds = (i32, i32, u32, u32);
+#[derive(Default, Clone, Deserialize, serde::Serialize)]
+#[serde(default)]
+struct Frame {
+    normal: Option<Bounds>,
+    screen: Option<String>,
+    maximized: bool,
+    minimized: bool,
+}
+
+static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
+static FIRST_SHOW: AtomicBool = AtomicBool::new(true);
+
+fn area(m: &tauri::Monitor) -> Bounds {
+    let work = m.work_area();
+    (work.position.x, work.position.y, work.size.width, work.size.height)
+}
+
+fn fits((x, y, w, h): Bounds, (a, b, width, height): Bounds) -> bool {
+    w > 0 && h > 0 && x >= a && y >= b && i64::from(x) + i64::from(w) <= i64::from(a) + i64::from(width)
+        && i64::from(y) + i64::from(h) <= i64::from(b) + i64::from(height)
+}
+
+fn fit(old: Bounds, work: Bounds, scale: f64, keep: bool) -> Bounds {
+    let (x, y, w, h) = old;
+    let (a, b, width, height) = work;
+    let w = w.max((820. * scale).ceil() as u32).min(width);
+    let h = h.max((520. * scale).ceil() as u32).min(height);
+    if keep && fits((x, y, w, h), work) { return (x, y, w, h); }
+    (a.saturating_add(((width - w) / 2) as i32), b.saturating_add(((height - h) / 2) as i32), w, h)
+}
+
+fn restore_frame(w: &tauri::WebviewWindow, app: &App) {
+    let mut last = fs_frame(&app.home).unwrap_or_else(|| {
+        let mut last = Frame::default();
+        if !app.separate {
+            // Older copies used the window-state plugin. Never read its state for a test copy.
+            if let Ok(dir) = w.app_handle().path().app_config_dir() {
+                if let Ok(data) = std::fs::read(dir.join(".window-state.json")) {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&data) {
+                        let main = &value["main"];
+                        last.maximized = main["maximized"].as_bool().unwrap_or(false);
+                        let (x, y) = if last.maximized { ("prev_x", "prev_y") } else { ("x", "y") };
+                        last.normal = serde_json::from_value(json!([main[x], main[y], main["width"], main["height"]])).ok();
+                    }
+                }
+            }
+        }
+        last
+    });
+    let old = last.normal.unwrap_or((0, 0, 1240, 800));
+    let saved = w.available_monitors().unwrap_or_default().into_iter().find(|m| {
+        last.normal.is_some() && last.screen.as_ref().is_none_or(|s| m.name() == Some(s)) && fits(old, area(m))
+    });
+    let keep = saved.is_some();
+    if let Some(m) = saved.or_else(|| w.primary_monitor().ok().flatten()) {
+        let scale = m.scale_factor();
+        let first = (0, 0, (1240. * scale) as u32, (800. * scale) as u32);
+        let b = fit(last.normal.unwrap_or(first), area(&m), scale, keep);
+        let _ = w.set_position(tauri::PhysicalPosition::new(b.0, b.1));
+        let _ = w.set_size(tauri::PhysicalSize::new(b.2, b.3));
+        last.normal = Some(b);
+        last.screen = m.name().cloned();
+    }
+    if last.maximized { let _ = w.maximize(); }
+    *lock(&FRAME) = Some(last);
+}
+
+fn fs_frame(home: &Path) -> Option<Frame> {
+    serde_json::from_slice(&std::fs::read(home.join("window-position.json")).ok()?).ok()
+}
+
+fn remember_frame(w: &tauri::Window) {
+    if !w.is_visible().unwrap_or(false) { return; }
+    let Some(mut last) = lock(&FRAME).clone() else { return };
+    last.minimized = w.is_minimized().unwrap_or(last.minimized);
+    if !last.minimized {
+        last.maximized = w.is_maximized().unwrap_or(last.maximized);
+        if !last.maximized {
+            if let (Ok(p), Ok(s)) = (w.outer_position(), w.inner_size()) {
+                if s.width > 0 && s.height > 0 {
+                    last.normal = Some((p.x, p.y, s.width, s.height));
+                    last.screen = w.current_monitor().ok().flatten().and_then(|m| m.name().cloned());
+                }
+            }
+        }
+    }
+    *lock(&FRAME) = Some(last);
+}
+
+fn save_frame(app: &App) {
+    if let Some(last) = lock(&FRAME).clone() {
+        if let Ok(bytes) = serde_json::to_vec(&last) {
+            if !store::write_whole(&app.home.join("window-position.json"), &bytes) {
+                note(Problem::SettingsSave, Detail::None);
+            }
+        }
+    }
+}
+
+#[test]
+fn restore_to_a_work_area() {
+    let work = (0, 40, 1920, 1040);
+    assert_eq!(fit((-1800, 60, 900, 600), work, 2., false), (140, 40, 1640, 1040));
+    assert_eq!(fit((20, 60, 860, 540), work, 1., true), (20, 60, 860, 540));
+    assert!(!fits((i32::MAX, 0, u32::MAX, 2), work));
+    let f: Frame = serde_json::from_str(r#"{"maximized":true}"#).unwrap();
+    assert!(!f.minimized && f.maximized);
+}
+
 #[tauri::command]
 fn show(window: tauri::WebviewWindow) {
     if tray::is_away() {
         return;
     }
+    let minimize = FIRST_SHOW.swap(false, Ordering::SeqCst)
+        && lock(&FRAME).as_ref().is_some_and(|f| f.minimized);
     let _ = window.show();
-    let _ = window.set_focus();
+    if minimize {
+        let _ = window.minimize();
+    } else {
+        let _ = window.set_focus();
+    }
 }
 
 /// The colour of the theme, seen for a moment while the window is resized.
@@ -1089,6 +1205,7 @@ fn leave() {
     problems::finish();
     if let Some(app) = WINDOW.get().and_then(|w| w.try_state::<App>()) {
         app.closing.store(true, Ordering::SeqCst); // nothing starts any more
+        save_frame(&app);
         app.stop(Duration::from_millis(2500), true);
     }
     problems::finish();
@@ -1097,7 +1214,7 @@ fn leave() {
 fn main() {
     // `args()` would give up on a file name that isn't proper Unicode.
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    let opens::Start { home: own_home, quiet, quit, .. } = opened_with(&args);
+    let opens::Start { home: own_home, quit, .. } = opened_with(&args);
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
     let _ = std::fs::create_dir_all(&home);
@@ -1130,7 +1247,7 @@ fn main() {
     }
     if !alone {
         builder = builder
-            .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::all() & !tauri_plugin_window_state::StateFlags::VISIBLE).build());
+            .plugin(tauri_plugin_window_state::Builder::default().skip_initial_state("main").with_state_flags(tauri_plugin_window_state::StateFlags::all() & !tauri_plugin_window_state::StateFlags::VISIBLE).build());
     }
     builder
         .invoke_handler(gated(tauri::generate_handler![
@@ -1223,11 +1340,9 @@ fn main() {
                 .build()?;
             watch_for_shutdown(&window);
             let state = app.state::<App>();
+            restore_frame(&window, &state);
             if state.config().is_some() {
                 state.start();
-                if quiet {
-                    tray::go_away(app.handle());
-                }
             }
             watch_for_drive(app.handle());
             watching::start(app.handle());
@@ -1242,7 +1357,9 @@ fn main() {
                 tray::close(window.app_handle());
             }
             // Minimized or closed, nothing has to be drawn.
+            WindowEvent::Moved(_) => remember_frame(window),
             WindowEvent::Resized(_) => {
+                remember_frame(window);
                 if let Some(w) = window.app_handle().get_webview_window(window.label()) {
                     let page: &tauri::Webview = w.as_ref();
                     let _ = if tray::is_away() || window.is_minimized().unwrap_or(false) { page.hide() } else { page.show() };
