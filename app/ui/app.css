@@ -77,8 +77,8 @@ body.first #scene::after { display: none; }
 .lamp::after { content: ""; position: absolute; inset: 0; border-radius: 50%; border: 1.5px solid var(--c); opacity: 0; }
 #light { --c: var(--amber); }
 #light[data-state="up"], #light[data-state="silent"] { --c: var(--moss); }
-#light:is([data-state="no-vpn"], [data-state="failed"], [data-state="broken"]) { --c: var(--shu); }
-#light[data-state="no-vpn"] { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--shu) 50%, transparent), 0 10px 30px #0006; }
+#light:is([data-state="no-vpn"], [data-state="vpn-replaced"], [data-state="failed"], [data-state="broken"]) { --c: var(--shu); }
+#light:is([data-state="no-vpn"], [data-state="vpn-replaced"]) { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--shu) 50%, transparent), 0 10px 30px #0006; }
 #light[data-state="up"] .lamp::after { animation: ring 3s var(--out) infinite; }
 #light:is([data-state="connecting"], [data-state="starting"], [data-state="silent"]) .lamp { animation: breathe 1.1s ease-in-out infinite alternate; }
 @keyframes ring { 0% { transform: scale(1); opacity: .8; } 70%, 100% { transform: scale(2.6); opacity: 0; } }

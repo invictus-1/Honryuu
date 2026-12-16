@@ -181,6 +181,18 @@ impl Fingerprint {
     pub fn matches(&self, a: &Adapter) -> bool {
         !self.guid.is_empty() && a.guid.eq_ignore_ascii_case(&self.guid)
     }
+
+    /// The same name, description and type, but another Windows ID: the VPN was reinstalled or
+    /// replaced. It's never used by itself. The person chooses it again in the settings.
+    pub fn looks_replaced_by(&self, a: &Adapter) -> bool {
+        !self.matches(a) && !self.friendly_name.is_empty() && a.friendly_name == self.friendly_name
+            && a.description == self.description && a.if_type == self.if_type
+    }
+}
+
+/// The chosen VPN isn't there, but a look-alike of it is on.
+pub fn replaced(fp: &Fingerprint, all: &[Adapter]) -> bool {
+    !all.iter().any(|a| fp.matches(a)) && all.iter().any(|a| a.up && fp.looks_replaced_by(a))
 }
 
 /// The adapter Windows sends the internet's traffic through now: with a VPN that takes everything,
@@ -216,6 +228,27 @@ mod tests {
         a.guid = "Other".into();
         assert!(!choice.matches(&a));
         assert!(!Fingerprint::default().matches(&Adapter::default()));
+    }
+
+    #[test]
+    fn a_reinstalled_vpn_is_noticed_but_not_used() {
+        let old = Adapter {
+            guid: "River".into(), friendly_name: "VPN".into(), description: "Tunnel".into(),
+            if_type: 53, up: true, ..Default::default()
+        };
+        let choice = Fingerprint::of(&old);
+        let new = Adapter { guid: "Other".into(), ..old.clone() };
+        assert!(choice.looks_replaced_by(&new) && !choice.matches(&new));
+        assert!(replaced(&choice, &[new.clone()]));
+        // Two alike: still only noticed, never chosen.
+        assert!(replaced(&choice, &[new.clone(), Adapter { guid: "Third".into(), ..new.clone() }]));
+        // The chosen one is back: nothing to say.
+        assert!(!replaced(&choice, &[old.clone(), new.clone()]));
+        // Off, another description or another type: not a replacement.
+        assert!(!replaced(&choice, &[Adapter { up: false, ..new.clone() }]));
+        assert!(!replaced(&choice, &[Adapter { description: "Other tunnel".into(), ..new.clone() }]));
+        assert!(!replaced(&choice, &[Adapter { if_type: 6, ..new.clone() }]));
+        assert!(!replaced(&Fingerprint::default(), &[new]));
     }
 
     #[test]

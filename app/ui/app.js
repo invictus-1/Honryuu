@@ -841,6 +841,7 @@ function lightSays() {
     case "silent": return ["Protected", `Through ${vpn}, waiting for the first answer`];
     case "connecting": return ["Connecting…", `Getting ready on ${vpn}`];
     case "no-vpn": return ["No VPN, everything stands still", `It flows again as soon as ${vpn} is on`];
+    case "vpn-replaced": return ["Your VPN was replaced", "Choose it again in Settings"];
     case "failed": return ["Can't get through", "Trying again in a moment"];
     case "broken": return ["Can't start", !l.problem ? "Something is missing" : l.problem.length > 70 ? "Click here to see why" : l.problem];
     default: return ["Starting…", "One moment"];
@@ -850,6 +851,15 @@ function lightCard() {
   const b = $("light").getBoundingClientRect(), [t, s] = lightSays(), l = light;
   const row = (n, v) => [h("dt", {}, n), h("dd", {}, v)];
   const ok = l.state === "up" || l.state === "silent";
+  if (l.state === "vpn-replaced" && !l.unguarded) {
+    const card = h("div.card", { role: "dialog", tabIndex: -1 }, h("h3", {}, t),
+      h("p", {}, `${l.vpn || "Your VPN"} was reinstalled or replaced, so Windows sees a new adapter. Honryuu doesn't use one by itself: everything stands still until you choose it again.`),
+      h("button.go", { onclick: () => { closeFloat(); setup(false); } }, "Choose it again"));
+    closeFloat();
+    float(card, b.right - 340, b.bottom + 8);
+    card.focus({ preventScroll: true });
+    return;
+  }
   const card = h("div.card", { role: "dialog", tabIndex: -1 }, h("h3", {}, t), h("p", {}, l.state === "broken" ? l.problem : l.unguarded ? "“Only download through a VPN” is off in the settings. Everything goes through your PC's own internet connection, and everyone you connect to sees your address." : ok ? "Everything goes through your VPN. If it drops, the downloads stop at once and go on when it's back." : s + "."),
     h("dl", {}, row("VPN", l.unguarded ? "Not used" : l.vpn || "–"), row("Open port", l.port ? String(l.port) : "None"), row("Connections that came to you", (l.incoming || 0).toLocaleString()), row("Found without trackers through", l.nodes > 0 ? `${l.nodes.toLocaleString()} PCs` : "–"),
       !l.unguarded && row("Attempts past the VPN", l.outside ? `${l.outside.toLocaleString()}, all stopped` : "None")));
@@ -1472,6 +1482,8 @@ listen("hover", ev => {
 });
 listen("opened", opened);
 listen("closing", closing);
+// From the icon next to the clock. Not over the lock or another dialog.
+listen("choose-vpn", () => { if (!guarded && !document.querySelector(".shade")) setup(false); });
 listen("looked", ev => { $("over").hidden = true; looked(ev.payload); });
 
 (async () => {

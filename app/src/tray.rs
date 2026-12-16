@@ -144,6 +144,7 @@ fn says(v: &View) -> (String, bool) {
         }
         "connecting" => "Connecting…",
         "no-vpn" => "No VPN, everything stands still",
+        "vpn-replaced" => "Your VPN was replaced. Choose it again in Settings",
         "failed" => "Can't get through, trying again",
         "broken" => "Can't start. Open it to see why",
         _ => "Starting…",
@@ -184,10 +185,12 @@ fn put_up(app: &AppHandle, menu: &Menu<Wry>, (tip, grey): &(String, bool)) -> ta
 /// Puts the icon there and keeps it right. Without one, starting Honryuu again brings the window back.
 pub fn start(app: &AppHandle) -> tauri::Result<()> {
     let slow = CheckMenuItem::with_id(app, "slow", "Slower speed", !crate::gate::shut(), false, None::<&str>)?;
+    let vpn = MenuItem::with_id(app, "vpn", "Choose your VPN again…", false, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
             &MenuItem::with_id(app, "open", "Open Honryuu", true, None::<&str>)?,
+            &vpn,
             &slow,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "quit", "Close Honryuu completely", true, None::<&str>)?,
@@ -195,6 +198,12 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
     )?;
     app.on_menu_event(|app, e| match e.id().as_ref() {
         "open" => come_back(app),
+        "vpn" => {
+            come_back(app);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.emit("choose-vpn", ());
+            }
+        }
         "slow" => turtle(app),
         "quit" => quit(app),
         _ => {}
@@ -210,11 +219,14 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
             if state.closing.load(Ordering::SeqCst) {
                 return;
             }
-            let (now, is_slow) = {
+            let (now, is_slow, replaced) = {
                 let v = lock(&state.view);
-                (says(&v), v.light.slow)
+                (says(&v), v.light.slow, v.light.state == "vpn-replaced")
             };
             let enabled = !crate::gate::shut();
+            if vpn.is_enabled().is_ok_and(|on| on != (enabled && replaced)) {
+                let _ = vpn.set_enabled(enabled && replaced);
+            }
             if slow.is_enabled().is_ok_and(|on| on != enabled) {
                 let _ = slow.set_enabled(enabled);
             }

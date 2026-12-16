@@ -511,6 +511,8 @@ pub struct Supervisor {
     saved_port: u16,
     listen_failed: bool,
     vpn: Option<Adapter>,
+    /// The chosen VPN is gone, and one that looks just like it is on: it waits until the person chooses again.
+    vpn_replaced: bool,
     known_vpn_addrs: HashSet<IpAddr>,
 
     port: Option<u16>,
@@ -676,6 +678,7 @@ impl Supervisor {
             saved_port,
             listen_failed: false,
             vpn: None,
+            vpn_replaced: false,
             known_vpn_addrs: HashSet::new(),
             port: None,
             natpmp_epoch: None,
@@ -2026,6 +2029,7 @@ impl Supervisor {
         let light = Light {
             state: match self.state {
                 State::NoVpn if self.vpn.is_some() => "starting",
+                State::NoVpn if self.vpn_replaced => "vpn-replaced",
                 State::NoVpn => "no-vpn",
                 State::Starting | State::Checking => "connecting",
                 State::Up if self.last_answer.is_none() => "silent",
@@ -3208,6 +3212,7 @@ impl Supervisor {
         // Windows uses for the internet takes its place.
         let found = if self.cfg.require_vpn { adapters::find(&self.cfg.vpn) } else { adapters::default_route() };
         let usable = found.as_ref().map(Self::vpn_usable).unwrap_or(false);
+        self.vpn_replaced = self.cfg.require_vpn && found.is_none() && adapters::replaced(&self.cfg.vpn, &adapters::list());
         if let Some(a) = found.as_ref().filter(|_| self.cfg.require_vpn) {
             if usable {
                 self.known_vpn_addrs.extend(a.all.iter().copied());
