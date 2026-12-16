@@ -34,6 +34,10 @@
 //!   honryuu-testpeer feeds-check <new folder> <honryuu-engine.exe> <adapter or none>
 //!       made-up nasty feeds on this PC (127.0.0.1): read by the box's own code,
 //!       checked again, then the real download part in its box must refuse them.
+//!   honryuu-testpeer layers-check <new folder> <data folder> <name> <.torrent> <magnet>...
+//!       on this PC only (127.0.0.1): fetches each from a magnet link, restarts right after
+//!       the metadata and again when complete, and writes every .torrent it saves into
+//!       <new folder> to be looked at. Nothing may need its metadata twice.
 //!   honryuu-testpeer hangup-check <seconds>
 //!       calls people on this PC (127.0.0.1) and hangs up in the same moment,
 //!       with the strict handle checks of the box on. It must get to the end.
@@ -940,6 +944,121 @@ fn relocate_check(dir: &Path, exe: &Path, other: &Path, adapter: &str) -> Result
     if left + notes > 0 || bad { Err("something was left behind".into()) } else { Ok(()) }
 }
 
+/// Patch 0019: a v2-only magnet must not be saved as a .torrent before its piece layers are
+/// all there, and once saved, a restart may not need the metadata again.
+fn layers_check(dir: &Path, data: &Path, cases: &[String]) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    fs::create_dir_all(dir).map_err(io)?;
+    let here = |port: &str| format!("{}enable_outgoing_tcp=true\nenable_incoming_tcp=true\nallow_multiple_connections_per_ip=true\n", OFFLINE.replace("listen_interfaces=", &format!("listen_interfaces=127.0.0.1:{port}")).replace("enable_outgoing_tcp=false\n", "").replace("enable_incoming_tcp=false\n", ""));
+    // Every message until `done`, keeping the .torrent files it saves.
+    let watch = |s: &Session, name: &str, secs: u64, saved: &mut Vec<Vec<u8>>, said: &mut Vec<String>, done: &mut dyn FnMut(&[&str]) -> bool| -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs) {
+            s.report();
+            for e in s.poll(200) {
+                let f: Vec<&str> = std::iter::once(e.kind.as_str()).chain(e.text.split(' ')).collect();
+                said.push(e.kind.clone());
+                if e.kind == "torrent_file" {
+                    if let Some(b) = &e.blob {
+                        let at = dir.join(format!("{name}-{}.torrent", saved.len() + 1));
+                        let _ = fs::write(at, b);
+                        saved.push(b.clone());
+                    }
+                }
+                if done(&f) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let mut bad = 0;
+    for case in cases.chunks(3) {
+        let [name, torrent, magnet] = case else { return Err("give name, .torrent and magnet for each".into()) };
+        let torrent = fs::read(torrent).map_err(io)?;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(io)?.port();
+        let giver = Session::new(&here(&port.to_string()))?;
+        giver.add(&torrent, None, &data.to_string_lossy(), 2, &[], "")?;
+        let (mut saved, mut said) = (Vec::new(), Vec::new());
+        if !watch(&giver, "giver", 60, &mut Vec::new(), &mut said, &mut |f| f[0] == "torrent" && f[2] == "5") {
+            return Err(format!("{name}: the giver doesn't have it all"));
+        }
+        let to = dir.join(format!("{name}-data"));
+        fs::create_dir_all(&to).map_err(io)?;
+        // 1. Restarted right after the metadata came.
+        let taker = Session::new(&here("0"))?;
+        let id = taker.add_magnet(magnet, &to.to_string_lossy(), 2)?;
+        taker.connect_peer(&id, "127.0.0.1", port);
+        said.clear();
+        let mut asked = 0;
+        let got = watch(&taker, name, 30, &mut saved, &mut said, &mut |f| {
+            if f[0] == "torrent" && f.get(4) == Some(&"0") && asked < 50 {
+                asked += 1;
+                taker.connect_peer(&id, "127.0.0.1", port);
+            }
+            f[0] == "metadata"
+        });
+        taker.command(&id, "torrent", 0);
+        watch(&taker, name, 1, &mut saved, &mut said, &mut |_| false);
+        let early = saved.len();
+        drop(taker);
+        println!("{name}: metadata {got}, saved right after it: {early}");
+        if !got {
+            println!("  id {id}, it said: {:?}", said.iter().collect::<std::collections::BTreeSet<_>>());
+        }
+        // 2. Started again: from the saved .torrent if there is one, else from the link again.
+        let taker = Session::new(&here("0"))?;
+        let id = match saved.last() {
+            Some(t) => taker.add(t, None, &to.to_string_lossy(), 2, &[], "")?,
+            None => taker.add_magnet(magnet, &to.to_string_lossy(), 2)?,
+        };
+        taker.connect_peer(&id, "127.0.0.1", port);
+        said.clear();
+        // As Honryuu does after the metadata: every file chosen, then it may start.
+        let all = || {
+            taker.set_priorities(&id, &[4; 16]);
+            taker.command(&id, "flags", 0);
+        };
+        if !saved.is_empty() {
+            all();
+        }
+        let mut asked = 0;
+        let whole = watch(&taker, name, 120, &mut saved, &mut said, &mut |f| {
+            if f[0] == "metadata" {
+                all();
+            }
+            if f[0] == "torrent" && f.get(1) == Some(&id.as_str()) && f.get(4) == Some(&"0") && asked < 50 {
+                asked += 1;
+                taker.connect_peer(&id, "127.0.0.1", port);
+            }
+            f[0] == "torrent" && f.get(1) == Some(&id.as_str()) && f[2] == "5"
+        });
+        let again = said.iter().filter(|k| *k == "metadata").count();
+        taker.command(&id, "torrent", 0);
+        watch(&taker, name, 20, &mut saved, &mut said, &mut |f| f[0] == "torrent_file");
+        let last = saved.last().cloned();
+        drop(taker);
+        println!("{name}: complete {whole}, metadata asked for again: {again} (from the link again: {}), saved in all: {}", early == 0, saved.len());
+        // 3. Started again from what was saved last: no metadata, and all of it is there.
+        let Some(last) = last else {
+            println!("BAD  {name}: nothing was saved");
+            bad += 1;
+            continue;
+        };
+        let taker = Session::new(&here("0"))?;
+        let id = taker.add(&last, None, &to.to_string_lossy(), 2, &[], "")?;
+        said.clear();
+        let back = watch(&taker, name, 60, &mut Vec::new(), &mut said, &mut |f| f[0] == "torrent" && f.get(1) == Some(&id.as_str()) && f[2] == "5");
+        let third = said.iter().filter(|k| *k == "metadata").count();
+        let good = got && whole && back && third == 0 && (early > 0 || again <= 1) && (early == 0 || again == 0);
+        println!("{} {name}: from the saved .torrent alone: complete {back}, metadata asked for: {third}", if good { "ok  " } else { "BAD " });
+        bad += !good as u32;
+        drop(taker);
+        drop(giver);
+    }
+    if bad > 0 { Err(format!("{bad} bad")) } else { Ok(()) }
+}
+
 fn log_line(state: &Path, msg: &str) {
     let l = format!("{} {msg}", honryuu::log::stamp());
     println!("{l}");
@@ -1212,6 +1331,7 @@ fn main() {
         Some("relocate-check") if args.len() == 5 => relocate_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4]),
         Some("reopen-check") if args.len() == 4 => reopen_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(60)),
         Some("feeds-check") if args.len() == 4 => feeds_check::feeds_check(Path::new(&args[1]), Path::new(&args[2]), &args[3]),
+        Some("layers-check") if args.len() >= 6 => layers_check(Path::new(&args[1]), Path::new(&args[2]), &args[3..]),
         Some("hangup-check") if args.len() == 2 => hangup_check(args[1].parse().unwrap_or(60)),
         Some("move-check") if args.len() == 2 => move_check(Path::new(&args[1])),
         Some("run") if args.len() >= 3 => run(Path::new(&args[1]), Path::new(&args[2]), args.get(3).and_then(|x| x.parse().ok()).unwrap_or(0)),
