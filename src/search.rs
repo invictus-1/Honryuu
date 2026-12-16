@@ -335,10 +335,19 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = l.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
+                // The whole question first: closing with some of it unread would cut the answer off
+                // on a busy PC, when it comes in two parts.
+                let (mut asked, mut buf) = (Vec::new(), [0u8; 4096]);
+                while !asked.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => asked.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
                 std::thread::sleep(wait);
                 let _ = s.write_all(&answer);
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let _ = s.read(&mut buf);
             }
         });
         format!("http://127.0.0.1:{port}")

@@ -293,7 +293,8 @@ fn from_start_to_finish() {
     assert!(since.elapsed() < Duration::from_millis(1500), "it waited for itself: {:?}", since.elapsed());
     note(Problem::Page, Detail::Http(404));
     // While another thread has it, on a slow disk for example, the crash waits its turn.
-    let crashes = || list().iter().filter(|e| e.code == Problem::Crash as u16).map(|e| e.times).sum::<u32>();
+    // Only this file's: a test elsewhere that fails meanwhile crashes into the same log.
+    let crashes = || list().iter().filter(|e| e.code == Problem::Crash as u16 && e.spot.starts_with("problems_test.rs ")).map(|e| e.times).sum::<u32>();
     let before = crashes();
     let (tell, busy) = std::sync::mpsc::channel();
     let slow = std::thread::spawn(move || {
