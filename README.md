@@ -69,6 +69,7 @@ All pictures show made-up torrents.
 
 - No app can make you anonymous. Peers see the address you connect from. Your VPN provider can observe traffic through its service.
 - A downloaded file can still be harmful when you open it.
+- Download to a drive formatted as NTFS: an internal disk, or an external or USB drive. FAT32 and exFAT drives are refused, and Windows virtual disks (VHD, VHDX) don't work as a download place.
 - Only download and share what you're allowed to.
 - Honryuu has no ads or account. See [Security](SECURITY.md) for connections, privacy and what Windows may remember.
 - It runs on Windows 10 and 11, 64 bit.
