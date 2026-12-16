@@ -82,9 +82,12 @@
   --down: #ee6c26; --up: #8c8cd6;
 }
 
-/* These pictures are busier than the night river, so what's written on them gets some ground. */
-html:not([data-theme="keiryu"]) #speed::before { content: ""; position: absolute; z-index: -1; inset: -26px -70px -26px -60px; background: radial-gradient(closest-side, var(--halo-2) 30%, transparent); }
-html:not([data-theme="keiryu"]) #s-sum { color: var(--ink); }
+/* Let the lettering pick up the ink, with a soft falloff into the scenery. */
+#top .brand :is(i, span) { color: color-mix(in srgb, var(--ink) 78%, var(--soft)); text-shadow: 0 0 5px var(--halo); }
+#top { background: radial-gradient(ellipse 210px 38px at 138px 0, var(--halo-2), transparent); }
+#speed { isolation: isolate; }
+#speed::before { content: ""; position: absolute; z-index: -1; inset: -44px -100px -50px -90px; background: radial-gradient(closest-side, color-mix(in srgb, var(--halo) 58%, transparent) 44%, transparent); pointer-events: none; }
+#speed :is(#s-sum, small, .lesser svg) { color: var(--ink); }
 html:not([data-theme="keiryu"]) #scene::after { height: 112px; background: linear-gradient(transparent, color-mix(in srgb, var(--deep) 72%, transparent) 52%, var(--deep) 92%); }
 
 /* Choosing one */
