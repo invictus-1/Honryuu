@@ -75,6 +75,7 @@ unsafe fn sockaddr(sa: &SOCKET_ADDRESS) -> Option<IpAddr> {
 pub fn list() -> Vec<Adapter> {
     let mut size: u32 = 32 * 1024;
     let mut buf: Vec<u64> = Vec::new();
+    let mut complete = false;
     for _ in 0..5 {
         buf = vec![0u64; (size as usize).div_ceil(8)];
         let r = unsafe {
@@ -87,11 +88,16 @@ pub fn list() -> Vec<Adapter> {
             )
         };
         if r == NO_ERROR {
+            complete = true;
             break;
         }
         if r != ERROR_BUFFER_OVERFLOW {
             return Vec::new();
         }
+    }
+    // The last attempt may have run out of space too. No linked list is valid then.
+    if !complete {
+        return Vec::new();
     }
     let mut out = Vec::new();
     let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
@@ -171,23 +177,9 @@ impl Fingerprint {
         }
     }
 
-    /// How sure we are that `a` is the chosen VPN. The GUID alone counts,
-    /// or else the name, description and type together.
+    /// A replacement needs a fresh choice, even if the description is unchanged.
     pub fn matches(&self, a: &Adapter) -> bool {
-        if !self.guid.is_empty() && a.guid.eq_ignore_ascii_case(&self.guid) {
-            return true;
-        }
-        let mut signs = 0;
-        if !self.friendly_name.is_empty() && a.friendly_name == self.friendly_name {
-            signs += 1;
-        }
-        if !self.description.is_empty() && a.description == self.description {
-            signs += 1;
-        }
-        if a.if_type == self.if_type {
-            signs += 1;
-        }
-        signs == 3 && a.is_vpn()
+        !self.guid.is_empty() && a.guid.eq_ignore_ascii_case(&self.guid)
     }
 }
 
@@ -205,23 +197,26 @@ pub fn default_route() -> Option<Adapter> {
 
 /// Finds the chosen VPN among the current adapters.
 pub fn find(fp: &Fingerprint) -> Option<Adapter> {
-    let all = list();
-    // An exact GUID match wins over a match by name.
-    if let Some(a) = all.iter().find(|a| a.guid.eq_ignore_ascii_case(&fp.guid)) {
-        return Some(a.clone());
-    }
-    let by_name: Vec<&Adapter> = all.iter().filter(|a| fp.matches(a)).collect();
-    // Two adapters looking alike: don't guess.
-    if by_name.len() == 1 {
-        Some(by_name[0].clone())
-    } else {
-        None
-    }
+    list().into_iter().find(|a| fp.matches(a))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_name_is_not_permission_for_a_new_adapter() {
+        let mut a = Adapter {
+            guid: "River".into(), friendly_name: "VPN".into(), description: "Tunnel".into(),
+            if_type: 53, ..Default::default()
+        };
+        let choice = Fingerprint::of(&a);
+        a.guid = "RIVER".into();
+        assert!(choice.matches(&a));
+        a.guid = "Other".into();
+        assert!(!choice.matches(&a));
+        assert!(!Fingerprint::default().matches(&Adapter::default()));
+    }
 
     #[test]
     fn the_way_out_is_one_of_the_adapters() {

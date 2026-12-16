@@ -1372,6 +1372,9 @@ async function setup(first) {
       role: "radio", "aria-checked": String(v.id === vpn), "data-id": v.id, onclick: () => { vpn = v.id; look(); },
     }, h("span.lamp"), h("span", {}, h("b", {}, v.name), h("small", {}, (v.up ? "Connected" : "Not connected") + (v.kind && v.kind !== v.name ? `, ${v.kind}` : ""))))));
     if (!all.length) vpns.append(h("div.alert.red", { style: "margin:8px 0 0" }, "No VPN found on this PC. Connect yours and it shows up here by itself."));
+    if (all.length && !first && !all.some(v => v.id === vpn)) {
+      vpns.append(h("div.alert", { style: "margin:8px 0 0" }, "Your saved VPN isn't here. If you reinstalled it, choose it again."));
+    }
     if (focused) [...vpns.children].find(b => b.dataset.id === focused)?.focus();
     go.disabled = !all.some(v => v.id === vpn);
   };

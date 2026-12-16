@@ -2672,7 +2672,7 @@ impl Supervisor {
     }
 
     fn vpn_usable(a: &Adapter) -> bool {
-        a.up && !a.ipv4.is_empty()
+        a.up && a.if_index != 0 && a.ipv4.first().is_some_and(|ip| !ip.is_unspecified())
     }
 
     fn gateway(&self, a: &Adapter) -> Ipv4Addr {
@@ -3133,14 +3133,12 @@ impl Supervisor {
         if let Some(a) = found.as_ref().filter(|_| self.cfg.require_vpn) {
             if usable {
                 self.known_vpn_addrs.extend(a.all.iter().copied());
-                if !a.guid.eq_ignore_ascii_case(&self.cfg.vpn.guid) {
-                    log!("VPN: found it again by its name; its Windows id changed");
-                    self.cfg.vpn.guid = a.guid.clone();
-                    let _ = self.cfg.save(&self.home);
-                }
             }
         }
-        let addr_changed = usable && self.vpn.as_ref().zip(found.as_ref()).is_some_and(|(v, f)| (&v.ipv4, &v.guid, v.if_index) != (&f.ipv4, &f.guid, f.if_index));
+        let addr_changed = usable && self.vpn.as_ref().zip(found.as_ref()).is_some_and(|(v, f)| {
+            (&v.ipv4, &v.ipv6, &v.guid, v.if_index, v.ipv6_if_index, &v.dns, &v.gateways)
+                != (&f.ipv4, &f.ipv6, &f.guid, f.if_index, f.ipv6_if_index, &f.dns, &f.gateways)
+        });
         self.vpn = if usable { found.clone() } else { None };
 
         // Watch every socket, in every state, above all without a VPN.

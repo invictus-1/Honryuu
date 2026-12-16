@@ -18,6 +18,7 @@ const AGENT: &str = concat!("Honryuu/", env!("CARGO_PKG_VERSION"));
 
 /// The VPN, as far as fetching goes: its own address, its adapter, its name server.
 pub struct Way {
+    guid: String,
     pub local: Ipv4Addr,
     pub if_index: u32,
     pub server: Ipv4Addr,
@@ -25,12 +26,24 @@ pub struct Way {
     pub gateway: Option<Ipv4Addr>,
 }
 
+impl Way {
+    fn matches(&self, a: &Adapter) -> bool {
+        a.up && !self.guid.is_empty() && a.guid.eq_ignore_ascii_case(&self.guid)
+            && self.if_index != 0 && a.if_index == self.if_index && !self.local.is_unspecified()
+            && a.ipv4.contains(&self.local) && v4(&a.dns).or_else(|| v4(&a.gateways)) == Some(self.server)
+    }
+
+    pub fn current(&self) -> bool {
+        adapters::list().iter().any(|a| self.matches(a))
+    }
+}
+
 fn v4(l: &[std::net::IpAddr]) -> Option<Ipv4Addr> {
     l.iter().find_map(|i| if let std::net::IpAddr::V4(x) = i { Some(*x) } else { None })
 }
 
 fn way(a: &Adapter, gateway: Option<Ipv4Addr>) -> Option<Way> {
-    Some(Way { local: *a.ipv4.first()?, if_index: a.if_index, server: v4(&a.dns).or_else(|| v4(&a.gateways))?, gateway: gateway.or_else(|| v4(&a.gateways)) })
+    Some(Way { guid: a.guid.clone(), local: *a.ipv4.first()?, if_index: a.if_index, server: v4(&a.dns).or_else(|| v4(&a.gateways))?, gateway: gateway.or_else(|| v4(&a.gateways)) })
 }
 
 /// The VPN chosen in the settings, if it's connected. `no`: what to say if not.
@@ -81,6 +94,9 @@ struct Answer {
 /// One GET, no redirects followed. `progress` hears how much of the body has come.
 fn get_once(w: &Way, u: &Url, accept: &str, most: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<Answer, Fail> {
     let host = u.host_str().ok_or(Fail::Odd)?.to_string();
+    if !w.current() {
+        return Err(Fail::Reach);
+    }
     let leaving = Leaving::default();
     let ips = honryuu::dns::resolve(&host, w.server, w.local, w.if_index, &leaving).map_err(|_| Fail::Reach)?;
     // Check the entire answer before connecting, including on each redirect.
@@ -90,12 +106,13 @@ fn get_once(w: &Way, u: &Url, accept: &str, most: u64, progress: &mut dyn FnMut(
     }) {
         return Err(Fail::Reach);
     }
-    if !local.iter().any(|a| a.up && a.if_index == w.if_index && a.ipv4.contains(&w.local)) {
+    if !local.iter().any(|a| w.matches(a)) {
         return Err(Fail::Reach);
     }
     let tcp = ips
         .iter()
         .take(3)
+        .take_while(|_| w.current())
         .find_map(|ip| honryuu::natpmp::vpn_tcp(w.local, w.if_index, SocketAddrV4::new(*ip, 443), Duration::from_secs(10)).ok())
         .ok_or(Fail::Reach)?;
     tcp.set_read_timeout(Some(Duration::from_secs(30))).map_err(|_| Fail::Reach)?;
