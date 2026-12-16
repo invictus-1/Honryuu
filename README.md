@@ -1,51 +1,61 @@
-<img src="docs/social.jpg" width="100%" alt="Honryuu 奔流: torrents that only flow through your VPN. If the VPN drops, the river stands still. Beside it, Honryuu's window with a waterfall under the moon and a list of torrents.">
+<img src="docs/banner.svg" width="100%" alt="Honryuu 奔流 · A torrent client for Windows with a VPN guard">
 
 # 奔流 Honryuu
 
-**Honryuu is a torrent app for Windows that only works through your VPN. If the VPN drops, everything stands still until it's back.**
+**Honryuu is a torrent client for 64-bit Windows 10 and 11.** VPN protection is on by default. Choose your VPN and a dedicated download folder before adding files.
 
-> **There's no download yet.** Version 1.0 is finished and in daily use; the first release follows once that's gone well. Until then, you can [build it yourself on Windows](BUILDING.md).
+The first public download is still pending. You can [build it on Windows](BUILDING.md). When the first release is available, open its Honryuu setup to install it for your Windows account.
 
-![Honryuu in its autumn water: a list of torrents that fill up like water, with a light that says "Protected"](docs/window.jpg)
+![Autumn evening with water filling the rows and a Protected light](docs/window.jpg)
 
 *Honryuu* (奔流) means *rushing stream*, the closest Japanese word to "torrent".
 
-## No VPN, no torrents
+## Installation
 
-At the first start you choose your VPN. From then on, the part that downloads gets only that one connection, and never your normal one.
+1. Use the setup from [Honryuu releases](https://github.com/invictus-1/Honryuu/releases) once it is published. Check the publisher and source before opening it.
+2. Pick a water and choose **Install**. Windows may need the Microsoft Edge WebView2 Runtime. The extra firewall rules are optional. Adding or removing them needs administrator approval.
+3. Connect your VPN and select its adapter in Honryuu. Pick an empty local folder just for downloads. Keep private files elsewhere. Check the connection light before you add anything.
 
-- **The VPN drops:** all connections are closed and everything waits. The light turns red, and the water at the top stands still.
-- **The VPN is back, also after sleep:** Honryuu connects again by itself.
-- **Website names** are looked up through the VPN too, never past it.
+![Setup with the Night river and the optional choice of waters](docs/setup.jpg)
+
+If antivirus software flags the setup, leave it blocked. Check where the file came from and report the product, detection name and release version privately through [Security](SECURITY.md). Keep your protection on.
+
+## How the VPN guard works
+
+With protection on, Honryuu binds transfers to the adapter you selected. Turning protection off takes two confirmations and can expose your usual internet address.
+
+- **If the VPN drops**, Honryuu pauses transfers and shows a warning.
+- **After reconnecting or waking**, it checks the adapter again. If Windows gives a replacement adapter a new ID, select it again even when the name is unchanged.
+- Honryuu uses the VPN for name lookups while protected. A local search service such as Jackett or Prowlarr manages its own connections. Configure its VPN separately.
 - If your VPN hands out ports the usual way (NAT-PMP), Honryuu asks for one by itself. You can also type one in.
-- **An extra lock, if you want one:** the setup can add firewall rules that let the downloading part out only through a VPN. Honryuu tells you if they go missing.
-- **"What others see"** shows the address that strangers in a torrent see, so you can check it's your VPN's.
+- **The optional firewall rules** block the download worker on wired and Wi-Fi connections. They do not cover mobile broadband and can block OpenVPN TAP adapters.
+- **What others see** asks an external service for the address it sees over the VPN. That checks one connection at one moment.
 
-![Without a VPN: the light says "No VPN, everything stands still", and nothing goes up or down](docs/no-vpn.jpg)
+![The red No VPN light and idle transfers](docs/no-vpn.jpg)
 
 ## Careful with what strangers send
 
-- **The part that talks to strangers is locked in a box.** It's a program of its own with very few rights. It can reach your downloads and the VPN, but not your documents.
+- The download worker runs in a separate Windows AppContainer. It can access folders you grant to it.
 - **Files that could harm your PC are marked when you add a torrent,** also when they're dressed up as something else. Magnet links and the watched folder show them as soon as the file list arrives, before anything downloads.
-- **Your other files stay as they are.** If a name is already taken, the new download goes into "Name (2)".
+- If a name is taken, Honryuu looks for a new name such as “Name (2)”. Keep the originals until you have checked any moved files. Interrupted moves may leave extra copies.
 - There's no web page for remote control, and nothing is ever started by itself after a download.
 
-![Adding a torrent: you choose the files, and one is marked as a program dressed up as something else](docs/add.jpg)
+![Choosing files with a warning about a disguised program](docs/add.jpg)
 
 ## What it does
 
 - Torrent files and magnet links, a watched folder, labels, search, and a queue
-- Feeds with rules, and search through sources you add yourself, like Jackett or Prowlarr: Honryuu brings no sites of its own
+- Feeds with rules and search through sources you add yourself, such as Jackett or Prowlarr
 - Makes torrents to share your own files, and takes block lists from a file
 - Choose single files, download in order, move, rename, check again
 - Speed limits, and a slower speed by the clock
 - Stops sharing after an amount or a time you choose
-- Moves in from qBittorrent: your torrents, their progress and your totals come along, and nothing is downloaded again
+- Import supported torrents, progress and totals from qBittorrent. Keep the originals until you check the results.
 - Statistics, and a history that's locked to your Windows account. You can turn it off
-- A password for the window, if others use your PC
-- "Check for updates": only updates signed with the suite's key are installed
+- An optional window password. It protects the interface. It does not encrypt your downloaded files or the whole list.
+- Check for updates accepts only updates signed with the suite’s key
 
-![Statistics in the Great wave water: amounts by hour, day, week, month and year, and a chart of the last 7 days](docs/statistics.jpg)
+![Night river statistics and totals for the last seven days](docs/statistics.jpg)
 
 ## Eight waters
 
@@ -57,10 +67,10 @@ All pictures show made-up torrents.
 
 ## Good to know
 
-- No app can make you anonymous. Other people in a torrent see your VPN's address, and your VPN company sees your traffic.
+- No app can make you anonymous. Peers see the address you connect from. Your VPN provider can observe traffic through its service.
 - A downloaded file can still be harmful when you open it.
 - Only download and share what you're allowed to.
-- Honryuu has no ads, no account and no statistics about you. Besides torrents, it only goes online for what you set up or click, and only through your VPN. [SECURITY.md](SECURITY.md) lists everything.
+- Honryuu has no ads or account. See [Security](SECURITY.md) for connections, privacy and what Windows may remember.
 - It runs on Windows 10 and 11, 64 bit.
 
 ## Building it
@@ -71,6 +81,6 @@ All pictures show made-up torrents.
 
 <a href="https://github.com/invictus-1/Seikatsu/releases/latest"><img src="https://raw.githubusercontent.com/invictus-1/Seikatsu/main/docs/banner.svg" width="100%" alt="Seikatsu: one home for the whole suite"></a>
 
-Honryuu will be one of the apps in the 生活 Suite. [**Seikatsu**](https://github.com/invictus-1/Seikatsu) is the hub that installs them and keeps them up to date.
+[**Seikatsu**](https://github.com/invictus-1/Seikatsu) is the hub for the 生活 Suite. Honryuu joins the catalog after its public release.
 
 [GPLv3](LICENSE) with [additional terms](ADDITIONAL-TERMS.md) · [Security](SECURITY.md) · [Parts by others](licenses/others.txt)
