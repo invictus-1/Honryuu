@@ -473,12 +473,8 @@ fn record_copy(note: &Path, index: usize, source: windows_sys::Win32::Foundation
     f.sync_all().ok()
 }
 
-// Only plain local files with one data stream. In particular a file with extra
-// data or an internet mark stays in place for inspection.
-fn plain_file(path: &Path, disposing: bool) -> Option<fs::File> {
-    inspected_file(path, disposing, false).map(|(file, _)| file)
-}
-
+// Only plain local files with one data stream, and with allow_mark perhaps the
+// internet mark (handed back). A file with other extra data stays in place for inspection.
 fn inspected_file(path: &Path, disposing: bool, allow_mark: bool) -> Option<(fs::File, Option<Vec<u8>>)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Component;
@@ -532,6 +528,31 @@ fn same_prefix(mut from: &fs::File, mut to: &fs::File) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Whether a cut-off copy holds nothing but the start of the original. Windows gives a copy its
+/// whole length at once, so after a crash the rest of it reads as zeros.
+fn only_a_start(mut from: &fs::File, mut to: &fs::File) -> io::Result<bool> {
+    use std::io::Read;
+    let mut left = to.metadata()?.len();
+    if left > from.metadata()?.len() { return Ok(false); }
+    let (mut a, mut b) = (vec![0u8; 128 << 10], vec![0u8; 128 << 10]);
+    let mut zeros = false;
+    while left != 0 {
+        let n = left.min(b.len() as u64) as usize;
+        to.read_exact(&mut b[..n])?;
+        if !zeros {
+            from.read_exact(&mut a[..n])?;
+            if let Some(i) = (0..n).find(|&i| a[i] != b[i]) {
+                zeros = true;
+                if b[i..n].iter().any(|&x| x != 0) { return Ok(false); }
+            }
+        } else if b[..n].iter().any(|&x| x != 0) {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
 // The move already committed. Losing evidence, replacing either file or
 // changing its contents means we keep the original, even on recovery.
 fn finish_original(from: &Path, to: &Path, ids: &str) -> Option<()> {
@@ -557,10 +578,15 @@ fn clear_verified(line: &str) -> Option<()> {
     if fields.next().is_some() || !staged.file_name()?.to_str()?.ends_with(COPY) || a == b {
         return None;
     }
-    let src = plain_file(original, false)?;
-    let dst = plain_file(staged, true)?;
+    // Every finished download carries the internet mark, so the original may have it. The copy
+    // may only have that same one: anything else on it stays for inspection.
+    let (src, old_mark) = inspected_file(original, false, true)?;
+    let (dst, new_mark) = inspected_file(staged, true, true)?;
+    if new_mark.is_some() && new_mark != old_mark {
+        return None;
+    }
     if identity(src.as_raw_handle())? != a || identity(dst.as_raw_handle())? != b
-        || !same_prefix(&src, &dst).ok()? || identity(dst.as_raw_handle())? != b {
+        || !only_a_start(&src, &dst).ok()? || identity(dst.as_raw_handle())? != b {
         return None;
     }
     // Act on the handle just compared. Never reopen a path for deletion.
@@ -1078,6 +1104,65 @@ mod tests {
         fs::write(&dst, "aaaaa").unwrap();
         assert!(clear_verified(&receipt).is_none());
         assert_eq!(fs::read(&dst).unwrap(), b"aaaaa");
+    }
+
+    /// A move cut off on another drive: the half copy goes later, also when the original has the
+    /// internet mark every download gets. A copy with another mark stays.
+    #[test]
+    fn a_marked_original_still_lets_our_copy_go() {
+        use std::os::windows::io::AsRawHandle;
+        let (dir, j) = set_up("marked");
+        let src = j.old.join("t\\a.txt");
+        let mark = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        fs::write(format!("{}:Zone.Identifier", src.display()), mark).unwrap();
+        let id = |p: &Path| identity(fs::File::open(p).unwrap().as_raw_handle()).unwrap();
+        let receipt = |dst: &Path| format!("{}\t{}\t{}\t{}", id(&src), id(dst), src.display(), dst.display());
+        let half = dir.join("new\\half.honryuu-copy");
+        fs::write(&half, "aaa").unwrap();
+        assert!(clear_verified(&receipt(&half)).is_some() && !half.exists());
+        let same = dir.join("new\\same.honryuu-copy");
+        fs::write(&same, "aaaaa").unwrap();
+        fs::write(format!("{}:Zone.Identifier", same.display()), mark).unwrap();
+        assert!(clear_verified(&receipt(&same)).is_some() && !same.exists());
+        // Cut off: the start, then the zeros Windows put there. With anything else after the start it stays.
+        let cut = dir.join("new\\cut.honryuu-copy");
+        fs::write(&cut, b"aa\0\0\0").unwrap();
+        assert!(clear_verified(&receipt(&cut)).is_some() && !cut.exists());
+        let changed = dir.join("new\\changed.honryuu-copy");
+        fs::write(&changed, b"aa\0x\0").unwrap();
+        assert!(clear_verified(&receipt(&changed)).is_none() && changed.exists());
+        let other = dir.join("new\\other.honryuu-copy");
+        fs::write(&other, "aaaaa").unwrap();
+        fs::write(format!("{}:Zone.Identifier", other.display()), "[ZoneTransfer]\r\nZoneId=4\r\n").unwrap();
+        assert!(clear_verified(&receipt(&other)).is_none() && other.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"aaaaa");
+        assert_eq!(fs::read_to_string(format!("{}:Zone.Identifier", src.display())).unwrap(), mark);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Says, for each leftover on a test copy's lists, which check holds it back.
+    #[test]
+    #[ignore]
+    fn says_why_leftovers_stay() {
+        use std::os::windows::io::AsRawHandle;
+        let Ok(dir) = std::env::var("HONRYUU_LISTS") else { return };
+        for f in fs::read_dir(dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|x| x == "copy-list")) {
+            let name = f.path().file_stem().unwrap().to_string_lossy().into_owned();
+            let text = crate::crypto::protect(&fs::read(f.path()).unwrap(), false, format!("Honryuu copies 1 {name}").as_bytes()).map(|b| String::from_utf8(b).unwrap());
+            let Some(text) = text else { println!("LIST unreadable"); continue };
+            for line in text.lines().skip(1) {
+                let v: Vec<&str> = line.split('\t').collect();
+                let (o, st) = (Path::new(v[2]), Path::new(v[3]));
+                let src = inspected_file(o, false, true);
+                let dst = inspected_file(st, true, true);
+                println!("ROW original there {} opens {} | copy there {} opens {} | ids {} {}", o.exists(), src.is_some(), st.exists(), dst.is_some(),
+                    src.as_ref().and_then(|(f, _)| identity(f.as_raw_handle())).is_some_and(|i| i == v[0]),
+                    dst.as_ref().and_then(|(f, _)| identity(f.as_raw_handle())).is_some_and(|i| i == v[1]));
+                if let (Some((a, _)), Some((b, _))) = (&src, &dst) {
+                    println!("    only a start {:?}", only_a_start(a, b));
+                }
+            }
+        }
     }
 
     #[test]

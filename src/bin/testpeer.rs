@@ -1034,16 +1034,18 @@ fn relocate_check(dir: &Path, exe: &Path, other: &Path, adapter: &str) -> Result
 fn resume_check(home: &Path, exe: &Path) -> Result<(), String> {
     let cfg = Config::load(home)?;
     let r = Running::start(home, &cfg, exe);
-    r.until("up", 60, |r| { let v = r.view.lock().unwrap(); !v.rows.is_empty() && v.rows.values().all(|w| !matches!(w.state, "" | "checking" | "moving")) })?;
+    r.until("up", 900, |r| { let v = r.view.lock().unwrap(); !v.rows.is_empty() && v.rows.values().all(|w| !matches!(w.state, "" | "checking" | "moving")) })?;
     let ids: Vec<String> = r.view.lock().unwrap().rows.keys().cloned().collect();
     for i in &ids {
         let w = r.row(i);
         println!("     at the start: {} at {} ppm, error {:?}", w.state, w.ppm, w.error);
-        if w.state == "error" {
+        if std::env::var_os("HONRYUU_TP_PAUSE").is_some() {
+            let _ = r.tx.send(Command::Act { ids: vec![i.clone()], act: Act::Pause });
+        } else if w.state == "error" {
             let _ = r.tx.send(Command::Act { ids: vec![i.clone()], act: Act::Resume });
         }
     }
-    std::thread::sleep(Duration::from_secs(60));
+    std::thread::sleep(Duration::from_secs(std::env::var("HONRYUU_TP_WAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(60)));
     for i in &ids {
         let w = r.row(i);
         println!("     after Start and a minute: {} at {} ppm, error {:?}, said: {}", w.state, w.ppm, w.error, r.said());
@@ -1085,7 +1087,25 @@ fn pull_check(dir: &Path, exe: &Path, other: &Path, adapter: &str, flags: &Path)
         }
     }
     drop(s);
+    // A real drive: whoever runs this unplugs it and plugs it back in, when "pull-now" and "plug-in-now" appear.
+    let root = other.ancestors().last().unwrap_or(other).to_path_buf();
+    let real = std::env::var_os("HONRYUU_TP_REAL").is_some();
     let flag = |what: &str| -> Result<(), String> {
+        if real {
+            let (word, want) = if what == "detach" { ("pull-now", false) } else { ("plug-in-now", true) };
+            fs::write(flags.join(word), "").map_err(text)?;
+            println!("     waiting for the drive to be {}", if want { "plugged back in" } else { "pulled out" });
+            let start = Instant::now();
+            while root.exists() != want {
+                if start.elapsed() > Duration::from_secs(1200) {
+                    return Err(format!("nobody did {word}"));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let _ = fs::rename(flags.join(word), flags.join(format!("{word}-done-{}", start.elapsed().as_secs())));
+            if want { std::thread::sleep(Duration::from_secs(10)); }
+            return Ok(());
+        }
         fs::write(flags.join(what), "").map_err(text)?;
         let done = flags.join(format!("{what}-done"));
         let start = Instant::now();
@@ -1113,7 +1133,7 @@ fn pull_check(dir: &Path, exe: &Path, other: &Path, adapter: &str, flags: &Path)
     let at_ppm = r.row(&id).ppm;
     flag("detach")?;
     println!("     pulled out at {} %", at_ppm / 10_000);
-    let ended = r.until("the move ends", 120, |r| r.row(&id).state != "moving");
+    let ended = r.until("the move ends", 600, |r| r.row(&id).state != "moving");
     std::thread::sleep(Duration::from_secs(3));
     println!("     with the drive gone: move ended {}, state {}, error {:?}, said: {}", ended.is_ok(), r.row(&id).state, r.row(&id).error, r.said());
     let original_ok = sums(&down).get("pulled.bin") == before.get("pulled.bin");
@@ -1145,7 +1165,7 @@ fn pull_check(dir: &Path, exe: &Path, other: &Path, adapter: &str, flags: &Path)
         whole
     } else {
         let _ = r.tx.send(Command::Move { ids: vec![id.clone()], folder: other.to_path_buf() });
-        r.until("moved after all", 300, |r| rests(r) && r.row(&id).folder == other && r.row(&id).ppm == 1_000_000).is_ok()
+        r.until("moved after all", 1800, |r| rests(r) && r.row(&id).folder == other && r.row(&id).ppm == 1_000_000).is_ok()
             && sums(other).get("pulled.bin") == before.get("pulled.bin") && !down.join("pulled.bin").exists()
     };
     println!("     moved there again once it was back: {again}");
