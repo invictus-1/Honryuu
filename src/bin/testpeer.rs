@@ -38,6 +38,10 @@
 //!       on this PC only (127.0.0.1): fetches each from a magnet link, restarts right after
 //!       the metadata and again when complete, and writes every .torrent it saves into
 //!       <new folder> to be looked at. Nothing may need its metadata twice.
+//!   honryuu-testpeer files-check <new folder> <honryuu-engine.exe> <adapter>
+//!       the real download part in its box, beside files that aren't its own: two torrents
+//!       sharing a file through nested folders, two added at once, a zero-byte file, a hard
+//!       link, a junction, a folder it can't read, a missing record. Nothing else may change.
 //!   honryuu-testpeer hangup-check <seconds>
 //!       calls people on this PC (127.0.0.1) and hangs up in the same moment,
 //!       with the strict handle checks of the box on. It must get to the end.
@@ -941,7 +945,200 @@ fn relocate_check(dir: &Path, exe: &Path, other: &Path, adapter: &str) -> Result
     let left = sums(&down).len() + sums(&new).len() + sums(&mixed).len() - 1;
     let notes = fs::read_dir(home.join("torrents")).map_err(text)?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "moving" || x == "tmp")).count();
     println!("left behind: {left} files, {notes} notes, half copies: {bad}. Empty folders gone: {}", !down.join("Set").exists() && !mixed.join("Set").exists());
-    if left + notes > 0 || bad { Err("something was left behind".into()) } else { Ok(()) }
+    if left + notes > 0 || bad {
+        return Err("something was left behind".into());
+    }
+    if std::env::var_os("HONRYUU_TP_CUTS").is_none() {
+        return Ok(());
+    }
+    // Round 2, guest step 10: big.bin is on the other drive now. Back and forth, cut off at
+    // other moments, and once with its original changed by one byte while it's copied.
+    r = Running::start(&home, &cfg, exe);
+    r.until("starting again", 120, |r| ids.keys().all(|i| rests(r, i) && r.row(i).has_files))?;
+    let home_of = |r: &Running| r.row(&big).folder.clone();
+    let mut cut_bad = 0;
+    for (moment, hurry) in [("before copying", true), ("after copying, before the original goes", true), ("after copying, before the original goes", false), ("after copying, and the original changed", true)] {
+        let from = home_of(&r);
+        let to = if from == other { down.clone() } else { other.to_path_buf() };
+        let original = from.join("big.bin");
+        let _ = go(&r, &big, &to);
+        if moment == "before copying" {
+            r.until("moving", 30, |r| r.row(&big).state == "moving")?;
+        } else {
+            r.until("copied", 300, |r| r.row(&big).state != "moving" || r.row(&big).ppm >= 990_000)?;
+        }
+        r.end(hurry);
+        std::thread::sleep(Duration::from_secs(15));
+        if moment.ends_with("changed") {
+            let both = original.exists() && to.join("big.bin").exists();
+            if !both {
+                // Closing, even in a hurry, undoes the move first. Only a power cut leaves both.
+                println!("     not reached: closing undid the move before it ended, so there's no second copy to doubt");
+                r = Running::start(&home, &cfg, exe);
+                r.until("starting again", 120, |r| ids.keys().all(|i| rests(r, i) && r.row(i).has_files))?;
+                continue;
+            }
+            let flipped = (|| -> std::io::Result<()> {
+                use std::io::{Seek, SeekFrom};
+                let mut f = fs::OpenOptions::new().write(true).open(&original)?;
+                f.seek(SeekFrom::Start(7))?;
+                f.write_all(&[0x5a])
+            })();
+            println!("     closed with both copies there: {both}; one byte of the original changed: {}", flipped.is_ok());
+            r = Running::start(&home, &cfg, exe);
+            r.until("starting again", 120, |r| ids.keys().all(|i| rests(r, i)))?;
+            std::thread::sleep(Duration::from_secs(10));
+            let kept = original.exists();
+            let good = !both || flipped.is_err() || kept;
+            println!("{} cut off {moment}: the changed original kept {kept}, the torrent in {} at {} ppm, said: {}", if good { "ok  " } else { "BAD " }, if home_of(&r) == other { "the other drive" } else { "the first folder" }, r.row(&big).ppm, r.said());
+            cut_bad += !good as u32;
+            continue;
+        }
+        r = Running::start(&home, &cfg, exe);
+        r.until("starting again", 120, |r| ids.keys().all(|i| rests(r, i) && r.row(i).has_files))?;
+        let now = home_of(&r);
+        let there = now.join("big.bin");
+        let good = there.exists() && fs::metadata(&there).map(|m| m.len()).ok() == before.get("big.bin").map(|_| 1500u64 << 20)
+            && sums(&now).get("big.bin") == before.get("big.bin") && r.row(&big).ppm == 1_000_000;
+        let stray = if now == other { down.join("big.bin") } else { other.join("big.bin") };
+        println!("{} cut off {moment}{}: it's in {}, complete and unchanged {good}, a second copy left: {}", if good { "ok  " } else { "BAD " }, if hurry { " in a hurry" } else { "" }, if now == other { "the other drive" } else { "the first folder" }, stray.exists());
+        cut_bad += !good as u32;
+        let _ = original;
+    }
+    // One byte of the original changed while it's copied, the size the same.
+    let from = home_of(&r);
+    let to = if from == other { down.clone() } else { other.to_path_buf() };
+    let original = from.join("big.bin");
+    let _ = go(&r, &big, &to);
+    r.until("copying", 60, |r| r.row(&big).state == "moving" && r.row(&big).ppm > 100_000)?;
+    let changed = (|| -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let mut f = fs::OpenOptions::new().write(true).open(&original)?;
+        f.seek(SeekFrom::Start(7))?;
+        f.write_all(&[0x5a])
+    })();
+    println!("     one byte of the original changed while copying: {}", changed.as_ref().map_or_else(|e| format!("couldn't ({e})"), |_| "done".into()));
+    r.until("the move ends", 300, |r| r.row(&big).state != "moving")?;
+    std::thread::sleep(Duration::from_secs(5));
+    let kept = original.exists();
+    println!("{} after a changed original: the original kept {kept}, the torrent now in {}, said: {}", if changed.is_err() || kept { "ok  " } else { "BAD " }, if home_of(&r) == other { "the other drive" } else { "the first folder" }, r.said());
+    cut_bad += (changed.is_ok() && !kept) as u32;
+    r.end(false);
+    if cut_bad > 0 { Err(format!("{cut_bad} bad after cuts")) } else { Ok(()) }
+}
+
+/// Round 2, guest step 9: every file that isn't Honryuu's stays as it was.
+fn files_check(dir: &Path, exe: &Path, adapter: &str) -> Result<(), String> {
+    use honryuu::view::Source;
+    let text = |e: std::io::Error| e.to_string();
+    let (home, down, made, outside) = (dir.join("home"), dir.join("downloads"), dir.join("made"), dir.join("outside"));
+    for d in [home.join("torrents"), down.join("t"), down.join("notes"), down.join("z"), down.join("h"), down.join("locked"), outside.join("jdir")] {
+        fs::create_dir_all(d).map_err(text)?;
+    }
+    for f in ["t\\a.bin", "t\\b.bin", "one\\same\\x.bin", "two\\same\\x.bin", "z\\zz.bin", "h\\hh.bin", "j\\jj.bin", "lk.bin"] {
+        fs::create_dir_all(made.join(f).parent().unwrap()).map_err(text)?;
+        make_data(&made.join(f).to_string_lossy(), 1)?;
+    }
+    fs::copy(made.join("t\\a.bin"), made.join("a.bin")).map_err(text)?;
+    let torrent = |p: &str| make_torrent(&made.join(p).to_string_lossy(), 16384);
+    let (t, a, same1, same2, z, hl, j, lk) = (torrent("t")?, torrent("a.bin")?, torrent("one\\same")?, torrent("two\\same")?, torrent("z")?, torrent("h")?, torrent("j")?, torrent("lk.bin")?);
+    // What's there before: the torrent "t" complete, and things of somebody else's.
+    for f in ["t\\a.bin", "t\\b.bin"] {
+        fs::copy(made.join(f), down.join(f)).map_err(text)?;
+    }
+    fs::write(down.join("mine.txt"), "mine").map_err(text)?;
+    fs::write(down.join("notes\\x.txt"), "notes").map_err(text)?;
+    fs::write(down.join("z\\zz.bin"), "").map_err(text)?;
+    make_data(&outside.join("keep.bin").to_string_lossy(), 1)?;
+    fs::hard_link(outside.join("keep.bin"), down.join("h\\hh.bin")).map_err(text)?;
+    make_data(&outside.join("jdir\\jj.bin").to_string_lossy(), 1)?;
+    let junction = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(down.join("j")).arg(outside.join("jdir")).output().map_err(text)?;
+    if !junction.status.success() {
+        return Err("no junction".into());
+    }
+    fs::write(down.join("locked\\mine.txt"), "locked").map_err(text)?;
+    fs::write(down.join("locked\\lk.bin"), "somebody else's, with the same name").map_err(text)?;
+    let mut cfg = Config { download_dir: down.clone(), natpmp: false, manual_port: 41_997, dht: false, label_folders: vec!["t".into(), "locked".into()], ..Config::default() };
+    cfg.vpn = honryuu::adapters::list().iter().find(|a| a.guid.eq_ignore_ascii_case(adapter)).map(honryuu::adapters::Fingerprint::of).ok_or("that adapter isn't there")?;
+    cfg.save(&home).map_err(text)?;
+    grant_box(&home, &cfg, exe)?;
+    let deny = |on: bool| std::process::Command::new("icacls").arg(down.join("locked")).args(if on { ["/deny", "*S-1-1-0:(OI)(CI)(RX)"] } else { ["/remove:d", "*S-1-1-0"] }).output().map(|o| o.status.success()).unwrap_or(false);
+    let others = |down: &Path| {
+        let mut all = sums(down);
+        all.retain(|k, _| !k.starts_with("t\\") && !k.contains(" (2)") && !k.starts_with("same"));
+        all.extend(sums(&outside).into_iter().map(|(k, v)| (format!("outside\\{k}"), v)));
+        all
+    };
+    let theirs = others(&down);
+    println!("before: {} files that aren't Honryuu's (counted through the junction too)", theirs.len());
+    if !deny(true) {
+        return Err("couldn't lock the folder".into());
+    }
+    let mut bad = 0;
+    let mut check = |what: &str, good: bool| {
+        println!("{} {what}", if good { "ok  " } else { "BAD " });
+        bad += !good as u32;
+    };
+    let add = |r: &Running, b: &[u8], labels: &[&str]| -> Result<String, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = r.tx.send(Command::Add { source: Source::Torrent(b.to_vec()), paused: false, in_order: false, prio: Vec::new(), choose: false, labels: labels.iter().map(|l| l.to_string()).collect(), reply: tx });
+        rx.recv_timeout(Duration::from_secs(20)).map_err(|e| e.to_string())?
+    };
+    let files = |r: &Running, i: &str| -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = r.tx.send(Command::Files { id: i.into(), reply: tx });
+        rx.recv_timeout(Duration::from_secs(5)).ok().and_then(Result::ok).unwrap_or_default().into_iter().map(|f| f.path).collect()
+    };
+    let whole = |r: &Running, i: &str| r.row(i).ppm == 1_000_000 && matches!(r.row(i).state, "sharing" | "queued");
+    let r = Running::start(&home, &cfg, exe);
+    r.until("it's up", 60, |r| r.view.lock().unwrap().light.state == "silent")?;
+    let ta = add(&r, &t, &[]).or_else(|_| add(&r, &t, &[]))?;
+    r.until("the one that's there", 60, |r| whole(r, &ta))?;
+    let tb = add(&r, &a, &["t"])?;
+    check("nested folders: a torrent in a label folder inside the download folder uses the file that's there", r.until("shared", 60, |r| whole(r, &tb)).is_ok());
+    // Two with the same name, added in the same moment.
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    for (b, tx) in [(&same1, tx1), (&same2, tx2)] {
+        let _ = r.tx.send(Command::Add { source: Source::Torrent(b.clone()), paused: false, in_order: false, prio: Vec::new(), choose: false, labels: Vec::new(), reply: tx });
+    }
+    let s1 = rx1.recv_timeout(Duration::from_secs(20)).map_err(|e| e.to_string())??;
+    let s2 = rx2.recv_timeout(Duration::from_secs(20)).map_err(|e| e.to_string())??;
+    std::thread::sleep(Duration::from_secs(5));
+    let (f1, f2) = (files(&r, &s1), files(&r, &s2));
+    check(&format!("two at once: {f1:?} and {f2:?}"), !f1.is_empty() && !f2.is_empty() && f1.iter().all(|f| !f2.contains(f)));
+    for (name, b, labels) in [("a zero-byte file", &z, &[][..]), ("a hard link to a file elsewhere", &hl, &[][..]), ("a junction to a folder elsewhere", &j, &[][..]), ("a folder it can't read", &lk, &["locked"][..])] {
+        let i = add(&r, b, labels);
+        std::thread::sleep(Duration::from_secs(5));
+        let (state, f) = i.as_ref().map(|i| (r.row(i).state.to_string(), files(&r, i))).unwrap_or_default();
+        let why = i.as_ref().map(|i| r.row(i).error.clone()).unwrap_or_default();
+        println!("     {name}: {} {state} {f:?}. Its error: {why:?}. Said: {}", if i.is_ok() { "added" } else { "refused" }, r.said());
+    }
+    let _ = r.tx.send(Command::Remove { ids: vec![ta.clone()], files: true });
+    r.until("removed", 20, |r| !r.view.lock().unwrap().rows.contains_key(&ta))?;
+    std::thread::sleep(Duration::from_secs(6));
+    check(&format!("removed with its files: the shared one stays ({}), its own goes ({})", down.join("t\\a.bin").exists(), !down.join("t\\b.bin").exists()), down.join("t\\a.bin").exists() && !down.join("t\\b.bin").exists() && whole(&r, &tb));
+    r.end(false);
+    // Its record goes missing.
+    let away = dir.join("records away");
+    fs::create_dir_all(&away).map_err(text)?;
+    let mut moved = 0;
+    for e in fs::read_dir(home.join("torrents")).map_err(text)?.flatten() {
+        if e.path().extension().is_some_and(|x| x == "resume") {
+            fs::rename(e.path(), away.join(e.file_name())).map_err(text)?;
+            moved += 1;
+        }
+    }
+    let r = Running::start(&home, &cfg, exe);
+    let back = r.until("records missing", 90, |r| whole(r, &tb));
+    check(&format!("{moved} records missing: the shared file is found again"), back.is_ok());
+    r.end(false);
+    let unlocked = deny(false);
+    let now = others(&down);
+    let changed: Vec<_> = theirs.iter().filter(|(k, v)| now.get(*k) != Some(v)).map(|(k, _)| k.clone()).collect();
+    check(&format!("nothing that isn't Honryuu's changed or went away (unlocked again: {unlocked}): {changed:?}"), changed.is_empty() && unlocked);
+    check("the junction is still a junction, the hard link still one file", fs::symlink_metadata(down.join("j")).is_ok_and(|m| !m.is_dir() || m.file_type().is_symlink() || fs::read_link(down.join("j")).is_ok()) && fs::read(outside.join("keep.bin")).ok() == fs::read(down.join("h\\hh.bin")).ok());
+    if bad > 0 { Err(format!("{bad} bad")) } else { Ok(()) }
 }
 
 /// Patch 0019: a v2-only magnet must not be saved as a .torrent before its piece layers are
@@ -1331,6 +1528,7 @@ fn main() {
         Some("relocate-check") if args.len() == 5 => relocate_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4]),
         Some("reopen-check") if args.len() == 4 => reopen_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(60)),
         Some("feeds-check") if args.len() == 4 => feeds_check::feeds_check(Path::new(&args[1]), Path::new(&args[2]), &args[3]),
+        Some("files-check") if args.len() == 4 => files_check(Path::new(&args[1]), Path::new(&args[2]), &args[3]),
         Some("layers-check") if args.len() >= 6 => layers_check(Path::new(&args[1]), Path::new(&args[2]), &args[3..]),
         Some("hangup-check") if args.len() == 2 => hangup_check(args[1].parse().unwrap_or(60)),
         Some("move-check") if args.len() == 2 => move_check(Path::new(&args[1])),
