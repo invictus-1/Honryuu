@@ -516,6 +516,13 @@ vec3 world(vec2 u,float a){
   c+=vec3(1.,.34,.07)*exp(-length(sm*vec2(1.,1.3))*6.)*.85*live*(.85+.15*sin(T*1.7));
   float cl=fbm(vec2(u.x*1.3-T*.016,y*5.));
   c=mix(c,vec3(.17,.050,.040),smoothstep(.48,.78,cl)*.55*smoothstep(.45,.75,y));
+  // Ash rising through the plume, cooling as it drifts.
+  if(abs(sm.x)<.48&&sm.y>-.11){
+    vec2 ash=vec2((sm.x-.55*sm.y)*32.,sm.y*29.-T*1.35);
+    vec2 coal=fract(ash)-.5;
+    float heat=step(.70,hash(floor(ash)))*exp(-abs(sm.x-.5*sm.y)*6.)*live;
+    c+=vec3(1.,.57,.13)*exp(-dot(coal,coal)*24.)*heat;
+  }
   // the mountain
   float mx=abs(u.x-top.x);
   float m=H+.385-.40*pow(mx/.80,.66)+.045*(ridge(u.x,5.,3.)-.5);
@@ -532,7 +539,12 @@ vec3 world(vec2 u,float a){
     run=max(run,.24*exp(-abs(u.x-px)*34.));
   }
   mc+=mix(vec3(.85,.13,.02),vec3(1.,.72,.24),run)*run*(.42+.75*live);
+  float depth=top.y-y;
+  float vein=abs(fract(rock*3.+depth*1.4)-.5);
+  mc+=vec3(1.,.24,.025)*(1.-smoothstep(.012,.064,vein))*smoothstep(.025,.15,run)*live*.53;
+  mc+=vec3(.85,.19,.025)*exp(-abs(m-y)*54.)*live*.45;
   c=mix(c,mc,smoothstep(.004,-.004,y-m));
+  c+=vec3(1.,.48,.11)*exp(-length(sm*vec2(1.,4.))*19.)*live;
   // black rocks in front
   float r3=H+.012+.11*ridge(u.x,2.5,61.)*smoothstep(.05,.40,abs(u.x/a-.52));
   c=mix(c,vec3(.030,.013,.015)+vec3(.22,.045,.012)*smoothstep(.05,.0,y-H)*live,smoothstep(.003,-.003,y-r3));
