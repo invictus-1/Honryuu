@@ -327,6 +327,9 @@ vec3 world(vec2 u,float a){
   float cl=fbm(vec2(u.x*1.25-T*.010,y*5.)),e=smoothstep(.50,.505,cl)*smoothstep(.50,.62,y);
   c=mix(c,vec3(.975,.94,.85),e*.9);
   c=mix(c,vec3(.80,.22,.14),smoothstep(.125,.121,length(u-vec2(a*.79,.72))));
+  // Slender cloud cuts across the vermilion disk.
+  float silk=abs(y-.697-.005*sin(u.x*8.));
+  c=mix(c,vec3(1.,.88,.65),(.48+.32*cl)*(1.-smoothstep(.001,.006,silk))*smoothstep(.43,.21,abs(u.x-a*.79+.09)));
   // the mountain, small and far
   float mx=abs(u.x-a*.60),f=H+.31-.22*pow(mx/.36,.74);
   float cap=step(H+.195+.022*sin(u.x*95.)+.012*sin(u.x*37.),y);
@@ -363,7 +366,19 @@ vec3 picture(vec2 u,float a){
       w=mix(vec3(.975,.95,.88),w,smoothstep(foam,foam+.003,d));
       w=mix(vec3(.06,.11,.22),w,smoothstep(.0025,.0045,d));
       w=mix(vec3(.06,.11,.22),w,smoothstep(.0012,.003,abs(d-foam)));
+      // A second narrow key line follows each cut in the wood.
+      float stroke=1.-smoothstep(.016,.052,abs(st-.50));
+      w=mix(w,vec3(.08,.18,.32),stroke*.56*step(foam+.005,d));
+      float fingers=sin(x*96.+P*3.+k*5.);
+      float comb=smoothstep(.42,.98,fingers)*smoothstep(.042,.01,d-foam);
+      w=mix(w,vec3(.99,.97,.91),comb*step(foam,d)*(.24+.65*big));
       c=w;
+    }else if(i==2&&big>.12){
+      // Detached droplets with an indigo outline on the cream paper.
+      vec2 seed=vec2((x+.025*P)*21.,d*34.);
+      float dotR=length((fract(seed)-.5)*vec2(1.2,.94));
+      float spray=step(.64,hash(floor(seed)))*smoothstep(.116,.014,-d)*big;
+      c=mix(c,mix(vec3(1.,.98,.90),vec3(.08,.17,.31),smoothstep(.16,.22,dotR)),spray*(1.-smoothstep(.20,.30,dotR)));
     }
   }
   // grain of the wood and the paper
