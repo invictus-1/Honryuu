@@ -3471,6 +3471,9 @@ impl Supervisor {
             // For libtorrent the time something is shared is no change worth saving. If
             // that time counts, everything is saved twice an hour.
             self.saves = self.saves.wrapping_add(1);
+            if self.saves % 10 == 0 && self.moving.is_none() {
+                relocate::retry_later(self.torrents_dir());
+            }
             let all = self.cfg.stop_minutes > 0 && self.saves % 30 == 0;
             self.send(ToWorker::SaveResume { only_if_needed: !all });
             self.save_order();

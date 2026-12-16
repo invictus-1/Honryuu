@@ -91,7 +91,11 @@ impl Drop for Key {
 
 fn dpapi(data: &[u8], lock: bool) -> Option<Vec<u8>> {
     // Not a secret: only keeps other programs' locked data and ours apart.
-    let own = b"Honryuu records 1";
+    protect(data, lock, b"Honryuu records 1")
+}
+
+pub(crate) fn protect(data: &[u8], lock: bool, own: &[u8]) -> Option<Vec<u8>> {
+    if data.len() > u32::MAX as usize { return None; }
     let blob = |b: &[u8]| CRYPT_INTEGER_BLOB { cbData: b.len() as u32, pbData: b.as_ptr() as *mut u8 };
     let (input, own) = (blob(data), blob(own));
     let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };

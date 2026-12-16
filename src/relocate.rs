@@ -442,21 +442,162 @@ fn give_name(from: &Path, to: &Path) -> io::Result<()> {
     ok(unsafe { MoveFileExW(raw(from).as_ptr(), raw(to).as_ptr(), 0) })
 }
 
+// A failed copy can leave several files on a drive that has just disappeared.
+// Record identity from CopyFileEx's handles, never from the name we hoped to get.
+// Only rollback can put these on the retry list. Losing a record leaves the file.
+fn identity(h: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h, &mut info) } == 0
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+        || info.nNumberOfLinks != 1 || info.dwVolumeSerialNumber == 0
+        || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0) {
+        return None;
+    }
+    Some(format!("{:08x}{:08x}{:08x}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+fn evidence(note: &Path) -> PathBuf {
+    // Separate stream on the working note. Committing a move replaces the
+    // note and retires its evidence. A filesystem without streams keeps copies.
+    let mut name = note.as_os_str().to_owned();
+    name.push(":HonryuuCopy");
+    name.into()
+}
+
+fn record_copy(note: &Path, index: usize, source: windows_sys::Win32::Foundation::HANDLE,
+    output: windows_sys::Win32::Foundation::HANDLE) -> Option<()> {
+    use std::io::Write;
+    let (a, b) = (identity(source)?, identity(output)?);
+    let mut f = fs::OpenOptions::new().append(true).create(true).open(evidence(note)).ok()?;
+    writeln!(f, "{index}\t{a}\t{b}").ok()?;
+    f.sync_all().ok()
+}
+
+// Only plain local files with one data stream. In particular a file with extra
+// data or an internet mark stays in place for inspection.
+fn plain_file(path: &Path, disposing: bool) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Component;
+    if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        || !path.is_absolute() || path.components().any(|c| c == Component::ParentDir)
+        || path.to_str()?.get(2..)?.contains([':', '\r', '\n', '\t', '\0'])
+        || store::on_the_network(path.to_str()?) || !moving::no_links(path, &mut HashSet::new()) {
+        return None;
+    }
+    let mut options = fs::File::options();
+    options.access_mode(0x80000000 | if disposing { DELETE } else { 0 })
+        .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(path).ok()?;
+    let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
+    unsafe {
+        let h = FindFirstStreamW(raw(path).as_ptr(), FindStreamInfoStandard, &mut data as *mut _ as _, 0);
+        if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE { return None; }
+        let unnamed = data.cStreamName.starts_with(&crate::wide("::$DATA"));
+        let only = FindNextStreamW(h, &mut data as *mut _ as _) == 0
+            && windows_sys::Win32::Foundation::GetLastError() == windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
+        FindClose(h);
+        if !unnamed || !only { return None; }
+    }
+    Some(file)
+}
+
+fn same_prefix(mut from: &fs::File, mut to: &fs::File) -> io::Result<bool> {
+    use std::io::Read;
+    let mut left = to.metadata()?.len();
+    if left > from.metadata()?.len() { return Ok(false); }
+    let (mut a, mut b) = (vec![0u8; 128 << 10], vec![0u8; 128 << 10]);
+    while left != 0 {
+        let n = left.min(a.len() as u64) as usize;
+        from.read_exact(&mut a[..n])?;
+        to.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] { return Ok(false); }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
+fn clear_verified(line: &str) -> Option<()> {
+    use std::os::windows::io::AsRawHandle;
+    let mut fields = line.split('\t');
+    let (a, b) = (fields.next()?, fields.next()?);
+    let (original, staged) = (Path::new(fields.next()?), Path::new(fields.next()?));
+    if fields.next().is_some() || !staged.file_name()?.to_str()?.ends_with(COPY) || a == b {
+        return None;
+    }
+    let src = plain_file(original, false)?;
+    let dst = plain_file(staged, true)?;
+    if identity(src.as_raw_handle())? != a || identity(dst.as_raw_handle())? != b
+        || !same_prefix(&src, &dst).ok()? || identity(dst.as_raw_handle())? != b {
+        return None;
+    }
+    // Act on the handle just compared. Never reopen a path for deletion.
+    let mut dispose = FILE_DISPOSITION_INFO { DeleteFile: true };
+    ok(unsafe { SetFileInformationByHandle(dst.as_raw_handle(), FileDispositionInfo,
+        &mut dispose as *mut _ as _, size_of::<FILE_DISPOSITION_INFO>() as u32) }).ok()
+}
+
+pub fn retry_later(torrents: PathBuf) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Relaxed) { return; }
+    if std::thread::Builder::new().spawn(move || {
+        retry_copies(&torrents);
+        BUSY.store(false, Relaxed);
+    }).is_err() {
+        BUSY.store(false, Relaxed);
+    }
+}
+
+fn retry_copies(torrents: &Path) {
+    for f in fs::read_dir(torrents).into_iter().flatten().flatten() {
+        let path = f.path();
+        if path.extension().is_none_or(|x| x != "copy-list") || !moving::no_links(&path, &mut HashSet::new()) {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+        let label = format!("Honryuu copies 1 {name}");
+        let Ok(locked) = fs::read(&path) else { continue };
+        let Some(text) = crate::crypto::protect(&locked, false, label.as_bytes()).and_then(|b| String::from_utf8(b).ok()) else { continue };
+        let Some(body) = text.strip_prefix("Honryuu copies 1\n") else { continue };
+        let mut pending = String::from("Honryuu copies 1\n");
+        let mut changed = false;
+        for line in body.lines() {
+            if clear_verified(line).is_some() {
+                changed = true;
+            } else {
+                pending.push_str(line);
+                pending.push('\n');
+            }
+        }
+        if changed {
+            if let Some(sealed) = crate::crypto::protect(pending.as_bytes(), true, label.as_bytes()) {
+                write_whole(&path, &sealed);
+            }
+        }
+    }
+}
+
 struct Copying<'a> {
+    note: &'a Path,
+    index: usize,
+    recorded: AtomicBool,
     p: &'a Progress,
     before: u64,
 }
 
-unsafe extern "system" fn copied(_: i64, done: i64, _: i64, _: i64, _: u32, _: LPPROGRESS_ROUTINE_CALLBACK_REASON, _: windows_sys::Win32::Foundation::HANDLE, _: windows_sys::Win32::Foundation::HANDLE, data: *const core::ffi::c_void) -> u32 {
+unsafe extern "system" fn copied(_: i64, done: i64, _: i64, _: i64, _: u32, _: LPPROGRESS_ROUTINE_CALLBACK_REASON, source: windows_sys::Win32::Foundation::HANDLE, output: windows_sys::Win32::Foundation::HANDLE, data: *const core::ffi::c_void) -> u32 {
     let c = &*(data as *const Copying);
+    if !c.recorded.swap(true, Relaxed) {
+        let _ = record_copy(c.note, c.index, source, output);
+    }
     c.p.done.store(c.before + done.max(0) as u64, Relaxed);
     c.p.stop.load(Relaxed) as u32 // 1 = cancel
 }
 
 /// With everything that belongs to it, also Windows' mark for files from the
 /// internet. Returns when it's really on the disk.
-fn copy(from: &Path, to: &Path, p: &Progress) -> io::Result<()> {
-    let c = Copying { p, before: p.done.load(Relaxed) };
+fn copy(from: &Path, to: &Path, p: &Progress, note: &Path, index: usize) -> io::Result<()> {
+    let c = Copying { p, note, index, recorded: AtomicBool::new(false), before: p.done.load(Relaxed) };
     let len = fs::metadata(from)?.len();
     ok(unsafe { CopyFileExW(raw(from).as_ptr(), raw(to).as_ptr(), Some(copied), &c as *const _ as _, std::ptr::null_mut(), COPY_FILE_FAIL_IF_EXISTS) })?;
     p.done.store(c.before + len, Relaxed);
@@ -523,7 +664,7 @@ impl Plan {
     }
 
     /// Everything up to the moment that counts.
-    fn work(&self, home: &Path, p: &Progress) -> io::Result<()> {
+    fn work(&self, home: &Path, p: &Progress, note: &Path) -> io::Result<()> {
         let other = |e: String| io::Error::other(e);
         for (_, to) in &self.steps {
             if let Some(d) = to.parent() {
@@ -536,7 +677,7 @@ impl Plan {
         let grant = |at: &Path| sandbox::grant(at, &sid, sandbox::Access::Modify).map_err(other);
         self.places.iter().filter(|d| d.is_dir()).try_for_each(|d| grant(d))?;
         p.all.store(if self.copy { self.bytes } else { self.steps.len() as u64 }, Relaxed);
-        for (from, to) in &self.steps {
+        for (index, (from, to)) in self.steps.iter().enumerate() {
             if p.stop.load(Relaxed) {
                 return Err(io::Error::other(STOPPED));
             }
@@ -545,7 +686,7 @@ impl Plan {
                 let before = p.done.load(Relaxed);
                 patient(Some(&p.stop), || {
                     p.done.store(before, Relaxed);
-                    copy(from, &to, p)
+                    copy(from, &to, p, note, index)
                 })?;
             } else {
                 patient(Some(&p.stop), || give_name(from, to))?;
@@ -565,15 +706,47 @@ impl Plan {
     }
 
     /// Before that moment: everything back. False if that doesn't work now.
-    fn undo(&self) -> bool {
+    fn undo(&self, note: &Path) -> bool {
+        if self.copy {
+            // Each entry came from a successful create-new operation, never
+            // from a directory scan or from a file already at the destination.
+            let proofs = fs::read_to_string(evidence(note)).unwrap_or_default();
+            let mut pending = String::from("Honryuu copies 1\n");
+            let mut count = 0;
+            for line in proofs.lines() {
+                let Some((n, ids)) = line.split_once('\t') else { continue };
+                let Some((from, to)) = n.parse::<usize>().ok().and_then(|i| self.steps.get(i)) else { continue };
+                let file = part(to);
+                let (Some(src), Some(dst)) = (from.to_str(), file.to_str()) else { continue };
+                if src.contains(['\r', '\n', '\t']) || dst.contains(['\r', '\n', '\t']) { continue; }
+                let row = format!("{ids}\t{src}\t{dst}");
+                if clear_verified(&row).is_none() {
+                    pending.push_str(&row);
+                    pending.push('\n');
+                    count += 1;
+                }
+            }
+            if count != 0 {
+                use std::io::Write;
+                let name = crate::rand::name();
+                let list = note.with_file_name(format!("{name}.copy-list"));
+                let label = format!("Honryuu copies 1 {name}");
+                let Some(sealed) = crate::crypto::protect(pending.as_bytes(), true, label.as_bytes()) else { return false };
+                if fs::OpenOptions::new().create_new(true).write(true).open(list)
+                    .and_then(|mut f| { f.write_all(&sealed)?; f.sync_all() }).is_err() {
+                    return false;
+                }
+            }
+            if count == 0 && !proofs.is_empty() {
+                sweep(self.steps.iter().map(|s| &s.1), &self.folder);
+            }
+            return true;
+        }
         let mut all = true;
         // Both folders are there: then a file that's in neither was taken away by somebody else.
         let drives = self.old.is_dir() && self.folder.is_dir();
         for (from, to) in self.steps.iter().rev() {
-            if self.copy {
-                // The old one was never touched.
-                let _ = patient(None, || if there(&part(to)) { fs::remove_file(part(to)) } else { Ok(()) });
-            } else if !there(from) && !(drives && !there(to)) {
+            if !there(from) && !(drives && !there(to)) {
                 all &= there(to) && from.parent().is_some_and(|d| fs::create_dir_all(d).is_ok()) && patient(None, || give_name(to, from)).is_ok();
             }
         }
@@ -639,7 +812,7 @@ impl Plan {
             let _ = fs::remove_file(&note);
             return Outcome::Back("Honryuu couldn't write down what it's about to do. Is the disk full?".into());
         }
-        let mut r = self.work(home, p);
+        let mut r = self.work(home, p, &note);
         if r.is_ok() && !self.write(&note, true) {
             r = Err(io::Error::other("couldn't be written down"));
         }
@@ -648,7 +821,7 @@ impl Plan {
             if !stopped {
                 tell(Problem::Moving, &e);
             }
-            if !self.undo() {
+            if !self.undo(&note) {
                 return Outcome::Stuck;
             }
             let _ = fs::remove_file(&note);
@@ -684,11 +857,13 @@ pub fn settle(torrent: &Path, plan: &Plan) -> bool {
 /// At the start: goes on with what was cut off. What can't be done now (its
 /// drive isn't there) keeps its note.
 pub fn recover(torrents: &Path) {
+    // Retrying can mean comparing large files. Never hold up the VPN watcher.
+    retry_later(torrents.to_owned());
     for note in fs::read_dir(torrents).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == NOTE)) {
         let torrent = note.with_extension("torrent");
         let Some((plan, done)) = Plan::read(&note) else { continue };
         let fixed = match done {
-            false => plan.undo() && fs::remove_file(&note).is_ok(),
+            false => plan.undo(&note) && fs::remove_file(&note).is_ok(),
             true => plan.complete().is_some() && (settle(&torrent, &plan) || (!torrent.exists() && fs::remove_file(&note).is_ok())),
         };
         crate::log!("a move that was cut off: {}", if fixed { if done { "finished" } else { "taken back" } } else { "can't go on now" });
@@ -788,12 +963,17 @@ mod tests {
                         assert!(p.write(&note, false));
                         for (from, to) in &p.steps[..steps_done] {
                             fs::create_dir_all(to.parent().unwrap()).unwrap();
-                            if copy { fs::copy(from, part(to)).map(|_| ()).unwrap() } else { give_name(from, to).unwrap() }
+                            if copy {
+                                let index = p.steps.iter().position(|(f, _)| f == from).unwrap();
+                                super::copy(from, &part(to), &Progress::default(), &note, index).unwrap();
+                            } else { give_name(from, to).unwrap() }
                         }
                         // Half a copy of the next one.
                         if let (true, Some((_, to))) = (copy, p.steps.get(steps_done)) {
                             fs::create_dir_all(to.parent().unwrap()).unwrap();
-                            fs::write(part(to), "x").unwrap();
+                            // An unrelated partial must not be considered ours.
+                            let unknown = part(to);
+                            fs::write(&unknown, "x").unwrap();
                         }
                         if done {
                             assert!(p.write(&note, true));
@@ -804,7 +984,20 @@ mod tests {
                         }
                         recover(note.parent().unwrap());
                         let (full, bare) = if done { (dir.join("new"), j.old.clone()) } else { (j.old.clone(), dir.join("new")) };
-                        assert_eq!((all(&full), all(&bare)), (WHOLE.map(String::from).to_vec(), vec![]), "{copy} {steps_done} {done} {after}");
+                        assert_eq!(all(&full), WHOLE.map(String::from).to_vec(), "{copy} {steps_done} {done} {after}");
+                        if copy && !done && steps_done < 2 {
+                            assert_eq!(fs::read(part(&p.steps[steps_done].1)).unwrap(), b"x");
+                            for (_, to) in &p.steps[..steps_done] {
+                                assert!(!part(to).exists());
+                            }
+                        } else {
+                            // Unverified empty destination folders may remain after a cut.
+                            if copy && !done {
+                                assert!(p.steps.iter().all(|(_, to)| !part(to).exists()));
+                            } else {
+                                assert!(all(&bare).is_empty());
+                            }
+                        }
                         assert_eq!(fs::read(full.join("t\\a.txt")).unwrap(), b"aaaaa");
                         assert!(!note.exists() && Prefs::load(&j.torrent).unwrap().folder == full);
                         fs::remove_dir_all(dir).unwrap();
@@ -812,6 +1005,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_replacement_is_not_our_temporary_file() {
+        use std::os::windows::io::AsRawHandle;
+        let (dir, j) = set_up("identity");
+        let src = j.old.join("t\\a.txt");
+        let dst = dir.join("new\\test.honryuu-copy");
+        fs::write(&dst, "aaaaa").unwrap();
+        let id = |p: &Path| identity(fs::File::open(p).unwrap().as_raw_handle()).unwrap();
+        let receipt = format!("{}\t{}\t{}\t{}", id(&src), id(&dst), src.display(), dst.display());
+        fs::rename(&dst, dir.join("old")).unwrap();
+        fs::write(&dst, "aaaaa").unwrap();
+        assert!(clear_verified(&receipt).is_none());
+        assert_eq!(fs::read(&dst).unwrap(), b"aaaaa");
     }
 
     #[test]
