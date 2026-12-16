@@ -561,9 +561,9 @@ fn watch_firewall(app: AppHandle) {
         let before = lock(&FIREWALL).replace(now);
         if before != Some(now) {
             let words = match now {
-                firewall::Lock::Missing => Some("The extra firewall lock is gone. Honryuu still keeps to the VPN by itself, but the second lock isn't there any more. If you didn't remove it, another program did: run the setup again to put it back."),
-                firewall::Lock::Changed => Some("The extra firewall lock was changed: some of its rules are missing or switched off. Honryuu still keeps to the VPN by itself. If you didn't do this, run the setup again to put it back."),
-                firewall::Lock::Unreadable if before == Some(firewall::Lock::On) => Some("Windows doesn't say any more whether the extra firewall lock is there. Honryuu still keeps to the VPN by itself."),
+                firewall::Lock::Missing => Some("The extra firewall lock is gone. Check that Only download through a VPN is on. Run the setup again to restore the rules."),
+                firewall::Lock::Changed => Some("The extra firewall lock has changed. Check Windows Firewall, the four rules and your VPN setting."),
+                firewall::Lock::Unreadable if before == Some(firewall::Lock::On) => Some("Windows couldn't confirm the extra firewall lock. Check your VPN setting."),
                 _ => None,
             };
             if let Some(w) = words {

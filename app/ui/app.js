@@ -1105,8 +1105,8 @@ async function updates(button) {
 function firewallRow(c) {
   const row = (note, ...put) => set("Extra firewall lock", note, ...put);
   switch (c.firewall) {
-    case "on": return row("On. The download part can't use the network cable or Wi-Fi at all, only a VPN.");
-    case "changed": return row("Changed: some of its rules are missing or switched off. Run the setup again to put it back.");
+    case "on": return row("Wired and Wi-Fi rules are on. They don't cover mobile broadband and can block a TAP VPN.");
+    case "changed": return row("Check Windows Firewall and the four rules. Some protection is missing or has changed.");
     case "unreadable": return row("Windows doesn't say right now whether it's there.");
     case "missing": {
       const b = h("button.plain", { onclick: () => invoke("firewall_forget").then(() => { b.closest(".set").remove(); }).catch(bad) }, "I removed it");
@@ -1128,7 +1128,7 @@ function vpnRule(c) {
   const sure = () => box(close => [
     h("h2", {}, "Are you sure?"),
     h("p", {}, "Honryuu then uses your PC's own internet connection, also for torrents in the queue and ones from your watched folder. The light says “No VPN” as long as it's off, and you can switch it back on here at any time."),
-    h("div.inside", {}, h("span.hint", {}, c.firewall === "on" ? "The extra firewall lock you added while installing is on: it lets Honryuu through a VPN only, so nothing flows without one until you remove it with the setup." : "If you added the extra firewall lock while installing, it still lets Honryuu through a VPN only, and nothing flows without one.")),
+    h("div.inside", {}, h("span.hint", {}, "The optional firewall rules cover wired and Wi-Fi connections. They don't cover mobile broadband or guarantee that your traffic uses a VPN.")),
     h("footer", {}, h("span.left"), keep(close), h("button.bad", { onclick: () => { close(); put(false); } }, "Download without a VPN")),
   ]);
   b.addEventListener("click", () => c.require_vpn ? box(close => [

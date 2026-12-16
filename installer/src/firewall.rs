@@ -53,18 +53,38 @@ fn ours(rules: &INetFwRules) -> Result<Vec<(String, bool)>> {
     let id = box_id()?;
     let mut found = Vec::new();
     unsafe {
+        let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
+        let mut profiles_on = true;
+        for profile in [NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC] {
+            profiles_on &= policy.get_FirewallEnabled(profile)? == VARIANT_TRUE;
+        }
         let all: IEnumVARIANT = rules._NewEnum()?.cast()?;
         loop {
             let mut v = [VARIANT::default()];
             let mut n = 0;
-            if all.Next(&mut v, &mut n).is_err() || n == 0 {
+            let status = all.Next(&mut v, &mut n);
+            status.ok()?;
+            if n == 0 {
                 break;
             }
             let Ok(rule) = IDispatch::try_from(&v[0]).and_then(|d| d.cast::<INetFwRule3>()) else { continue };
-            if rule.Grouping().is_ok_and(|g| g == GROUP) {
-                let works = rule.Enabled().is_ok_and(|e| e == VARIANT_TRUE) && rule.Action().is_ok_and(|a| a == NET_FW_ACTION_BLOCK) && rule.LocalAppPackageId().is_ok_and(|i| i == id);
-                found.push((rule.Name()?.to_string(), works));
+            let title = rule.Name()?.to_string();
+            let Some(i) = WAYS.iter().flat_map(|(way, kind)| DIRECTIONS.iter().map(move |(d, direction)| (name(way, d), *kind, *direction)))
+                .find(|(expected, _, _)| expected.eq_ignore_ascii_case(&title)) else { continue };
+            let (_, kind, direction) = i;
+            let belongs_to_box = rule.Grouping()? == GROUP && rule.LocalAppPackageId()? == id;
+            // Windows removes by name. A collision leaves both rules untouched.
+            if !belongs_to_box || found.iter().any(|(old, _): &(String, bool)| old.eq_ignore_ascii_case(&title)) {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
             }
+            let works = profiles_on && belongs_to_box && rule.Enabled()? == VARIANT_TRUE
+                && rule.Action()? == NET_FW_ACTION_BLOCK && rule.Direction()? == direction
+                && rule.InterfaceTypes()?.to_string().eq_ignore_ascii_case(kind)
+                && rule.Profiles()? & 7 == 7 && rule.Protocol()? == NET_FW_IP_PROTOCOL_ANY.0
+                && rule.LocalAddresses()? == "*" && rule.RemoteAddresses()? == "*"
+                && rule.ApplicationName()?.is_empty() && rule.ServiceName()?.is_empty()
+                && rule.Interfaces()?.Anonymous.Anonymous.vt == windows::Win32::System::Variant::VT_EMPTY;
+            found.push((title, works));
         }
     }
     Ok(found)
@@ -105,7 +125,7 @@ fn add_all() -> Result<()> {
                 let r: INetFwRule3 = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
                 r.SetName(&BSTR::from(name(way, direction)))?;
                 r.SetGrouping(&BSTR::from(GROUP))?;
-                r.SetDescription(&BSTR::from("Keeps Honryuu's download part off your cable and Wi-Fi, so only a VPN is left."))?;
+                r.SetDescription(&BSTR::from("Keeps Honryuu's download part off wired and Wi-Fi connections."))?;
                 r.SetDirection(d)?;
                 r.SetAction(NET_FW_ACTION_BLOCK)?;
                 r.SetLocalAppPackageId(&id)?;

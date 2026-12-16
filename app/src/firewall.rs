@@ -72,17 +72,34 @@ fn rules() -> windows::core::Result<Vec<(String, bool)>> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
+        let mut profiles_on = true;
+        for profile in [NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC] {
+            profiles_on &= policy.get_FirewallEnabled(profile)? == VARIANT_TRUE;
+        }
         let all: IEnumVARIANT = policy.Rules()?._NewEnum()?.cast()?;
         loop {
             let mut v = [VARIANT::default()];
             let mut n = 0;
-            if all.Next(&mut v, &mut n).is_err() || n == 0 {
+            let status = all.Next(&mut v, &mut n);
+            status.ok()?;
+            if n == 0 {
                 break;
             }
             let Ok(rule) = IDispatch::try_from(&v[0]).and_then(|d| d.cast::<INetFwRule3>()) else { continue };
             if rule.Grouping().is_ok_and(|g| g == GROUP) {
-                let works = rule.Enabled().is_ok_and(|e| e == VARIANT_TRUE) && rule.Action().is_ok_and(|a| a == NET_FW_ACTION_BLOCK) && rule.LocalAppPackageId().is_ok_and(|i| i == id);
-                found.push((rule.Name()?.to_string(), works));
+                let title = rule.Name()?.to_string();
+                let Some(i) = NAMES.iter().position(|n| *n == title) else { continue };
+                let kind = if i < 2 { "Lan" } else { "Wireless" };
+                let direction = if i % 2 == 0 { NET_FW_RULE_DIR_OUT } else { NET_FW_RULE_DIR_IN };
+                let belongs_to_box = rule.LocalAppPackageId()? == id;
+                let works = profiles_on && belongs_to_box && rule.Enabled()? == VARIANT_TRUE
+                    && rule.Action()? == NET_FW_ACTION_BLOCK && rule.Direction()? == direction
+                    && rule.InterfaceTypes()?.to_string().eq_ignore_ascii_case(kind)
+                    && rule.Profiles()? & 7 == 7 && rule.Protocol()? == NET_FW_IP_PROTOCOL_ANY.0
+                    && rule.LocalAddresses()? == "*" && rule.RemoteAddresses()? == "*"
+                    && rule.ApplicationName()?.is_empty() && rule.ServiceName()?.is_empty()
+                    && rule.Interfaces()?.Anonymous.Anonymous.vt == windows::Win32::System::Variant::VT_EMPTY;
+                found.push((title, works));
             }
         }
     }
@@ -92,7 +109,7 @@ fn rules() -> windows::core::Result<Vec<(String, bool)>> {
 /// What the rules say, with what was seen before.
 pub fn judge(found: Option<&[(String, bool)]>, seen_before: bool) -> Lock {
     let Some(found) = found else { return Lock::Unreadable };
-    let whole = NAMES.iter().all(|n| found.iter().any(|(m, works)| *works && m == n));
+    let whole = found.len() == NAMES.len() && NAMES.iter().all(|n| found.iter().any(|(m, works)| *works && m == n));
     match (whole, found.is_empty(), seen_before) {
         (true, _, _) => Lock::On,
         (false, true, true) => Lock::Missing,
@@ -129,6 +146,9 @@ mod tests {
         assert_eq!(judge(Some(&[]), true), Lock::Missing);
         assert_eq!(judge(Some(&[]), false), Lock::None);
         assert_eq!(judge(Some(&all[..3]), true), Lock::Changed);
+        let mut duplicate = all.clone();
+        duplicate.push(all[0].clone());
+        assert_eq!(judge(Some(&duplicate), true), Lock::Changed);
         let mut off = all.clone();
         off[2].1 = false;
         assert_eq!(judge(Some(&off), false), Lock::Changed);

@@ -60,7 +60,7 @@ crate::problems! {
     StartWith = 57, "Starting with Windows", "Windows didn't accept the change.", "Try it again in the settings. If that doesn't help, restart the PC first.";
     ClockIcon = 58, "The icon next to the clock", "It couldn't be shown.", "Downloads aren't affected. Starting Honryuu again brings the window back.";
     Moving = 59, "Moving or renaming a torrent", "Its files couldn't be moved.", "Nothing is lost. Check that both drives are connected, that the new folder has enough room, and that no other program uses the files. Then try again.";
-    FirewallLock = 61, "The extra firewall lock", "It was there before, and now it's missing or changed.", "Honryuu still keeps to the VPN by itself. If you didn't remove it, run the setup again to put it back.";
+    FirewallLock = 61, "The extra firewall lock", "It was there before, and now it's missing or changed.", "Check Windows Firewall, the four rules and your VPN setting.";
     LeakCheck = 65, "The leak check", "Its server couldn't be asked through the VPN, or answered oddly.", "Nothing changed. Try again in a little while.";
     UpdateReach = 62, "Checking for updates", "GitHub couldn't be reached through the VPN.", "Check that the VPN is connected, then try again in a little while.";
     UpdateRefused = 63, "Checking for updates", "What came back wasn't Honryuu's signed setup, so it wasn't used.", "Nothing was changed. Try again later.";
