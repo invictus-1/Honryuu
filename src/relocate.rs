@@ -207,7 +207,12 @@ pub fn beside(folder: &Path, files: &[crate::view::FileRow], others: &std::colle
         let p = p.to_string_lossy().to_lowercase();
         others.iter().any(|o| o.strip_prefix(&p).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
     };
-    let new = (2..1000).map(|n| format!("{stem} ({n}){end}")).find(|n| !there(&folder.join(n)) && !used(&folder.join(n)))?;
+    let new = (2..1000).map(|n| format!("{stem} ({n}){end}")).find(|n| {
+        let path = folder.join(n);
+        moving::no_links(&path, &mut HashSet::new())
+            && fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && !path.ancestors().any(|p| others.contains(&low(p))) && !used(&path)
+    })?;
     let mut names = vec![String::new(); files.last()?.index + 1];
     for f in files {
         *names.get_mut(f.index)? = f.path.split_once('\\').map_or(new.clone(), |(_, rest)| format!("{new}\\{rest}"));

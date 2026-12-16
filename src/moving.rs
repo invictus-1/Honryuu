@@ -188,6 +188,14 @@ pub fn name_ok(rel: &str) -> bool {
         && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+pub(crate) fn reserved_top(torrent: &[u8]) -> Option<String> {
+    let t = Reader::all(torrent)?;
+    let info = t.get("info")?;
+    let name = std::str::from_utf8(info.bytes("name")).ok()?;
+    (name_ok(name) && !name.contains('\\') && !name.contains(crate::proto::is_hidden)
+        && name.chars().count() <= 200 && info.get("name.utf-8").is_none()).then(|| name.to_string())
+}
+
 impl Old {
     fn from(file: PathBuf, seen: Vec<u8>, stored: Option<Vec<u8>>) -> Result<Old, Why> {
         let torrent: Vec<u8>;

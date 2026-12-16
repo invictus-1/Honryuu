@@ -1103,7 +1103,7 @@ impl Supervisor {
             prefs.forced = false;
             prefs.save(&f);
         }
-        if prefs.look && !magnet && is_free(&bytes, &f, &prefs.folder, &self.others_places(&f)) {
+        if prefs.look && !magnet && self.others_places(&f).is_some_and(|other| is_free(&bytes, &f, &prefs.folder, &other)) {
             prefs.look = false;
             prefs.save(&f);
         }
@@ -1574,7 +1574,10 @@ impl Supervisor {
     /// else: then it gets a place of its own, and nothing is overwritten.
     fn look_at(&mut self, id: &str, files: &[FileRow]) {
         let others = match self.torrents.get(id) {
-            Some(t) => self.others_places(&t.file),
+            Some(t) => match self.others_places(&t.file) {
+                Some(paths) => paths,
+                None => return, // still held for a look, retry when the list is readable
+            },
             None => return,
         };
         let Some(t) = self.torrents.get_mut(id).filter(|t| t.prefs.look && !t.again) else { return };
@@ -1583,9 +1586,21 @@ impl Supervisor {
         // before may find half a file of its own. A whole, right file two of them share is never written.
         let foreign = |f: &FileRow| {
             f.size > 0 && {
-                let len = store::inside(&t.prefs.folder, &f.path).and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len());
-                let shared = others.contains(&t.prefs.folder.join(&f.path).to_string_lossy().to_lowercase());
-                if shared || !t.known { (shared || len > 0) && f.done < f.size } else { f.done == 0 && len > f.size as u64 }
+                let path = t.prefs.folder.join(&f.path);
+                if !moving::name_ok(&f.path) || !moving::no_links(&path, &mut HashSet::new()) {
+                    return true;
+                }
+                let len = match fs::symlink_metadata(&path) {
+                    Ok(m) if m.is_file() => Some(m.len()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    _ => return true,
+                };
+                let shared = reserved(&path, &others);
+                if shared || !t.known {
+                    (shared || len.is_some()) && (f.done < f.size || len.is_some_and(|n| n != f.size as u64))
+                } else {
+                    f.done == 0 && len.is_some_and(|n| n > f.size as u64)
+                }
             }
         };
         if !files.is_empty() && !files.iter().any(foreign) {
@@ -1614,17 +1629,32 @@ impl Supervisor {
     /// Where the other torrents in the list keep their files, in small letters. Read from the
     /// torrents' folder, as this is also asked while they're taken in at the start. A magnet link
     /// whose files aren't known yet looks for itself once they are.
-    fn others_places(&self, me: &Path) -> HashSet<String> {
+    fn others_places(&self, me: &Path) -> Option<HashSet<String>> {
         let mut all = HashSet::new();
-        for f in fs::read_dir(self.torrents_dir()).into_iter().flatten().flatten().map(|e| e.path()) {
+        for entry in fs::read_dir(self.torrents_dir()).ok()? {
+            let f = entry.ok()?.path();
             if f == me || !is_torrent(&f) {
                 continue;
             }
-            if let Some(places) = Prefs::load(&f).and_then(|p| relocate::own_places(&f, &p.folder)) {
+            let folder = Prefs::load(&f)?.folder;
+            if let Some(places) = relocate::own_places(&f, &folder) {
                 all.extend(places.iter().map(|p| p.to_string_lossy().to_lowercase()));
+            } else {
+                // A readable v2 file may have no v1 file list. Reserve the
+                // entire top entry instead. Unreadable records must wait.
+                let top = moving::reserved_top(&fs::read(&f).ok()?)?;
+                all.insert(folder.join(top).to_string_lossy().to_lowercase());
+                match fs::read_to_string(f.with_extension("names")) {
+                    Ok(n) => for path in n.lines().filter(|p| !p.is_empty()) {
+                        if !moving::name_ok(path) { return None; }
+                        all.insert(folder.join(path).to_string_lossy().to_lowercase());
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
             }
         }
-        all
+        Some(all)
     }
 
     /// Which of these files another torrent in the list has too, in small letters.
@@ -3582,6 +3612,10 @@ fn wait_for_choice(prefs: &mut Prefs, torrent: &[u8]) -> bool {
     held
 }
 
+fn reserved(path: &Path, others: &HashSet<String>) -> bool {
+    path.ancestors().any(|p| others.contains(&p.to_string_lossy().to_lowercase()))
+}
+
 fn is_torrent(file: &Path) -> bool {
     file.extension().is_some_and(|x| x == "torrent")
 }
@@ -3594,10 +3628,13 @@ fn is_torrent(file: &Path) -> bool {
 /// real file), long parts (cut short) or two names that differ in capitals only (one gets ".1").
 fn is_free(torrent: &[u8], file: &Path, folder: &Path, others: &HashSet<String>) -> bool {
     let plain = |p: &str| moving::name_ok(p) && !p.contains(crate::proto::is_hidden) && p.split('\\').all(|part| part.chars().count() <= 200);
-    let free = |p: &Path| fs::symlink_metadata(p).is_err() && !others.contains(&p.to_string_lossy().to_lowercase());
+    let mut known = HashSet::new();
+    let mut free = |p: &Path| moving::no_links(p, &mut known)
+        && fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && !reserved(p, others);
     let Some(list) = moving::files_of(torrent) else { return false };
     let mut seen = HashSet::new();
-    !file.with_extension("names").exists()
+    matches!(file.with_extension("names").try_exists(), Ok(false))
         && list.iter().all(|f| !f.filler && plain(&f.path) && seen.insert(f.path.to_lowercase()) && free(&folder.join(&f.path)))
 }
 
@@ -3994,8 +4031,8 @@ mod attack {
         let other = s.torrents_dir().join("y.torrent");
         fs::write(&other, TWO_FILES).unwrap();
         assert!(Prefs { added: 6, folder: empty.clone(), look: true, ..Prefs::default() }.save(&other));
-        assert!(is_free(TWO_FILES.as_bytes(), &other, &empty, &s.others_places(&other)));
-        assert!(!is_free(TWO_FILES.as_bytes(), &file, &empty, &s.others_places(&file)));
+        assert!(is_free(TWO_FILES.as_bytes(), &other, &empty, &s.others_places(&other).unwrap()));
+        assert!(!is_free(TWO_FILES.as_bytes(), &file, &empty, &s.others_places(&file).unwrap()));
         // Whole and right for both (the other one finished there): they share it, nothing is written.
         let t = s.torrents.get_mut(&id).unwrap();
         (t.prefs.folder, t.prefs.look, t.again) = (empty.clone(), true, false);
@@ -4008,7 +4045,9 @@ mod attack {
         assert_eq!(fs::read_to_string(file.with_extension("names")).unwrap(), "t (2)\\a.txt\nt (2)\\sub\\b.mp4");
         // A magnet link whose files aren't known yet doesn't count, and nothing is unsure because of it.
         fs::write(s.torrents_dir().join("z.magnet"), "magnet:?xt=urn:btih:".to_string() + &"e".repeat(40)).unwrap();
-        assert_eq!(s.others_places(&file).len(), 2);
+        assert_eq!(s.others_places(&file).unwrap().len(), 2);
+        fs::create_dir(s.torrents_dir().join("blocked.torrent")).unwrap();
+        assert!(s.others_places(&file).is_none());
     }
 
     #[test]
@@ -4029,6 +4068,8 @@ mod attack {
         }
         let fine = "d4:infod5:filesld6:lengthi5e4:pathl5:a.mkveed6:lengthi3e4:pathl5:b.mkveee4:name1:u12:piece lengthi8e6:pieces0:ee";
         assert!(is_free(fine.as_bytes(), &file, &empty, &none));
+        let reserved_top = HashSet::from([empty.join("u").to_string_lossy().to_lowercase()]);
+        assert!(!is_free(fine.as_bytes(), &file, &empty, &reserved_top));
         let look = |s: &mut Supervisor, blob: &[u8]| {
             let t = s.torrents.get_mut(&id).unwrap();
             (t.prefs.look, t.again) = (true, false);
