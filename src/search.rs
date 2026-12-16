@@ -210,20 +210,23 @@ pub fn local_get(url: &str, origin: &str, most: usize) -> Result<Local, String> 
     let mut r = BufReader::new(s);
     let mut line = String::new();
     let mut head_bytes = 0usize;
-    let mut next_line = |r: &mut BufReader<TcpStream>, line: &mut String| -> Result<(), String> {
+    let next_line = |r: &mut BufReader<TcpStream>, line: &mut String, total: &mut usize, limit: usize| -> Result<(), String> {
         line.clear();
         let n = r.by_ref().take(8192).read_line(line).map_err(|_| "slow")?;
-        head_bytes += n;
-        if n == 0 || !line.ends_with('\n') || head_bytes > 64 * 1024 {
+        *total += n;
+        if n == 0 || !line.ends_with('\n') || *total > limit || Instant::now() > deadline {
             return Err("answer".into());
         }
         Ok(())
     };
-    next_line(&mut r, &mut line)?;
-    let status: u16 = line.split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or("answer")?;
+    next_line(&mut r, &mut line, &mut head_bytes, 64 * 1024)?;
+    let mut words = line.split_ascii_whitespace();
+    if !matches!(words.next(), Some("HTTP/1.0" | "HTTP/1.1")) { return Err("answer".into()); }
+    let status: u16 = words.next().filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|c| c.parse().ok()).ok_or("answer")?;
     let (mut length, mut chunked, mut location) = (None::<usize>, false, None::<String>);
     loop {
-        next_line(&mut r, &mut line)?;
+        next_line(&mut r, &mut line, &mut head_bytes, 64 * 1024)?;
         let l = line.trim_end();
         if l.is_empty() {
             break;
@@ -231,8 +234,9 @@ pub fn local_get(url: &str, origin: &str, most: usize) -> Result<Local, String> 
         let Some((k, v)) = l.split_once(':') else { return Err("answer".into()) };
         let v = v.trim();
         match k.trim().to_ascii_lowercase().as_str() {
-            "content-length" => length = Some(v.parse().map_err(|_| "answer")?),
-            "transfer-encoding" => chunked = v.eq_ignore_ascii_case("chunked"),
+            "content-length" if length.is_none() && !chunked => length = Some(v.parse().map_err(|_| "answer")?),
+            "transfer-encoding" if length.is_none() && !chunked && v.eq_ignore_ascii_case("chunked") => chunked = true,
+            "content-length" | "transfer-encoding" => return Err("answer".into()),
             "location" => location = Some(v.to_string()),
             "content-encoding" if !v.eq_ignore_ascii_case("identity") => return Err("packed".into()),
             _ => {}
@@ -253,19 +257,22 @@ pub fn local_get(url: &str, origin: &str, most: usize) -> Result<Local, String> 
     }
     let mut body = Vec::new();
     if chunked {
+        let mut chunk_bytes = 0;
+        let limit = most.saturating_mul(6).clamp(128 * 1024, 8 << 20);
         loop {
-            next_line(&mut r, &mut line)?;
+            next_line(&mut r, &mut line, &mut chunk_bytes, limit)?;
             let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("").trim(), 16).map_err(|_| "answer")?;
             if size == 0 {
                 break;
             }
-            if size > most || body.len() + size > most {
+            if size > most.saturating_sub(body.len()) {
                 return Err("big".into());
             }
             let at = body.len();
             body.resize(at + size, 0);
             r.read_exact(&mut body[at..]).map_err(|_| "slow")?;
-            next_line(&mut r, &mut line)?;
+            next_line(&mut r, &mut line, &mut chunk_bytes, limit)?;
+            if line != "\r\n" { return Err("answer".into()); }
             if Instant::now() > deadline {
                 return Err("slow".into());
             }
@@ -345,6 +352,11 @@ mod tests {
         // Chunked.
         let o = serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n<rs\r\n3\r\ns/>\r\n0\r\n\r\n".to_vec(), Duration::ZERO);
         assert_eq!(local_get(&format!("{o}/"), &o, 1000), Ok(Local::Body(b"<rss/>".to_vec())));
+        let o = serve(b"OTHER 200 OK\r\n\r\n".to_vec(), Duration::ZERO);
+        assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("answer".into()));
+        let o = serve([&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"1\r\nx\r\n".repeat(14000), b"0\r\n\r\n"].concat(), Duration::ZERO);
+        assert_eq!(local_get(&format!("{o}/"), &o, 14000), Ok(Local::Body(vec![b'x'; 14000])));
         // Too big, said or not said.
         let o = serve(ok(&"x".repeat(2000)), Duration::ZERO);
         assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("big".into()));
