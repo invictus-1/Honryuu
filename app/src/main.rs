@@ -1205,24 +1205,86 @@ pub fn closing_sign(home: &Path) {
 }
 
 /// Started while another copy closes: handed to it, nothing would open. So wait until it's gone.
-fn wait_while_closing(home: &Path) {
+/// After two seconds a small note says why nothing is there yet, and if it never goes, a message.
+fn wait_while_closing(home: &Path, visible: bool) {
     use std::os::raw::c_void;
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
+            parent: *mut c_void, menu: *mut c_void, instance: *mut c_void, param: *mut c_void) -> *mut c_void;
+        fn DestroyWindow(window: *mut c_void) -> i32;
+        fn PeekMessageW(msg: *mut u8, window: *mut c_void, min: u32, max: u32, remove: u32) -> i32;
+        fn TranslateMessage(msg: *const u8) -> i32;
+        fn DispatchMessageW(msg: *const u8) -> isize;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SendMessageW(window: *mut c_void, msg: u32, w: usize, l: isize) -> isize;
+        fn MessageBoxW(window: *mut c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetStockObject(index: i32) -> *mut c_void;
+    }
     const SYNCHRONIZE: u32 = 0x0010_0000;
     let name = honryuu::wide(&format!("{} closing", honryuu::lock_name(home)));
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(60) {
+    let closing = || {
         let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
-        if h.is_null() {
-            return;
+        !h.is_null() && unsafe { CloseHandle(h) } != 0
+    };
+    let start = std::time::Instant::now();
+    let mut note: *mut c_void = std::ptr::null_mut();
+    let mut msg = [0u8; 64];
+    while closing() {
+        if start.elapsed() > Duration::from_secs(60) {
+            if !note.is_null() {
+                unsafe { DestroyWindow(note) };
+            }
+            if visible {
+                let (text, title) = (honryuu::wide("Honryuu is still closing from last time and doesn't finish. Try again in a minute. If it stays this way, restart Windows."), honryuu::wide("Honryuu"));
+                unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x30) };
+            }
+            std::process::exit(1);
         }
-        unsafe { CloseHandle(h) };
-        std::thread::sleep(Duration::from_millis(100));
+        if visible && note.is_null() && start.elapsed() > Duration::from_secs(2) {
+            const WS_POPUP: u32 = 0x8000_0000;
+            const WS_VISIBLE: u32 = 0x1000_0000;
+            const WS_BORDER: u32 = 0x0080_0000;
+            const SS_CENTER_BOTH: u32 = 0x0001 | 0x0200;
+            const WS_EX_TOPMOST_TOOL: u32 = 0x0008 | 0x0080;
+            let (w, h) = (420, 90);
+            let (x, y) = unsafe { ((GetSystemMetrics(0) - w) / 2, (GetSystemMetrics(1) - h) / 2) };
+            let (class, text) = (honryuu::wide("STATIC"), honryuu::wide("Honryuu is finishing its last session\u{2026}"));
+            note = unsafe { CreateWindowExW(WS_EX_TOPMOST_TOOL, class.as_ptr(), text.as_ptr(), WS_POPUP | WS_VISIBLE | WS_BORDER | SS_CENTER_BOTH,
+                x, y, w, h, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+            if !note.is_null() {
+                const WM_SETFONT: u32 = 0x30;
+                const DEFAULT_GUI_FONT: i32 = 17;
+                unsafe { SendMessageW(note, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1) };
+            }
+        }
+        while unsafe { PeekMessageW(msg.as_mut_ptr(), std::ptr::null_mut(), 0, 0, 1) } != 0 {
+            unsafe { TranslateMessage(msg.as_ptr()) };
+            unsafe { DispatchMessageW(msg.as_ptr()) };
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+    if !note.is_null() {
+        unsafe { DestroyWindow(note) };
+    }
+}
+
+/// For trying the note and the message: holds the sign of a closing copy for a while.
+#[test]
+#[ignore]
+fn holds_the_closing_sign() {
+    let Ok(home) = std::env::var("HONRYUU_SIGN_HOME") else { return };
+    closing_sign(Path::new(&home));
+    let secs = std::env::var("HONRYUU_SIGN_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+    std::thread::sleep(Duration::from_secs(secs));
 }
 
 static WINDOW: OnceLock<AppHandle> = OnceLock::new();
@@ -1269,7 +1331,10 @@ fn main() {
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
     let _ = std::fs::create_dir_all(&home);
-    wait_while_closing(&home);
+    // Asked to close: the closing copy is doing that already.
+    if !quit {
+        wait_while_closing(&home, !quiet);
+    }
     gate::start(&home);
 
     #[allow(unused_mut)]
