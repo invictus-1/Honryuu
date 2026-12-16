@@ -49,6 +49,10 @@ const BIGGEST: u64 = 32 * 1024 * 1024;
 const MANY: usize = 1000;
 const MUCH: usize = 512 * 1024 * 1024;
 
+// Commands can overlap. Keep one settings change together, from the read through
+// any worker restart. Never wait on the tray's event thread.
+static PREFERENCES: Mutex<()> = Mutex::new(());
+
 struct App {
     home: PathBuf,
     view: Shared,
@@ -181,7 +185,7 @@ impl App {
         Config::load(&self.home).ok()
     }
 
-    /// Settings that work at once. The supervisor saves them too. Without one, only we do.
+    /// Settings that work at once. Callers hold PREFERENCES. Only the window writes them.
     fn keep(&self, c: Config) -> Res<()> {
         save(&c, &self.home)?;
         let _ = self.send(Command::Settings(Box::new(c)));
@@ -441,6 +445,7 @@ fn pick_folder(handle: AppHandle, window: tauri::WebviewWindow) -> Res<Option<St
 /// Chooses the VPN and the folder. Everything starts again with them.
 #[tauri::command(async)]
 fn choose(app: State<App>, vpn: String, folder: String) -> Res<()> {
+    let _change = lock(&PREFERENCES);
     let a = adapters::list().into_iter().find(|a| a.guid == vpn && a.is_vpn()).ok_or("That VPN isn't there any more.")?;
     let folder = store::tidy(Path::new(&folder));
     store::folder_ok(&folder)?;
@@ -869,6 +874,7 @@ fn settings(app: State<App>) -> Res<Value> {
 /// Changes one setting. The VPN and the folder go through `choose`.
 #[tauri::command(async)]
 fn set(app: State<App>, name: String, value: Value) -> Res<()> {
+    let _change = lock(&PREFERENCES);
     let mut c = app.config().ok_or("No settings yet.")?;
     let mut again = false;
     let flag = || value.as_bool().ok_or("yes or no".to_string());
@@ -934,6 +940,7 @@ fn heard() {
 /// The answer, remembered for the next time.
 #[tauri::command(async)]
 fn close_how(handle: AppHandle, app: State<App>, keep: bool) -> Res<()> {
+    let _change = lock(&PREFERENCES);
     let mut c = app.config().ok_or("No settings yet.")?;
     c.on_close = if keep { 1 } else { 2 };
     let r = app.keep(c);

@@ -147,6 +147,13 @@ impl Config {
         }
     }
 
+    /// A live command may never replace a decision that needs a new worker.
+    pub fn accepts_live(&self, next: &Self) -> bool {
+        self.require_vpn == next.require_vpn && self.vpn == next.vpn
+            && self.download_dir == next.download_dir && self.natpmp == next.natpmp
+            && self.natpmp_gateway == next.natpmp_gateway && self.manual_port == next.manual_port
+    }
+
     pub fn path(home: &Path) -> PathBuf {
         home.join("engine.conf")
     }
@@ -259,6 +266,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_changes_cannot_undo_a_new_vpn_choice() {
+        let current = Config::default();
+        let mut old = current.clone();
+        old.slow_on = !current.slow_on;
+        assert!(current.accepts_live(&old));
+        old.require_vpn = false;
+        assert!(!current.accepts_live(&old));
+        assert!(!old.accepts_live(&current));
+        old.require_vpn = true;
+        old.vpn.guid = "another".into();
+        assert!(!current.accepts_live(&old));
+    }
 
     #[test]
     fn saved_and_read_back() {

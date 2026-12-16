@@ -149,6 +149,7 @@ fn says(v: &View) -> (String, bool) {
 
 /// The same as the turtle in the window.
 fn turtle(app: &AppHandle) {
+    let Ok(_change) = crate::PREFERENCES.try_lock() else { return };
     let state = app.state::<App>();
     let Some(mut c) = state.config() else { return };
     if lock(&state.view).light.slow && !c.slow_on {

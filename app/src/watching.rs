@@ -153,6 +153,7 @@ pub fn watch_there(app: State<App>, folder: PathBuf) -> Res<Value> {
 }
 
 fn switch(app: &App, folder: Option<&Path>) -> Res<Value> {
+    let _change = lock(&crate::PREFERENCES);
     // Nobody looks meanwhile.
     let mut w = lock(&app.watching);
     let mut c = app.config().ok_or("No settings yet.")?;

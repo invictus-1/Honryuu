@@ -1439,12 +1439,13 @@ impl Supervisor {
                 }
             },
             Command::Settings(c) => {
+                // The window already saved this. Replaying an old file here could
+                // undo a newer VPN choice while the window is restarting us.
+                if !self.cfg.accepts_live(&c) {
+                    return;
+                }
                 let dht = (self.cfg.dht, c.dht);
                 self.cfg = *c;
-                if let Err(e) = self.cfg.save(&self.home) {
-                    tell(Problem::SettingsSave, &e);
-                    self.notice("bad", format!("Couldn't save the settings: {e}"));
-                }
                 self.slow_check();
                 let s = self.live_settings();
                 self.send(ToWorker::Settings(s));
