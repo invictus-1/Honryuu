@@ -84,6 +84,32 @@ fn parse_answer(id: u16, m: &[u8]) -> Option<Vec<Ipv4Addr>> {
     Some(out)
 }
 
+/// Apply the same public-address policy in the worker and in the window.
+pub fn public_destination(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || o[0] == 0
+        || o[0] >= 240
+        || (o[0] == 100 && o[1] & 0xc0 == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && o[1] & 0xfe == 18))
+}
+
+#[cfg(test)]
+#[test]
+fn public_answers_only() {
+    for ip in ["0.0.0.0", "127.0.0.1", "100.64.1.1", "10.0.0.1", "192.168.0.2", "169.254.1.1", "224.0.0.1", "198.18.0.1"] {
+        assert!(!public_destination(ip.parse().unwrap()));
+    }
+    assert!(public_destination(Ipv4Addr::new(8, 8, 8, 8)));
+}
+
 /// Looks up `name` at `server` through the VPN adapter.
 pub fn resolve(name: &str, server: Ipv4Addr, local: Ipv4Addr, if_index: u32, leaving: &Leaving) -> Result<Vec<Ipv4Addr>, String> {
     let sock = vpn_udp_socket(local, if_index).map_err(|e| e.to_string())?;

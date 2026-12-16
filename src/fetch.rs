@@ -48,20 +48,7 @@ pub fn forbidden(ip: Ipv4Addr, way: &Way) -> bool {
     if Some(ip) == way.allow {
         return false;
     }
-    let o = ip.octets();
-    ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || o[0] == 0
-        || o[0] >= 240
-        || (o[0] == 100 && o[1] & 0xc0 == 64)
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-        || (o[0] == 198 && o[1] & 0xfe == 18)
-        || way.own.contains(&ip)
+    !crate::dns::public_destination(ip) || way.own.contains(&ip)
 }
 
 /// Cuts the connection off at the deadline, whatever it's doing then.

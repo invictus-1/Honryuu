@@ -83,6 +83,16 @@ fn get_once(w: &Way, u: &Url, accept: &str, most: u64, progress: &mut dyn FnMut(
     let host = u.host_str().ok_or(Fail::Odd)?.to_string();
     let leaving = Leaving::default();
     let ips = honryuu::dns::resolve(&host, w.server, w.local, w.if_index, &leaving).map_err(|_| Fail::Reach)?;
+    // Check the entire answer before connecting, including on each redirect.
+    let local = adapters::list();
+    if local.is_empty() || ips.iter().any(|ip| {
+        !honryuu::dns::public_destination(*ip) || local.iter().any(|a| a.all.contains(&std::net::IpAddr::V4(*ip)))
+    }) {
+        return Err(Fail::Reach);
+    }
+    if !local.iter().any(|a| a.up && a.if_index == w.if_index && a.ipv4.contains(&w.local)) {
+        return Err(Fail::Reach);
+    }
     let tcp = ips
         .iter()
         .take(3)
