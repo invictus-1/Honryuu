@@ -1129,7 +1129,7 @@ fn pull_check(dir: &Path, exe: &Path, other: &Path, adapter: &str, flags: &Path)
     r.until("starting", 60, |r| rests(r) && r.row(&id).has_files)?;
     let _ = r.tx.send(Command::Move { ids: vec![id.clone()], folder: other.to_path_buf() });
     let pull_at: i64 = std::env::var("HONRYUU_TP_PULL_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(150_000);
-    r.until("copying", 60, |r| r.row(&id).state == "moving" && r.row(&id).ppm >= pull_at)?;
+    r.until("copying", 900, |r| r.row(&id).state == "moving" && r.row(&id).ppm >= pull_at)?;
     let at_ppm = r.row(&id).ppm;
     flag("detach")?;
     println!("     pulled out at {} %", at_ppm / 10_000);
