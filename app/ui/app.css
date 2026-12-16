@@ -278,3 +278,16 @@ textarea:focus, .field:focus { outline: 0; box-shadow: inset 0 0 0 1.5px var(--w
 
 @media (max-height: 640px) { #scene { height: 206px; } #hero { height: 112px; padding-bottom: 18px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+/* Windows high contrast: its own colors everywhere. The picture would hide dark icons and put boxes behind the text. */
+@media (forced-colors: active) {
+  #scene { display: none; }
+  .fill, .row:is(.full, .rests, .error) .fill { background: none; opacity: 1; border-bottom: 4px solid Highlight; }
+  svg { color: inherit !important; } /* the arrows and side icons kept the water's colour */
+  .fill :is(i, b) { display: none; }
+  .bar { border: 1px solid CanvasText; background: Canvas; }
+  .bar i { background: Highlight; }
+  .lamp { forced-color-adjust: none; }
+  :is(.box, .menu, .card, .toast, .tip, #over, .chart, .tile) { border: 1px solid CanvasText; }
+  .chart .col i.d { background: Highlight; }
+  .chart .col i.u { background: CanvasText; }
+}

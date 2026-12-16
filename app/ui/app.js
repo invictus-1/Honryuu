@@ -1052,7 +1052,7 @@ function blockRow(c) {
         } catch (e) { toast("bad", String(e)); }
         finally { btn.disabled = false; }
       } }, b ? "Another…" : "Choose…"),
-      b && h("button.plain", { onclick: () => invoke("block_remove").then(() => draw(null)).catch(bad) }, "Remove"));
+      b ? h("button.plain", { onclick: () => invoke("block_remove").then(() => draw(null)).catch(bad) }, "Remove") : "");
   };
   draw(c.block_list);
   return row;
