@@ -253,9 +253,9 @@ impl Config {
         }
         fs::create_dir_all(home)?;
         // Never a half-written file, also if the power goes out.
-        let tmp = home.join("engine.conf.tmp");
+        let tmp = home.join(format!(".honryuu-{}.tmp", crate::rand::name()));
         // Really on the disk first: after a power cut an empty one would be all that's left.
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         drop(f);

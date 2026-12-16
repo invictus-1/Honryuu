@@ -2962,10 +2962,7 @@ impl Supervisor {
             tell(Problem::Sleep, Detail::None);
         }
         let _ = fs::create_dir_all(self.torrents_dir());
-        // Half-written, when the last run was cut off.
-        for f in fs::read_dir(self.torrents_dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "tmp")) {
-            let _ = fs::remove_file(f);
-        }
+        // Unfinished writes have unique names. A .tmp suffix is not proof of ownership.
         relocate::recover(&self.torrents_dir());
         if let Err(e) = self.start_worker() {
             self.no_start(&e);

@@ -237,14 +237,25 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> bool {
 
 /// `sure`: it's really on the disk before it takes the old one's place.
 fn replace(path: &Path, bytes: &[u8], sure: bool) -> bool {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    let Some(parent) = path.parent() else { return false };
+    let tmp = parent.join(format!(".honryuu-{}.tmp", crate::rand::name()));
     let write = || {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
         if sure { f.sync_all() } else { Ok(()) }
     };
     write().is_ok() && fs::rename(&tmp, path).is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn save_leaves_a_neighbours_tmp_file_alone() {
+    let dir = std::env::temp_dir().join(crate::rand::name());
+    fs::create_dir(&dir).unwrap();
+    let neighbour = dir.join("notes.tmp");
+    fs::write(&neighbour, b"someone else").unwrap();
+    assert!(write_whole(&dir.join("notes"), b"new"));
+    assert_eq!(fs::read(neighbour).unwrap(), b"someone else");
 }
 
 /// Where a file of a torrent lies, if it really lies inside the folder. A link
