@@ -2679,6 +2679,20 @@ impl Supervisor {
         a.up && a.if_index != 0 && a.ipv4.first().is_some_and(|ip| !ip.is_unspecified())
     }
 
+    fn same_route(v: &Adapter, f: &Adapter) -> bool {
+        (&v.ipv4, &v.ipv6, &v.guid, v.if_index, v.ipv6_if_index, &v.dns, &v.gateways)
+            == (&f.ipv4, &f.ipv6, &f.guid, f.if_index, f.ipv6_if_index, &f.dns, &f.gateways)
+    }
+
+    // A port request or a name lookup can take several seconds. Don't act on
+    // the old adapter after waiting, even if its address is still present.
+    fn still_current(&self, a: &Adapter) -> bool {
+        let now = if self.cfg.require_vpn { adapters::find(&self.cfg.vpn) } else { adapters::default_route() };
+        now.is_some_and(|v| Self::vpn_usable(&v) && Self::same_route(a, &v))
+            && !self.sleep_announced && power::counts() == self.power_counts
+            && power::asleep_ms().saturating_sub(self.asleep_ms) <= 2000
+    }
+
     fn gateway(&self, a: &Adapter) -> Ipv4Addr {
         if let Some(g) = self.cfg.natpmp_gateway {
             return g;
@@ -2765,12 +2779,17 @@ impl Supervisor {
             t.n[at::SHARED_FOR] = t.shared_for();
             t.told = None;
         }
-        self.send(ToWorker::SaveResume { only_if_needed: true });
-        self.send(ToWorker::Names(None));
         self.names_told = false;
-        self.send(ToWorker::Pause);
-        let s = self.settings(false);
-        self.send(ToWorker::Settings(s));
+        if self.cfg.require_vpn && self.worker.as_ref().is_some_and(|w| w.frozen() || w.unsent.load(Ordering::Relaxed) > MAX_WAITING) {
+            // A pause behind a blocked pipe cannot be relied on.
+            self.stop_unverified(Problem::EngineSilent);
+        } else {
+            self.send(ToWorker::Names(None));
+            self.send(ToWorker::Pause);
+            let s = self.settings(false);
+            self.send(ToWorker::Settings(s));
+            self.send(ToWorker::SaveResume { only_if_needed: true });
+        }
         self.listen_tcp = None;
         self.listen_utp = None;
         self.last_answer = None;
@@ -2982,7 +3001,7 @@ impl Supervisor {
         if let Some(m) = &self.moving {
             m.progress.stop.store(true, Ordering::Relaxed);
         }
-        self.send(ToWorker::SaveResume { only_if_needed: true });
+        self.go_quiet();
         // In a hurry, first what needs no answer from the worker.
         let early = self.leaving.hurry();
         if early {
@@ -3015,6 +3034,7 @@ impl Supervisor {
             return;
         }
         if let (true, Some(_), Some(a)) = (self.cfg.natpmp && self.cfg.require_vpn, self.port, self.vpn.clone()) {
+            if !self.still_current(&a) { return; }
             if let Ok(sock) = natpmp::vpn_udp_socket(a.ipv4[0], a.if_index) {
                 let gw = self.gateway(&a);
                 natpmp::give_back(&sock, gw, Proto::Udp, self.local_port);
@@ -3153,10 +3173,7 @@ impl Supervisor {
                 self.known_vpn_addrs.extend(a.all.iter().copied());
             }
         }
-        let addr_changed = usable && self.vpn.as_ref().zip(found.as_ref()).is_some_and(|(v, f)| {
-            (&v.ipv4, &v.ipv6, &v.guid, v.if_index, v.ipv6_if_index, &v.dns, &v.gateways)
-                != (&f.ipv4, &f.ipv6, &f.guid, f.if_index, f.ipv6_if_index, &f.dns, &f.gateways)
-        });
+        let addr_changed = usable && self.vpn.as_ref().zip(found.as_ref()).is_some_and(|(v, f)| !Self::same_route(v, f));
         self.vpn = if usable { found.clone() } else { None };
 
         // Watch every socket, in every state, above all without a VPN.
@@ -3178,7 +3195,7 @@ impl Supervisor {
             }
             return;
         }
-        if addr_changed && self.state != State::NoVpn && self.state != State::Starting {
+        if addr_changed && self.state != State::NoVpn {
             self.go_quiet();
             self.set_state(State::Starting, "VPN address changed");
         }
@@ -3235,13 +3252,28 @@ impl Supervisor {
                     self.port = Some(self.cfg.manual_port);
                     self.local_port = self.cfg.manual_port;
                 }
+                if self.leaving.asked() || !self.still_current(&a) {
+                    self.go_quiet();
+                    self.set_state(State::NoVpn, "changed during port request");
+                    return;
+                }
                 self.resolve_bootstrap(&a);
+                if self.leaving.asked() || !self.still_current(&a) {
+                    self.go_quiet();
+                    self.set_state(State::NoVpn, "changed during lookup");
+                    return;
+                }
                 self.apply_listen(false);
                 self.set_state(State::Checking, "port known, opening connections on the VPN");
             }
             State::Checking => {
                 let lt_ok = self.listen_tcp.is_some() && self.listen_utp.is_some();
                 if lt_ok && tcp_ok && udp_ok {
+                    if self.leaving.asked() || !self.still_current(&a) {
+                        self.go_quiet();
+                        self.set_state(State::NoVpn, "changed before resume");
+                        return;
+                    }
                     self.join_dht();
                     self.send(ToWorker::Resume);
                     self.send(ToWorker::Reannounce);
@@ -3285,7 +3317,13 @@ impl Supervisor {
                 // Keep the port.
                 if self.cfg.natpmp && self.cfg.require_vpn && self.last_renew.elapsed() >= self.renew_every() {
                     let here = self.local_port;
-                    match self.natpmp_round(&a) {
+                    let renewed = self.natpmp_round(&a);
+                    if self.leaving.asked() || !self.still_current(&a) {
+                        self.go_quiet();
+                        self.set_state(State::NoVpn, "changed during renewal");
+                        return;
+                    }
+                    match renewed {
                         Ok(p) => {
                             self.renew_failures = 0;
                             self.renewals += 1;
