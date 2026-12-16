@@ -335,12 +335,19 @@ pub fn plan(j: &Job, blob: &[u8]) -> Result<Plan, String> {
         // Where pieces of files lie that aren't wanted.
         let parts = format!(".{}.parts", j.id);
         let (from, to) = (j.old.join(&parts), folder.join(&parts));
-        if from != to && name_ok(&parts) && store::inside(&j.old, &parts).is_some() && from.is_file() {
-            if there(&to) {
+        if from != to && name_ok(&parts) {
+            if !moving::no_links(&from, &mut links) || !moving::no_links(&to, &mut links) {
+                return Err(LINK.into());
+            }
+            if there(&to) || new_files.contains(&to) {
                 return Err(TAKEN.into());
             }
-            p.bytes += fs::metadata(&from).map_or(0, |m| m.len());
-            p.steps.push((from, to));
+            if store::inside(&j.old, &parts).is_some() && from.is_file() {
+                p.bytes += fs::metadata(&from).map_or(0, |m| m.len());
+                p.steps.push((from, to));
+            } else if matches!(from.try_exists(), Ok(false)) {
+                p.late.push((from, to));
+            }
         }
     } else {
         if files.iter().flatten().any(|f| f.done < f.size) {
@@ -599,22 +606,31 @@ impl Plan {
     /// The whole thing. Only called when the download part has let go.
     pub fn carry_out(&self, home: &Path, torrent: &Path, p: &Progress) -> Outcome {
         let mut me = self.clone();
-        me.late_ones();
+        if !me.late_ones() {
+            return Outcome::Back(TAKEN.into());
+        }
         me.carry_out_planned(home, torrent, p)
     }
 
     /// The box has let go: what started meanwhile joins the rest. Only real files, and never over
     /// something.
-    fn late_ones(&mut self) {
+    fn late_ones(&mut self) -> bool {
         for (from, to) in std::mem::take(&mut self.late) {
             let Some(rel) = from.strip_prefix(&self.old).ok().and_then(Path::to_str) else { continue };
-            if let Ok(meta) = fs::symlink_metadata(&from) {
-                if meta.is_file() && store::inside(&self.old, rel).is_some() && !there(&to) {
+            if !moving::no_links(&from, &mut HashSet::new()) || !moving::no_links(&to, &mut HashSet::new())
+                || !matches!(to.try_exists(), Ok(false)) {
+                return false;
+            }
+            match fs::symlink_metadata(&from) {
+                Ok(meta) if meta.is_file() && store::inside(&self.old, rel).is_some() => {
                     self.bytes += meta.len();
                     self.steps.push((from, to));
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return false,
             }
         }
+        true
     }
 
     fn carry_out_planned(&self, home: &Path, torrent: &Path, p: &Progress) -> Outcome {
@@ -841,10 +857,13 @@ mod tests {
             let mut p = plan(&j, b"5 5 4 t\\a.txt\n-1 0 4 t\\.pad\\3\n3 0 4 t\\sub\\b.mp4\n").unwrap();
             p.copy = copy;
             // Now the box starts it, before it's paused.
+            let parts = format!(".{}.parts", j.id);
+            fs::write(j.old.join(&parts), "pieces").unwrap();
             fs::write(j.old.join("t\\sub\\b.mp4"), "new").unwrap();
             assert!(matches!(p.carry_out(&j.home, &j.torrent, &Progress::default()), Outcome::Done { .. }));
             assert_eq!(fs::read(dir.join("new\\t\\sub\\b.mp4")).unwrap(), b"new");
             assert!(!j.old.join("t\\sub\\b.mp4").exists());
+            assert_eq!(fs::read(dir.join("new").join(parts)).unwrap(), b"pieces");
             fs::remove_dir_all(dir).unwrap();
         }
     }
