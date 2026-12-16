@@ -24,7 +24,7 @@ pub struct Sock {
     pub port: u16,
 }
 
-fn table(tcp: bool, family: u16) -> Vec<u8> {
+fn table(tcp: bool, family: u16) -> Option<Vec<u8>> {
     let mut size: u32 = 64 * 1024;
     for _ in 0..6 {
         let mut buf = vec![0u8; size as usize];
@@ -36,28 +36,33 @@ fn table(tcp: bool, family: u16) -> Vec<u8> {
             }
         };
         if r == NO_ERROR {
-            return buf;
+            if size as usize > buf.len() { return None; }
+            buf.truncate(size as usize);
+            return Some(buf);
         }
-        size = size.saturating_mul(2).max(1024);
+        if r != windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER || size > 64 << 20 {
+            return None;
+        }
+        size = size.max(1024);
     }
-    Vec::new()
+    None
 }
 
 /// Rows of a MIB table: a u32 count followed by the rows.
-fn rows<T: Copy>(buf: &[u8]) -> Vec<T> {
+fn rows<T: Copy>(buf: &[u8]) -> Option<Vec<T>> {
     if buf.len() < 4 {
-        return Vec::new();
+        return None;
     }
     let n = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let align = std::mem::align_of::<T>().max(4);
     let start = align; // rows start at the first aligned offset after the count
-    let need = start + n * std::mem::size_of::<T>();
+    let need = start.checked_add(n.checked_mul(std::mem::size_of::<T>())?)?;
     if need > buf.len() {
-        return Vec::new();
+        return None;
     }
-    (0..n)
+    Some((0..n)
         .map(|i| unsafe { std::ptr::read_unaligned(buf.as_ptr().add(start + i * std::mem::size_of::<T>()) as *const T) })
-        .collect()
+        .collect())
 }
 
 fn port(p: u32) -> u16 {
@@ -65,9 +70,9 @@ fn port(p: u32) -> u16 {
 }
 
 /// All sockets owned by `pid`.
-pub fn of_process(pid: u32) -> Vec<Sock> {
+pub fn of_process(pid: u32) -> Option<Vec<Sock>> {
     let mut out = Vec::new();
-    for r in rows::<MIB_TCPROW_OWNER_PID>(&table(true, AF_INET)) {
+    for r in rows::<MIB_TCPROW_OWNER_PID>(&table(true, AF_INET)?)? {
         if r.dwOwningPid == pid {
             out.push(Sock {
                 kind: if r.dwState == 2 { Kind::TcpListen } else { Kind::TcpConn },
@@ -76,7 +81,7 @@ pub fn of_process(pid: u32) -> Vec<Sock> {
             });
         }
     }
-    for r in rows::<MIB_TCP6ROW_OWNER_PID>(&table(true, AF_INET6)) {
+    for r in rows::<MIB_TCP6ROW_OWNER_PID>(&table(true, AF_INET6)?)? {
         if r.dwOwningPid == pid {
             out.push(Sock {
                 kind: if r.dwState == 2 { Kind::TcpListen } else { Kind::TcpConn },
@@ -85,7 +90,7 @@ pub fn of_process(pid: u32) -> Vec<Sock> {
             });
         }
     }
-    for r in rows::<MIB_UDPROW_OWNER_PID>(&table(false, AF_INET)) {
+    for r in rows::<MIB_UDPROW_OWNER_PID>(&table(false, AF_INET)?)? {
         if r.dwOwningPid == pid {
             out.push(Sock {
                 kind: Kind::Udp,
@@ -94,7 +99,7 @@ pub fn of_process(pid: u32) -> Vec<Sock> {
             });
         }
     }
-    for r in rows::<MIB_UDP6ROW_OWNER_PID>(&table(false, AF_INET6)) {
+    for r in rows::<MIB_UDP6ROW_OWNER_PID>(&table(false, AF_INET6)?)? {
         if r.dwOwningPid == pid {
             out.push(Sock {
                 kind: Kind::Udp,
@@ -103,7 +108,16 @@ pub fn of_process(pid: u32) -> Vec<Sock> {
             });
         }
     }
-    out
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn empty_is_different_from_unreadable() {
+    assert_eq!(rows::<u32>(&[0; 4]), Some(Vec::new()));
+    assert_eq!(rows::<u32>(&[]), None);
+    assert_eq!(rows::<u32>(&[1, 0, 0, 0]), None);
+    assert_eq!(rows::<u32>(&[1, 0, 0, 0, 7, 0, 0, 0]), Some(vec![7]));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

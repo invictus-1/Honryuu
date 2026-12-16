@@ -2660,15 +2660,19 @@ impl Supervisor {
 
     /// Addresses a socket may use: the VPN's own, plus earlier VPN addresses
     /// that no other adapter has now (a socket left on one of those can't send).
-    fn allowed_addrs(&self) -> Vec<IpAddr> {
+    fn allowed_addrs(&self) -> Option<Vec<IpAddr>> {
         let mut v = self.vpn.as_ref().map(|a| a.all.clone()).unwrap_or_default();
-        let others: HashSet<IpAddr> = adapters::list()
-            .iter()
+        let all = adapters::list();
+        if all.is_empty() {
+            return None;
+        }
+        let others: HashSet<IpAddr> = all.iter()
             .filter(|a| !a.guid.eq_ignore_ascii_case(&self.cfg.vpn.guid))
             .flat_map(|a| a.all.clone())
             .collect();
-        v.extend(self.known_vpn_addrs.iter().filter(|a| !others.contains(a)));
-        v
+        v.retain(|a| !a.is_unspecified() && !others.contains(a));
+        v.extend(self.known_vpn_addrs.iter().filter(|a| !a.is_unspecified() && !others.contains(a)));
+        Some(v)
     }
 
     fn vpn_usable(a: &Adapter) -> bool {
@@ -2882,7 +2886,13 @@ impl Supervisor {
         let socks = sockets::of_process(pid);
         // We open none outside. But a window of Windows can load other people's parts into
         // our process, and what those do isn't the worker's fault: only tests look.
-        let own = if log::TESTING { sockets::of_process(std::process::id()) } else { Vec::new() };
+        let own = if log::TESTING { sockets::of_process(std::process::id()) } else { Some(Vec::new()) };
+        let (Some(allowed), Some(socks), Some(own)) = (allowed, socks, own) else {
+            if self.cfg.require_vpn {
+                self.stop_unverified(Problem::SocketCheck);
+            }
+            return (false, false);
+        };
         let mut outside = Vec::new();
         for s in socks.iter().chain(own.iter()) {
             if sockets::classify(s, &allowed) == Where::Outside {
@@ -2893,11 +2903,7 @@ impl Supervisor {
         if !outside.is_empty() && self.cfg.require_vpn {
             self.outside_total += outside.len() as u64;
             log!("ALERT: {} socket(s) outside the VPN: {} — ending the worker at once", outside.len(), outside.join(", "));
-            if let Some(w) = self.worker.as_mut() {
-                w.boxed.kill();
-            }
-            self.worker = None;
-            tell(Problem::OutsideVpn, Detail::None);
+            self.stop_unverified(Problem::OutsideVpn);
             return (false, false);
         }
         let vpn = self.vpn_addrs();
@@ -2905,6 +2911,18 @@ impl Supervisor {
         let tcp = socks.iter().any(|s| s.kind == Kind::TcpListen && vpn.contains(&s.local) && Some(s.port) == port);
         let udp = socks.iter().any(|s| s.kind == Kind::Udp && vpn.contains(&s.local) && Some(s.port) == port);
         (tcp, udp)
+    }
+
+    fn stop_unverified(&mut self, why: Problem) {
+        if let Some(mut w) = self.worker.take() {
+            w.boxed.kill();
+        }
+        self.listen_tcp = None;
+        self.listen_utp = None;
+        self.names_told = false;
+        self.last_failed_try = Instant::now();
+        self.set_state(State::Failed, "the connections could not be verified");
+        tell(why, Detail::None);
     }
 
     // ---------- the loop ----------

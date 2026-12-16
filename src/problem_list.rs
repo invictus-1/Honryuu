@@ -38,6 +38,7 @@ crate::problems! {
 
     Connection = 20, "Connecting through the VPN", "The VPN is on, but nothing gets through.", "Connect the VPN again, or choose another server in it.";
     OutsideVpn = 21, "Watching the connections", "Something tried to go past the VPN. It was stopped at once.", "Copy the report and send it to whoever helps you with Honryuu. This should never happen.";
+    SocketCheck = 23, "Watching the connections", "Windows didn't show every connection. Honryuu stopped the download part.", "It tries again by itself. If this keeps happening, restart Windows.";
     Sleep = 22, "Watching for sleep", "Windows doesn't tell Honryuu when the PC goes to sleep.", "Honryuu notices it by the clock instead. Restarting the PC usually helps.";
 
     TorrentOpen = 30, "Adding a torrent", "The file couldn't be read.", "Check that it's still there and that its drive is connected.";
