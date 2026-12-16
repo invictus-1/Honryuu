@@ -42,6 +42,9 @@
 //!       the real download part in its box, beside files that aren't its own: two torrents
 //!       sharing a file through nested folders, two added at once, a zero-byte file, a hard
 //!       link, a junction, a folder it can't read, a missing record. Nothing else may change.
+//!   honryuu-testpeer pull-check <new folder> <honryuu-engine.exe> <folder on the test drive> <adapter> <flag folder>
+//!       moves a torrent to a drive that is pulled out halfway (by an administrator helper
+//!       watching <flag folder> for "detach" and "attach"), restarts without it and with it.
 //!   honryuu-testpeer hangup-check <seconds>
 //!       calls people on this PC (127.0.0.1) and hangs up in the same moment,
 //!       with the strict handle checks of the box on. It must get to the end.
@@ -1027,6 +1030,134 @@ fn relocate_check(dir: &Path, exe: &Path, other: &Path, adapter: &str) -> Result
     if cut_bad > 0 { Err(format!("{cut_bad} bad after cuts")) } else { Ok(()) }
 }
 
+/// Starts a test copy, presses Start on what has an error, and says how each one is after a minute.
+fn resume_check(home: &Path, exe: &Path) -> Result<(), String> {
+    let cfg = Config::load(home)?;
+    let r = Running::start(home, &cfg, exe);
+    r.until("up", 60, |r| { let v = r.view.lock().unwrap(); !v.rows.is_empty() && v.rows.values().all(|w| !matches!(w.state, "" | "checking" | "moving")) })?;
+    let ids: Vec<String> = r.view.lock().unwrap().rows.keys().cloned().collect();
+    for i in &ids {
+        let w = r.row(i);
+        println!("     at the start: {} at {} ppm, error {:?}", w.state, w.ppm, w.error);
+        if w.state == "error" {
+            let _ = r.tx.send(Command::Act { ids: vec![i.clone()], act: Act::Resume });
+        }
+    }
+    std::thread::sleep(Duration::from_secs(60));
+    for i in &ids {
+        let w = r.row(i);
+        println!("     after Start and a minute: {} at {} ppm, error {:?}, said: {}", w.state, w.ppm, w.error, r.said());
+    }
+    r.end(false);
+    Ok(())
+}
+
+/// Round 2, guest step 10: the drive a torrent is moved to is pulled out in the middle, and put
+/// back after a restart. Nothing may be lost, and it's whole in one place in the end.
+fn pull_check(dir: &Path, exe: &Path, other: &Path, adapter: &str, flags: &Path) -> Result<(), String> {
+    let text = |e: std::io::Error| e.to_string();
+    let (home, down) = (dir.join("home"), dir.join("downloads"));
+    fs::create_dir_all(&down).map_err(text)?;
+    fs::create_dir_all(home.join("torrents")).map_err(text)?;
+    make_data(&down.join("pulled.bin").to_string_lossy(), std::env::var("HONRYUU_TP_PULL_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(700))?;
+    let t = make_torrent(&down.join("pulled.bin").to_string_lossy(), 0)?;
+    let at = home.join("torrents").join("pulled-bin.torrent");
+    fs::write(&at, &t).map_err(text)?;
+    Prefs { added: 1_700_000_000, finished: 1_700_000_100, folder: down.clone(), ..Prefs::default() }.save(&at);
+    // Looked at once without any network, as if it had arrived long ago.
+    let quiet = "listen_interfaces=\nenable_upnp=false\nenable_natpmp=false\nenable_lsd=false\nenable_dht=false\nenable_outgoing_utp=false\nenable_incoming_utp=false\nenable_outgoing_tcp=false\nenable_incoming_tcp=false\nalert_mask=64\n";
+    let s = Session::new(quiet)?;
+    let id = s.add(&t, None, &down.to_string_lossy(), 2, &[], "")?;
+    let start = Instant::now();
+    while !at.with_extension("resume").exists() {
+        if start.elapsed() > Duration::from_secs(120) {
+            return Err("it wasn't checked in time".into());
+        }
+        s.report();
+        for e in s.poll(200) {
+            let f: Vec<&str> = e.text.split(' ').collect();
+            if e.kind == "torrent" && f.len() > 2 && matches!(f[1], "3" | "4" | "5") {
+                s.command(f[0], "torrent", 0);
+            }
+            if let ("resume", Some(b)) = (e.kind.as_str(), e.blob) {
+                fs::write(at.with_extension("resume"), b).map_err(text)?;
+            }
+        }
+    }
+    drop(s);
+    let flag = |what: &str| -> Result<(), String> {
+        fs::write(flags.join(what), "").map_err(text)?;
+        let done = flags.join(format!("{what}-done"));
+        let start = Instant::now();
+        while !done.exists() {
+            if start.elapsed() > Duration::from_secs(60) || flags.join("failed").exists() {
+                return Err(format!("the helper didn't {what}"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = fs::rename(&done, flags.join(format!("{what}-done-{}", start.elapsed().as_nanos())));
+        Ok(())
+    };
+    let mut cfg = Config { download_dir: down.clone(), natpmp: false, manual_port: 41_996, dht: false, ..Config::default() };
+    cfg.vpn = honryuu::adapters::list().iter().find(|a| a.guid.eq_ignore_ascii_case(adapter)).map(honryuu::adapters::Fingerprint::of).ok_or("that adapter isn't there")?;
+    cfg.save(&home).map_err(text)?;
+    fs::create_dir_all(other).map_err(text)?;
+    grant_box(&home, &cfg, exe)?;
+    let before = sums(&down);
+    let rests = |r: &Running| !matches!(r.row(&id).state, "" | "checking" | "moving");
+    let r = Running::start(&home, &cfg, exe);
+    r.until("starting", 60, |r| rests(r) && r.row(&id).has_files)?;
+    let _ = r.tx.send(Command::Move { ids: vec![id.clone()], folder: other.to_path_buf() });
+    let pull_at: i64 = std::env::var("HONRYUU_TP_PULL_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(150_000);
+    r.until("copying", 60, |r| r.row(&id).state == "moving" && r.row(&id).ppm >= pull_at)?;
+    let at_ppm = r.row(&id).ppm;
+    flag("detach")?;
+    println!("     pulled out at {} %", at_ppm / 10_000);
+    let ended = r.until("the move ends", 120, |r| r.row(&id).state != "moving");
+    std::thread::sleep(Duration::from_secs(3));
+    println!("     with the drive gone: move ended {}, state {}, error {:?}, said: {}", ended.is_ok(), r.row(&id).state, r.row(&id).error, r.said());
+    let original_ok = sums(&down).get("pulled.bin") == before.get("pulled.bin");
+    r.end(false);
+    std::thread::sleep(Duration::from_secs(10));
+    let r = Running::start(&home, &cfg, exe);
+    let _ = r.until("restarted without the drive", 60, |r| rests(r));
+    std::thread::sleep(Duration::from_secs(5));
+    println!("     restarted without the drive: state {}, in {}, error {:?}, said: {}", r.row(&id).state, if r.row(&id).folder == down { "the first folder" } else { "the pulled drive" }, r.row(&id).error, r.said());
+    r.end(false);
+    flag("attach")?;
+    std::thread::sleep(Duration::from_secs(3));
+    let r = Running::start(&home, &cfg, exe);
+    r.until("restarted with the drive back", 120, |r| rests(r))?;
+    // As the notice says: the drive is back, so press Start.
+    if r.row(&id).state == "error" {
+        let _ = r.tx.send(Command::Act { ids: vec![id.clone()], act: Act::Resume });
+        println!("     the drive is back, Start pressed");
+    }
+    let _ = r.until("whole again", 120, |r| rests(r) && r.row(&id).ppm == 1_000_000);
+    std::thread::sleep(Duration::from_secs(5));
+    let folder = r.row(&id).folder.clone();
+    let whole = r.row(&id).ppm == 1_000_000 && sums(&folder).get("pulled.bin") == before.get("pulled.bin");
+    let elsewhere = if folder == down { other.join("pulled.bin") } else { down.join("pulled.bin") };
+    let notes = fs::read_dir(home.join("torrents")).map_err(text)?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "moving" || x == "tmp")).count();
+    println!("     with the drive back: in {}, complete and unchanged {whole}, a half copy left elsewhere {}, notes left {notes}", if folder == down { "the first folder" } else { "the test drive" }, elsewhere.exists());
+    // If it's still in the first folder: once more, to the drive that's back.
+    let again = if folder == other {
+        whole
+    } else {
+        let _ = r.tx.send(Command::Move { ids: vec![id.clone()], folder: other.to_path_buf() });
+        r.until("moved after all", 300, |r| rests(r) && r.row(&id).folder == other && r.row(&id).ppm == 1_000_000).is_ok()
+            && sums(other).get("pulled.bin") == before.get("pulled.bin") && !down.join("pulled.bin").exists()
+    };
+    println!("     moved there again once it was back: {again}");
+    r.end(false);
+    // A copy that couldn't be compared keeps its original: that's the rule, not a leftover.
+    let kept = elsewhere.exists() && sums(elsewhere.parent().unwrap()).get("pulled.bin") == before.get("pulled.bin");
+    println!("     the other copy, whole and kept because it couldn't be compared: {kept}");
+    let good = original_ok && whole && (!elsewhere.exists() || kept) && notes == 0 && again;
+    println!("{} drive pulled out halfway: the original untouched {original_ok}, whole in one place afterwards {whole}", if good { "ok  " } else { "BAD " });
+    if good { Ok(()) } else { Err("not as it should be".into()) }
+}
+
 /// Round 2, guest step 9: every file that isn't Honryuu's stays as it was.
 fn files_check(dir: &Path, exe: &Path, adapter: &str) -> Result<(), String> {
     use honryuu::view::Source;
@@ -1528,6 +1659,8 @@ fn main() {
         Some("relocate-check") if args.len() == 5 => relocate_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4]),
         Some("reopen-check") if args.len() == 4 => reopen_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(60)),
         Some("feeds-check") if args.len() == 4 => feeds_check::feeds_check(Path::new(&args[1]), Path::new(&args[2]), &args[3]),
+        Some("resume-check") if args.len() == 3 => resume_check(Path::new(&args[1]), Path::new(&args[2])),
+        Some("pull-check") if args.len() == 6 => pull_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4], Path::new(&args[5])),
         Some("files-check") if args.len() == 4 => files_check(Path::new(&args[1]), Path::new(&args[2]), &args[3]),
         Some("layers-check") if args.len() >= 6 => layers_check(Path::new(&args[1]), Path::new(&args[2]), &args[3..]),
         Some("hangup-check") if args.len() == 2 => hangup_check(args[1].parse().unwrap_or(60)),
