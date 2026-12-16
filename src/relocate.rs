@@ -476,6 +476,10 @@ fn record_copy(note: &Path, index: usize, source: windows_sys::Win32::Foundation
 // Only plain local files with one data stream. In particular a file with extra
 // data or an internet mark stays in place for inspection.
 fn plain_file(path: &Path, disposing: bool) -> Option<fs::File> {
+    inspected_file(path, disposing, false).map(|(file, _)| file)
+}
+
+fn inspected_file(path: &Path, disposing: bool, allow_mark: bool) -> Option<(fs::File, Option<Vec<u8>>)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Component;
     if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
@@ -488,17 +492,29 @@ fn plain_file(path: &Path, disposing: bool) -> Option<fs::File> {
     options.access_mode(0x80000000 | if disposing { DELETE } else { 0 })
         .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = options.open(path).ok()?;
+    let mut mark = None;
     let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
     unsafe {
         let h = FindFirstStreamW(raw(path).as_ptr(), FindStreamInfoStandard, &mut data as *mut _ as _, 0);
         if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE { return None; }
         let unnamed = data.cStreamName.starts_with(&crate::wide("::$DATA"));
-        let only = FindNextStreamW(h, &mut data as *mut _ as _) == 0
+        let mut next = FindNextStreamW(h, &mut data as *mut _ as _);
+        if allow_mark && next != 0 && data.cStreamName.starts_with(&crate::wide(":Zone.Identifier:$DATA")) {
+            use std::io::Read;
+            let mut name = path.as_os_str().to_owned();
+            name.push(":Zone.Identifier");
+            let mut bytes = Vec::new();
+            let read = fs::File::open(name).and_then(|s| s.take(65537).read_to_end(&mut bytes));
+            if read.is_err() || bytes.len() > 65536 { FindClose(h); return None; }
+            mark = Some(bytes);
+            next = FindNextStreamW(h, &mut data as *mut _ as _);
+        }
+        let only = next == 0
             && windows_sys::Win32::Foundation::GetLastError() == windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
         FindClose(h);
         if !unnamed || !only { return None; }
     }
-    Some(file)
+    Some((file, mark))
 }
 
 fn same_prefix(mut from: &fs::File, mut to: &fs::File) -> io::Result<bool> {
@@ -514,6 +530,23 @@ fn same_prefix(mut from: &fs::File, mut to: &fs::File) -> io::Result<bool> {
         left -= n as u64;
     }
     Ok(true)
+}
+
+// The move already committed. Losing evidence, replacing either file or
+// changing its contents means we keep the original, even on recovery.
+fn finish_original(from: &Path, to: &Path, ids: &str) -> Option<()> {
+    use std::os::windows::io::AsRawHandle;
+    let (a, b) = ids.split_once('\t')?;
+    let (src, old_mark) = inspected_file(from, true, true)?;
+    let (dst, new_mark) = inspected_file(to, false, true)?;
+    if a == b || old_mark != new_mark || identity(src.as_raw_handle())? != a
+        || identity(dst.as_raw_handle())? != b || src.metadata().ok()?.len() != dst.metadata().ok()?.len()
+        || !same_prefix(&src, &dst).ok()? || identity(src.as_raw_handle())? != a {
+        return None;
+    }
+    let mut dispose = FILE_DISPOSITION_INFO { DeleteFile: true };
+    ok(unsafe { SetFileInformationByHandle(src.as_raw_handle(), FileDispositionInfo,
+        &mut dispose as *mut _ as _, size_of::<FILE_DISPOSITION_INFO>() as u32) }).ok()
 }
 
 fn clear_verified(line: &str) -> Option<()> {
@@ -642,7 +675,15 @@ impl Plan {
         if let Some(n) = &self.names {
             t += &format!("names\n{}", n.join("\n"));
         }
-        write_whole(note, t.as_bytes())
+        let proof = (done && self.copy).then(|| fs::read(evidence(note)).ok()).flatten();
+        if !write_whole(note, t.as_bytes()) { return false; }
+        // A cut between these writes can only leave an extra original.
+        if let Some(bytes) = proof {
+            use std::io::Write;
+            let _ = fs::OpenOptions::new().create_new(true).write(true).open(evidence(note))
+                .and_then(|mut f| { f.write_all(&bytes)?; f.sync_all() });
+        }
+        true
     }
 
     fn read(note: &Path) -> Option<(Plan, bool)> {
@@ -737,9 +778,6 @@ impl Plan {
                     return false;
                 }
             }
-            if count == 0 && !proofs.is_empty() {
-                sweep(self.steps.iter().map(|s| &s.1), &self.folder);
-            }
             return true;
         }
         let mut all = true;
@@ -756,7 +794,7 @@ impl Plan {
 
     /// After it: the rest. None if that doesn't work now, otherwise whether an
     /// old copy is left.
-    fn complete(&self) -> Option<bool> {
+    fn complete(&self, note: &Path) -> Option<bool> {
         let mut left = false;
         if self.copy {
             for (_, to) in &self.steps {
@@ -766,10 +804,14 @@ impl Plan {
                     _ => return None,
                 }
             }
-            for (from, to) in &self.steps {
-                let Ok(old) = fs::symlink_metadata(from) else { continue };
-                let same = fs::metadata(to).is_ok_and(|m| m.len() == old.len());
-                left |= !same || patient(None, || fs::remove_file(from)).is_err();
+            let proof = fs::read_to_string(evidence(note)).unwrap_or_default();
+            let ids: std::collections::HashMap<_, _> = proof.lines().filter_map(|line| {
+                let (n, pair) = line.split_once('\t')?;
+                Some((n.parse::<usize>().ok()?, pair))
+            }).collect();
+            for (i, (from, to)) in self.steps.iter().enumerate() {
+                if matches!(fs::symlink_metadata(from), Err(e) if e.kind() == io::ErrorKind::NotFound) { continue; }
+                left |= ids.get(&i).and_then(|pair| finish_original(from, to, pair)).is_none();
             }
         }
         sweep(self.steps.iter().map(|s| &s.0), &self.old);
@@ -827,7 +869,7 @@ impl Plan {
             let _ = fs::remove_file(&note);
             return Outcome::Back(if stopped { STOPPED.into() } else { why(&e).into() });
         }
-        match self.complete() {
+        match self.complete(&note) {
             Some(left) => Outcome::Done { left },
             None => Outcome::Stuck,
         }
@@ -864,7 +906,7 @@ pub fn recover(torrents: &Path) {
         let Some((plan, done)) = Plan::read(&note) else { continue };
         let fixed = match done {
             false => plan.undo(&note) && fs::remove_file(&note).is_ok(),
-            true => plan.complete().is_some() && (settle(&torrent, &plan) || (!torrent.exists() && fs::remove_file(&note).is_ok())),
+            true => plan.complete(&note).is_some() && (settle(&torrent, &plan) || (!torrent.exists() && fs::remove_file(&note).is_ok())),
         };
         crate::log!("a move that was cut off: {}", if fixed { if done { "finished" } else { "taken back" } } else { "can't go on now" });
         if !fixed {
@@ -1005,6 +1047,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_changed_original_stays_even_at_the_same_length() {
+        use std::os::windows::io::AsRawHandle;
+        let (_, j) = set_up("changed");
+        let a = j.old.join("t\\a.txt");
+        let b = j.old.join("t\\sub\\b.mp4");
+        fs::write(&b, "other").unwrap();
+        let id = |path: &Path| identity(fs::File::open(path).unwrap().as_raw_handle()).unwrap();
+        let pair = format!("{}\t{}", id(&a), id(&b));
+        assert!(finish_original(&a, &b, &pair).is_none());
+        assert_eq!(fs::read(a).unwrap(), b"aaaaa");
     }
 
     #[test]
