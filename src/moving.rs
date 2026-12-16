@@ -534,6 +534,8 @@ pub fn tops<'a>(all: impl Iterator<Item = &'a Old>) -> Tops {
 /// the first link ends it, so nothing behind one is ever touched: it could be
 /// on the network. `known` are folders that were looked at before.
 pub fn no_links(path: &Path, known: &mut HashSet<PathBuf>) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     let mut at = PathBuf::new();
     for c in path.components() {
         at.push(c);
@@ -541,10 +543,11 @@ pub fn no_links(path: &Path, known: &mut HashSet<PathBuf>) -> bool {
             continue;
         }
         match fs::symlink_metadata(&at) {
-            Ok(m) if m.file_type().is_symlink() => return false,
+            Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => return false,
             Ok(m) if m.is_dir() => drop(known.insert(at.clone())),
             Ok(_) => {}
-            Err(_) => break, // it ends here
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return false,
         }
     }
     true

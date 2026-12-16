@@ -302,6 +302,8 @@ fn an_administrator_takes_no_detour() {
     fs::write(other.join("Problems").join("theirs.txt"), "x").unwrap();
     let link = |at: &Path| assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(&other).output().unwrap().status.success());
     link(&m.p.home);
+    assert_eq!(uninstall(&m.p, false, false, &|_| ()), Err(Stop::Link));
+    assert_eq!(install(&m.p, &m.setup, None, false, &|_| ()), Err(Stop::Link));
     assert_eq!(install(&m.p, &m.setup, None, true, &|_| ()), Err(Stop::Link));
     assert_eq!(uninstall(&m.p, true, true, &|_| ()), Err(Stop::Link));
     fs::remove_dir(&m.p.home).unwrap();
@@ -309,7 +311,9 @@ fn an_administrator_takes_no_detour() {
     fs::create_dir_all(&m.p.home).unwrap();
     link(&m.p.home.join("Problems"));
     link(&m.p.home.join("torrents"));
-    uninstall(&m.p, true, false, &|_| ()).unwrap();
+    for admin in [false, true] {
+        assert_eq!(uninstall(&m.p, true, admin, &|_| ()), Err(Stop::Link));
+    }
     assert!(other.join("Problems").join("theirs.txt").is_file());
     let _ = (fs::remove_dir(m.p.home.join("Problems")), fs::remove_dir(m.p.home.join("torrents")));
 }

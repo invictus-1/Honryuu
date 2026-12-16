@@ -72,7 +72,7 @@ fn say(e: Stop) -> String {
     match e {
         Stop::Open => "Honryuu is still open. Close it completely with the icon next to the clock, then try again.".into(),
         Stop::Moving => "Honryuu was interrupted while it moved a torrent. Open it once so it can finish, then try again. Or remove it without deleting the list.".into(),
-        Stop::Link => "Honryuu's folder is a link to another place. Start this again normally, not as administrator.".into(),
+        Stop::Link => "A folder or shortcut is linked or can't be checked. Check Honryuu's folders and shortcuts before trying again.".into(),
         Stop::Newer => "A newer Honryuu is already installed. Remove it first if you really want this older one.".into(),
         Stop::Other(s) => s,
     }
@@ -201,6 +201,12 @@ fn main() {
             tell("Start this normally, not as administrator. Honryuu is only for your own Windows account and needs no special rights.", false);
         }
         std::process::exit(6);
+    }
+    if let Err(reason) = steps::no_detour(&place, is_admin()) {
+        if !silent {
+            tell(&say(reason), false);
+        }
+        std::process::exit(1);
     }
     // Two setups at once would write the same files.
     let Some(_alone) = steps::Held::get(&format!("{}-setup", honryuu::lock_name(&place.program.with_extension("setup")))) else {

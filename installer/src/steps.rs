@@ -39,7 +39,7 @@ pub enum Stop {
     Open,
     /// Files of a torrent are only half moved.
     Moving,
-    /// The folder is a link, and we're an administrator.
+    /// A required location is linked or unreadable.
     Link,
     /// What's installed is newer than this setup.
     Newer,
@@ -133,10 +133,19 @@ fn close(p: &Place) -> Result<Held, Stop> {
     Held::get(&honryuu::lock_name(&p.home)).ok_or(Stop::Open)
 }
 
-/// With an administrator's rights, a link that anybody could have put there would lead them elsewhere.
-fn no_detour(p: &Place, admin: bool) -> Result<(), Stop> {
-    let real = |f: &Path| no_links(f, &mut Default::default());
-    if admin && !(real(&p.program) && real(&p.home) && real(&p.window)) { Err(Stop::Link) } else { Ok(()) }
+/// Before closing the app or touching a shortcut, even for an ordinary uninstall.
+pub fn no_detour(p: &Place, _admin: bool) -> Result<(), Stop> {
+    let real = |f: &Path| f.is_absolute() && !honryuu::store::on_the_network(&f.to_string_lossy())
+        && no_links(f, &mut Default::default());
+    if !real(&p.program) || !real(&p.home) || !real(&p.window)
+        || !real(&p.start_menu) || !p.desktop.as_deref().is_none_or(real)
+        || !real(&p.window.join(".window-state.json"))
+        || !DATA_FOLDERS.into_iter().chain(["Problems"]).chain(DATA).all(|n| real(&p.home.join(n)))
+        || !FOLDERS.into_iter().chain(FILES).chain([UNINSTALLER]).all(|n| real(&p.program.join(n)))
+    {
+        return Err(Stop::Link);
+    }
+    Ok(())
 }
 
 pub fn installed(p: &Place) -> Option<String> {
@@ -172,6 +181,7 @@ pub fn install(p: &Place, setup: &Path, desktop: Option<bool>, admin: bool, at: 
     ready.add(setup, whole.unwrap_or(own), p.program.join(UNINSTALLER)).map_err(other("The uninstaller couldn't be written"))?;
     at(CLOSING);
     let _held = close(p)?;
+    no_detour(p, admin)?;
     at(CLOSING + 0.05);
     ready.swap().map_err(other("Honryuu's files couldn't be replaced"))?;
     if first {
@@ -251,6 +261,7 @@ pub struct Left {
 pub fn uninstall(p: &Place, everything: bool, admin: bool, at: &dyn Fn(f32)) -> Result<Left, Stop> {
     no_detour(p, admin)?;
     let _held = close(p)?;
+    no_detour(p, admin)?;
     if everything && half_moved(p) {
         return Err(Stop::Moving);
     }
@@ -332,6 +343,7 @@ fn forget(p: &Place, everything: bool) -> bool {
 /// At the very end. A running program can't be deleted, but it can be moved out of the way. The next
 /// setup clears it up.
 pub fn step_aside(p: &Place) {
+    if no_detour(p, false).is_err() { return; }
     let me = p.program.join(UNINSTALLER);
     let name = format!("honryuu-removed-{}.tmp", std::process::id());
     if me.is_file() && fs::remove_file(&me).is_err() && fs::rename(&me, std::env::temp_dir().join(&name)).is_err() {
@@ -344,21 +356,12 @@ pub fn step_aside(p: &Place) {
 /// What earlier setups and uninstallers couldn't take with them, because they were still running.
 /// And if the power failed while one was replacing the program, the old one is put back.
 pub fn sweep(p: &Place) {
+    if no_detour(p, false).is_err() { return; }
     for f in [EXE, ENGINE, UNINSTALLER] {
         let (f, old) = (p.program.join(f), p.program.join(format!("{f}.old")));
         if !f.exists() && old.is_file() {
             let _ = fs::rename(old, f);
         }
     }
-    let number = |n: &str, before: &str, after: &str| n.strip_prefix(before).and_then(|n| n.strip_suffix(after)).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    let beside = p.program.parent().map(Path::to_path_buf);
-    for f in [Some(std::env::temp_dir()), beside].into_iter().flatten().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten() {
-        let name = f.file_name();
-        let (name, kind) = (name.to_string_lossy(), f.file_type());
-        if number(&name, "honryuu-removed-", ".tmp") && kind.as_ref().is_ok_and(|k| k.is_file()) {
-            let _ = fs::remove_file(f.path());
-        } else if number(&name, "honryuu-setup-", "") && kind.is_ok_and(|k| k.is_dir()) {
-            let _ = fs::remove_dir_all(f.path());
-        }
-    }
+    // A process number in a temporary name is not proof that we created it.
 }
