@@ -16,6 +16,7 @@ testing = []
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_WinTrust", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip"] }
 # Without "engine": no torrent code in the setup.
 honryuu = { path = "..", default-features = false }
 tauri = { version = "2", features = ["custom-protocol"] }
