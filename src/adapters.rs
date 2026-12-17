@@ -48,6 +48,16 @@ impl Adapter {
             .any(|w| text.contains(w))
     }
 
+    /// Its name server over IPv4, or its gateway. Without a VPN (`own`) a name server on this PC
+    /// itself is skipped: a question tied to the adapter never gets there.
+    pub fn name_server(&self, own: bool) -> Option<Ipv4Addr> {
+        let v4 = |l: &[IpAddr]| l.iter().find_map(|i| match i {
+            IpAddr::V4(x) if !(own && x.is_loopback()) => Some(*x),
+            _ => None,
+        });
+        v4(&self.dns).or_else(|| v4(&self.gateways))
+    }
+
     pub fn addresses(&self) -> Vec<IpAddr> {
         let mut v: Vec<IpAddr> = self.ipv4.iter().map(|a| IpAddr::V4(*a)).collect();
         v.extend(self.ipv6.iter().map(|a| IpAddr::V6(*a)));
@@ -215,6 +225,15 @@ pub fn find(fp: &Fingerprint) -> Option<Adapter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_server_on_this_pc_is_only_skipped_without_a_vpn() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let a = Adapter { dns: vec![ip("::1"), ip("127.0.0.1")], gateways: vec![ip("192.168.1.1")], ..Default::default() };
+        assert_eq!(a.name_server(true), Some(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(a.name_server(false), Some(Ipv4Addr::LOCALHOST));
+        assert_eq!(Adapter::default().name_server(true), None);
+    }
 
     #[test]
     fn same_name_is_not_permission_for_a_new_adapter() {

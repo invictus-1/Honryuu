@@ -164,7 +164,12 @@ addEventListener("keydown", e => { if (e.key === "F5" || (e.ctrlKey && "rRpPfF".
   wear(WATERS[0]);
   go(i.removing ? "ask" : "welcome");
   requestAnimationFrame(ms => { last = ms; tick(ms); requestAnimationFrame(() => invoke("show")); });
-  if (!i.removing) $("#lock").hidden = await invoke("locked").catch(() => false);
+  // It's on already: here is the way to take it out, for somebody who stops using a VPN.
+  if (!i.removing && await invoke("locked").catch(() => false)) {
+    $("#lock-text").textContent = "It's on. It blocks downloads over your cable and Wi-Fi, so only a VPN is left. Take it out if you don't use one.";
+    $("#b-lock").textContent = "Take it out";
+    $("#b-lock").onclick = () => lock(false, $("#b-lock"), $("#lock-text"), "Taken out.", "It's still there.");
+  }
 })().catch(e => {
   pageError(e);
   $("#hello").textContent = "Something went wrong. Restart the PC and try again.";

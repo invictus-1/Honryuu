@@ -14,7 +14,7 @@ The first public download is still pending. You can [build it on Windows](BUILDI
 
 1. Use the setup from [Honryuu releases](https://github.com/invictus-1/Honryuu/releases) once it is published. Check the publisher and source before opening it.
 2. Pick a water and choose **Install**. Windows may need the Microsoft Edge WebView2 Runtime. The extra firewall rules are optional. Adding or removing them needs administrator approval.
-3. Connect your VPN and select its adapter in Honryuu. Pick an empty local folder just for downloads. Keep private files elsewhere. Check the connection light before you add anything.
+3. Connect your VPN and select its adapter in Honryuu. Without a VPN, choose **I don't use a VPN**: everyone you connect to then sees your own internet address, and Honryuu says so before it starts. Pick an empty local folder just for downloads. Keep private files elsewhere. Check the connection light before you add anything.
 
 ![Setup with the Night river and the optional choice of waters](docs/setup.jpg)
 
@@ -22,13 +22,13 @@ If antivirus software flags the setup, leave it blocked. Check where the file ca
 
 ## How the VPN guard works
 
-With protection on, Honryuu binds transfers to the adapter you selected. Turning protection off takes two confirmations and can expose your usual internet address.
+With protection on, Honryuu binds transfers to the adapter you selected. Turning protection off takes two confirmations and can expose your usual internet address. If you chose **I don't use a VPN**, the light says so all the time; choose a VPN in the settings later and protection is on from then on.
 
 - **If the VPN drops**, Honryuu pauses transfers and shows a warning.
 - **After reconnecting or waking**, it checks the adapter again. If Windows gives a replacement adapter a new ID, select it again even when the name is unchanged.
 - Honryuu uses the VPN for name lookups while protected. A local search service such as Jackett or Prowlarr manages its own connections. Configure its VPN separately.
 - If your VPN hands out ports the usual way (NAT-PMP), Honryuu asks for one by itself. You can also type one in.
-- **The optional firewall rules** block the download worker on wired and Wi-Fi connections. They do not cover mobile broadband and can block OpenVPN TAP adapters.
+- **The optional firewall rules** block the download worker on wired and Wi-Fi connections. They do not cover mobile broadband and can block OpenVPN TAP adapters. Leave them out if you use no VPN: they would block every download.
 - **What others see** asks an external service for the address it sees over the VPN. That checks one connection at one moment.
 
 ![The red No VPN light and idle transfers](docs/no-vpn.jpg)

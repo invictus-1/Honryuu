@@ -36,18 +36,18 @@ pub fn leak_check(app: State<App>) -> Result<Value, String> {
             Fail::Status(code) => Detail::Http(code),
             _ => Detail::None,
         });
-        "The check couldn't reach its server through the VPN. Try again in a little while.".to_string()
+        "The check couldn't reach its server. Try again in a little while.".to_string()
     })?;
     let seen = read(&body).ok_or_else(|| {
         note(Problem::LeakCheck, Detail::None);
         "The check's server sent something unexpected. Try again later.".to_string()
     })?;
     // What the VPN itself says it is. Not every VPN tells.
-    let vpn = w.gateway.filter(|_| w.current()).and_then(|gw| {
+    let vpn = w.gateway.filter(|_| !w.own && w.current()).and_then(|gw| {
         let sock = natpmp::vpn_udp_socket(w.local, w.if_index).ok()?;
         natpmp::public_address(&sock, gw, &Leaving::default()).ok()
     });
-    Ok(json!({ "seen": seen.to_string(), "vpn": vpn.map(|v| v.to_string()), "same": vpn.map(|v| v == seen) }))
+    Ok(json!({ "seen": seen.to_string(), "vpn": vpn.map(|v| v.to_string()), "same": vpn.map(|v| v == seen), "own": w.own }))
 }
 
 #[cfg(test)]

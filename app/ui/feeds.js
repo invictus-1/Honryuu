@@ -24,6 +24,8 @@ function feedsSays(s) {
   if (!s.running) return ["red", "The download part isn't running. Feeds are read only while it runs."];
   if (!s.on) return ["", "Off. Nothing is read."];
   if (s.vpn === "unguarded") return ["red", "Not read: “Only download through a VPN” is off. Feeds are read only through your VPN."];
+  if (s.vpn === "direct") return ["", `Read every ${s.minutes} minutes.`];
+  if (s.vpn === "offline") return ["red", "Not read now: there's no internet connection."];
   if (s.vpn !== "up") return ["red", "Not read now: your VPN isn't connected. Without it, no feed is read."];
   return ["", `Read every ${s.minutes} minutes, through your VPN.`];
 }
@@ -119,7 +121,7 @@ function showFeeds() {
     h("h2", {}, "Feeds"),
     status,
     h("div.inside.sets", {},
-      set("Read feeds", "Only https addresses, only through your VPN. Only magnet links and https .torrent links are used; other links are shown as text and never opened.", onOff),
+      set("Read feeds", "Only https addresses" + (light.none ? "" : ", only through your VPN") + ". Only magnet links and https .torrent links are used; other links are shown as text and never opened.", onOff),
       set("Start what rules find at once", "Off: it waits below for your OK. Either way, one with a file that can run something waits until you've chosen its files.", start),
       set("Read every", "At least 15 minutes.", minutes, "minutes"),
       h("h3", {}, "Found by feeds"), found,

@@ -768,7 +768,7 @@ impl Supervisor {
     // ---------- the worker ----------
 
     fn settings(&self, listen: bool) -> String {
-        let guid = &self.cfg.vpn.guid;
+        let guid = tied_to(&self.cfg, self.vpn.as_ref());
         let listen_if = if listen { format!("{guid}:{}", self.local_port) } else { String::new() };
         // What trackers and the DHT are told. 0 = the port we listen on.
         let announce = self.port.filter(|p| *p != self.local_port).unwrap_or(0);
@@ -2020,7 +2020,7 @@ impl Supervisor {
         let d: [u64; 10] = std::array::from_fn(|i| c[i].saturating_sub(last[i]));
         let t: Traffic = [d[0].saturating_sub(d[2]), d[1].saturating_sub(d[3]), d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]];
         if let Some(b) = &self.book {
-            b.lock().unwrap_or_else(|e| e.into_inner()).add_traffic(&self.cfg.vpn.friendly_name, since.elapsed().as_secs() + 1, &t);
+            b.lock().unwrap_or_else(|e| e.into_inner()).add_traffic(if self.cfg.require_vpn { &self.cfg.vpn.friendly_name } else { "No VPN" }, since.elapsed().as_secs() + 1, &t);
         }
     }
 
@@ -2043,6 +2043,7 @@ impl Supervisor {
             outside: self.outside_total,
             slow: self.slow,
             unguarded: !self.cfg.require_vpn,
+            none: self.cfg.without_vpn(),
             problem: String::new(),
         };
         let vpn = self.feeds_vpn();
@@ -2210,8 +2211,8 @@ impl Supervisor {
             s.names.push(search::name(&src.url));
             let url = search::address(&src.url, &words);
             match search::place(&src.url) {
-                Ok(search::Place::Web) if vpn != "up" || self.worker.is_none() => {
-                    s.answers.push(Some(Err(search::reason(if vpn == "unguarded" { "unguarded" } else { "novpn" }, false))));
+                Ok(search::Place::Web) if !Self::feeds_flow(vpn) || self.worker.is_none() => {
+                    s.answers.push(Some(Err(search::reason(Self::feeds_wait(vpn), false))));
                 }
                 Ok(search::Place::Web) => {
                     s.answers.push(None);
@@ -2240,8 +2241,8 @@ impl Supervisor {
         if let Some(m) = crate::feedxml::torrent_link(&link, true) {
             if m.starts_with("magnet:") {
                 let _ = reply.send(Ok(search::Got::Magnet(m)));
-            } else if self.feeds_vpn() != "up" || self.worker.is_none() {
-                let _ = reply.send(Err(search::reason(if self.feeds_vpn() == "unguarded" { "unguarded" } else { "novpn" }, false)));
+            } else if !Self::feeds_flow(self.feeds_vpn()) || self.worker.is_none() {
+                let _ = reply.send(Err(search::reason(Self::feeds_wait(self.feeds_vpn()), false)));
             } else {
                 self.token = self.token.wrapping_add(1);
                 self.fetches.insert(self.token, Fetching::Get(reply));
@@ -2314,19 +2315,32 @@ impl Supervisor {
 
     /// "up": feeds are read. "no-vpn": not now. "unguarded": never, because
     /// "Only download through a VPN" is off and the box would go around it.
+    /// Somebody who said they use no VPN has none to go around: "direct", or "offline".
     fn feeds_vpn(&self) -> &'static str {
-        if !self.cfg.require_vpn {
-            "unguarded"
-        } else if self.vpn.is_some() && self.worker.is_some() && self.state != State::NoVpn && self.names_told {
-            "up"
-        } else {
-            "no-vpn"
+        let ready = self.vpn.is_some() && self.worker.is_some() && self.state != State::NoVpn && self.names_told;
+        match (self.cfg.require_vpn, self.cfg.without_vpn()) {
+            (true, _) => if ready { "up" } else { "no-vpn" },
+            (false, true) => if ready { "direct" } else { "offline" },
+            (false, false) => "unguarded",
+        }
+    }
+
+    fn feeds_flow(how: &str) -> bool {
+        matches!(how, "up" | "direct")
+    }
+
+    /// Why not, in `search::reason`'s words.
+    fn feeds_wait(how: &str) -> &'static str {
+        match how {
+            "unguarded" => "unguarded",
+            "direct" | "offline" => "offline",
+            _ => "novpn",
         }
     }
 
     /// Asks the box to read the feeds that are due, and looks after found ones on their way.
     fn feeds_tick(&mut self) {
-        if self.feeds_vpn() == "up" && !self.leaving.hurry() {
+        if Self::feeds_flow(self.feeds_vpn()) && !self.leaving.hurry() {
             for (id, url) in self.feeds.due(crate::unix_now()) {
                 self.token = self.token.wrapping_add(1);
                 self.fetches.insert(self.token, Fetching::Feed(id));
@@ -2374,7 +2388,7 @@ impl Supervisor {
     /// and a wait for a look at its files.
     fn add_found(&mut self, n: u64, by_itself: bool) {
         let Some(link) = self.feeds.get(n).map(|f| f.entry.link.clone()) else { return };
-        if self.worker.is_none() || self.feeds_vpn() != "up" {
+        if self.worker.is_none() || !Self::feeds_flow(self.feeds_vpn()) {
             self.feeds.back(n);
             if !by_itself {
                 self.notice("bad", format!("It can't be added without the VPN. {NOT_YET}"));
@@ -2894,7 +2908,7 @@ impl Supervisor {
 
     /// The VPN adapter's own name server.
     fn name_server(&self, a: &Adapter) -> Ipv4Addr {
-        a.dns.iter().find_map(|i| if let IpAddr::V4(x) = i { Some(*x) } else { None }).unwrap_or_else(|| self.gateway(a))
+        a.name_server(!self.cfg.require_vpn).unwrap_or_else(|| self.gateway(a))
     }
 
     fn resolve_bootstrap(&mut self, a: &Adapter) {
@@ -3757,6 +3771,34 @@ pub fn box_test(home: &Path, cfg: &Config, exe: &Path, mitigation: [u64; 2]) -> 
 /// Step 3, the attack test: somebody has taken over the boxed worker and says
 /// whatever they like. The supervisor must not crash, must not fill up the
 /// memory, and must not let them write fake lines into the log.
+/// The adapter every connection is tied to: the chosen VPN, or with "Only download through a VPN"
+/// off whatever Windows uses for the internet. None there: one that doesn't exist, never "any".
+fn tied_to<'a>(cfg: &'a Config, now: Option<&'a Adapter>) -> &'a str {
+    match now {
+        Some(a) if !cfg.require_vpn => &a.guid,
+        _ if cfg.vpn.guid.is_empty() => "{00000000-0000-0000-0000-000000000000}",
+        _ => &cfg.vpn.guid,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn connections_are_always_tied_to_one_adapter() {
+    let own = Adapter { guid: "{own}".into(), ..Default::default() };
+    let mut cfg = Config::default();
+    cfg.vpn.guid = "{vpn}".into();
+    cfg.require_vpn = true;
+    assert_eq!(tied_to(&cfg, Some(&own)), "{vpn}");
+    assert_eq!(tied_to(&cfg, None), "{vpn}");
+    cfg.require_vpn = false;
+    assert_eq!(tied_to(&cfg, Some(&own)), "{own}");
+    cfg.vpn.guid = String::new();
+    assert_eq!(tied_to(&cfg, Some(&own)), "{own}");
+    assert!(tied_to(&cfg, None).starts_with("{0000"));
+    cfg.require_vpn = true;
+    assert!(tied_to(&cfg, Some(&own)).starts_with("{0000"));
+}
+
 #[cfg(test)]
 mod attack {
     use super::*;

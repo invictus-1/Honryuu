@@ -312,7 +312,7 @@ pub fn reason(code: &str) -> String {
         "novpn" => "Your VPN is off, so it wasn't read.".into(),
         "https" => "Only https addresses are read.".into(),
         "home" => "It leads to this PC or your home network, and that's never read.".into(),
-        "name" => "Its site's name couldn't be looked up through the VPN.".into(),
+        "name" => "Its site's name couldn't be looked up.".into(),
         "connect" => "Its site couldn't be reached.".into(),
         "tls" => "Its site couldn't prove who it is (its certificate isn't right).".into(),
         "slow" => format!("It took longer than {SECONDS} seconds."),
@@ -466,6 +466,7 @@ pub struct Board {
     pub start: bool,
     pub minutes: u32,
     /// "up", "no-vpn", or "unguarded" ("Only download through a VPN" is off: feeds aren't read).
+    /// Without a VPN by choice: "direct", or "offline".
     pub vpn: &'static str,
     pub feeds: Vec<FeedRow>,
     pub rules: Vec<Rule>,

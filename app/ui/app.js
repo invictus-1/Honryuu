@@ -832,7 +832,8 @@ async function sidePoll() {
 function lightSays() {
   const l = light, vpn = l.vpn || "your VPN";
   if (l.unguarded) switch (l.state) {
-    case "up": case "silent": return ["No VPN", "Others see your own internet address"];
+    case "silent": return [l.none ? "Waiting for an answer" : "No VPN, waiting for an answer", "Others see your own internet address"];
+    case "up": return [l.none ? "Connected, no VPN" : "No VPN", "Others see your own internet address"];
     case "connecting": return ["Connecting…", "Without a VPN"];
     case "no-vpn": return ["No internet connection", "It flows again as soon as there is one"];
   }
@@ -860,7 +861,7 @@ function lightCard() {
     card.focus({ preventScroll: true });
     return;
   }
-  const card = h("div.card", { role: "dialog", tabIndex: -1 }, h("h3", {}, t), h("p", {}, l.state === "broken" ? l.problem : l.unguarded ? "“Only download through a VPN” is off in the settings. Everything goes through your PC's own internet connection, and everyone you connect to sees your address." : ok ? "Everything goes through your VPN. If it drops, the downloads stop at once and go on when it's back." : s + "."),
+  const card = h("div.card", { role: "dialog", tabIndex: -1 }, h("h3", {}, t), h("p", {}, l.state === "broken" ? l.problem : l.unguarded ? (l.none ? "You chose to use Honryuu without a VPN." : "“Only download through a VPN” is off in the settings.") + " Everything goes through your PC's own internet connection, and everyone you connect to sees your address." : ok ? "Everything goes through your VPN. If it drops, the downloads stop at once and go on when it's back." : s + "."),
     h("dl", {}, row("VPN", l.unguarded ? "Not used" : l.vpn || "–"), row("Open port", l.port ? String(l.port) : "None"), row("Connections that came to you", (l.incoming || 0).toLocaleString()), row("Found without trackers through", l.nodes > 0 ? `${l.nodes.toLocaleString()} PCs` : "–"),
       !l.unguarded && row("Attempts past the VPN", l.outside ? `${l.outside.toLocaleString()}, all stopped` : "None")));
   closeFloat();
@@ -1065,7 +1066,8 @@ async function leakCheck(button) {
   button.textContent = "Asking…";
   try {
     const r = await invoke("leak_check");
-    note.textContent = r.same === true ? `Others see ${r.seen}, the VPN's own address. Nothing leaks.`
+    note.textContent = r.own ? `Others see ${r.seen}. No VPN is used, so that's the address of your own connection.`
+      : r.same === true ? `Others see ${r.seen}, the VPN's own address. Nothing leaks.`
       : r.same === false ? `Others see ${r.seen}, but the VPN says its address is ${r.vpn}. Some VPNs use several; if it stays like this, check your VPN.`
       : `Others see ${r.seen}. Your VPN doesn't say its own address, so compare it with what the VPN's app shows.`;
     row.dataset.leak = r.same === false ? "odd" : "ok";
@@ -1073,7 +1075,7 @@ async function leakCheck(button) {
   finally { button.disabled = false; button.textContent = was; }
 }
 
-/** Asks GitHub through the VPN whether there's a newer Honryuu, and offers it. */
+/** Asks GitHub (through the VPN, if one is used) whether there's a newer Honryuu, and offers it. */
 async function updates(button) {
   const was = button.textContent;
   button.disabled = true;
@@ -1090,10 +1092,11 @@ async function updates(button) {
       if (going) return;
       going = true;
       go.disabled = true;
-      status.textContent = "Downloading through the VPN…";
+      const says = light.unguarded ? "Downloading…" : "Downloading through the VPN…";
+      status.textContent = says;
       const off = listen("update-progress", ev => {
         const { done, total } = ev.payload;
-        status.textContent = total ? `Downloading through the VPN… ${Math.floor(done * 100 / total)}%` : "Downloading through the VPN…";
+        status.textContent = total ? `${says} ${Math.floor(done * 100 / total)}%` : says;
       });
       try {
         await invoke("update_install");
@@ -1115,7 +1118,7 @@ async function updates(button) {
 function firewallRow(c) {
   const row = (note, ...put) => set("Extra firewall lock", note, ...put);
   switch (c.firewall) {
-    case "on": return row("Wired and Wi-Fi rules are on. They don't cover mobile broadband and can block a TAP VPN.");
+    case "on": return row(!c.require_vpn ? "On. It blocks downloads over your cable and Wi-Fi while no VPN is used. To take it out, run the setup again." : "Wired and Wi-Fi rules are on. They don't cover mobile broadband and can block a TAP VPN.");
     case "changed": return row("Check Windows Firewall and the four rules. Some protection is missing or has changed.");
     case "unreadable": return row("Windows doesn't say right now whether it's there.");
     case "missing": {
@@ -1126,8 +1129,8 @@ function firewallRow(c) {
   }
 }
 
-/** "Only download through a VPN": on at once, off only after two warnings. */
-function vpnRule(c) {
+/** "Only download through a VPN": on at once, off only after two warnings. Without any VPN chosen, on means choosing one. */
+function vpnRule(c, choose) {
   const b = h("button.switch", { role: "switch", "aria-checked": String(c.require_vpn) });
   const put = on => {
     c.require_vpn = on;
@@ -1141,14 +1144,18 @@ function vpnRule(c) {
     h("div.inside", {}, h("span.hint", {}, "The optional firewall rules cover wired and Wi-Fi connections. They don't cover mobile broadband or guarantee that your traffic uses a VPN.")),
     h("footer", {}, h("span.left"), keep(close), h("button.bad", { onclick: () => { close(); put(false); } }, "Download without a VPN")),
   ]);
-  b.addEventListener("click", () => c.require_vpn ? box(close => [
+  b.addEventListener("click", () => !c.vpn ? choose() : c.require_vpn ? box(close => [
     h("h2", {}, "Download without a VPN?"),
-    h("p", {}, "Everyone you download from or share with then sees your own internet address, and so does whoever watches torrents. In many countries that can lead to letters or fines."),
+    h("p", {}, WITHOUT),
     h("footer", {}, h("span.left"), keep(close), h("button.bad", { onclick: () => { close(); sure(); } }, "Go on")),
   ]) : put(true));
   return b;
 }
-const set = (name, note, ...put) => h("div.set", {}, h("span", {}, name, note && h("small", {}, note)), h("div.put", {}, put));
+const WITHOUT = "Everyone you download from or share with then sees your own internet address, and so does whoever watches torrents. In many countries that can lead to letters or fines.";
+const set = (name, note, ...put) => {
+  for (const b of put) if (b instanceof Element && b.matches(".switch:not([aria-label])")) b.setAttribute("aria-label", name);
+  return h("div.set", {}, h("span", {}, name, note && h("small", {}, note)), h("div.put", {}, put));
+};
 function clock(c, k) {
   const two = n => String(n).padStart(2, "0"), i = h("input.field", { type: "time", value: `${two(Math.floor(c[k] / 60))}:${two(c[k] % 60)}` });
   i.addEventListener("change", () => {
@@ -1246,11 +1253,11 @@ async function settings() {
     h("h2", {}, "Settings"),
     h("div.inside.sets", {},
       h("h3", {}, "VPN and folder"),
-      set(c.vpn_name || "No VPN chosen", c.require_vpn ? "Everything goes through this VPN, or nowhere." : "Not used while “Only download through a VPN” is off.", h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
-      set("Only download through a VPN", "Without it, everyone you connect to sees your own internet address.", vpnRule(c)),
+      set(c.vpn_name || "No VPN", !c.vpn ? "Everything uses your normal internet connection." : c.require_vpn ? "Everything goes through this VPN, or nowhere." : "Not used while “Only download through a VPN” is off.", h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
+      set("Only download through a VPN", "Without it, everyone you connect to sees your own internet address.", vpnRule(c, () => { close(); setup(false); })),
       firewallRow(c),
       blockRow(c),
-      set("What others see", "Asks icanhazip.com which address you have, through the VPN and only now.", h("button.plain", { onclick: ev => leakCheck(ev.currentTarget) }, "Check")),
+      set("What others see", `Asks icanhazip.com which address you have, ${c.require_vpn ? "through the VPN and " : ""}only now.`, h("button.plain", { onclick: ev => leakCheck(ev.currentTarget) }, "Check")),
       set("Downloads go to", c.folder, h("button.plain", { onclick: () => { close(); setup(false); } }, "Change")),
       h("h3", {}, "Speed"),
       set("Fastest download", "0 means no limit.", field(c, "down_limit"), "kB/s"),
@@ -1290,7 +1297,7 @@ async function settings() {
       set("Encrypted connections only", "Fewer people to connect to.", flip(c, "require_encryption")),
       set("Get a port from the VPN by itself", "Works with Proton. With it, others can reach you.", flip(c, "natpmp", see)), port,
       h("h3", {}, "Updates"),
-      set(`Honryuu ${version}`, "Only when you click, and only through the VPN.", h("button.plain", { onclick: ev => updates(ev.currentTarget) }, "Check for updates")),
+      set(`Honryuu ${version}`, c.require_vpn ? "Only when you click, and only through the VPN." : "Only when you click.", h("button.plain", { onclick: ev => updates(ev.currentTarget) }, "Check for updates")),
       h("h3", {}, "When something goes wrong"),
       set("Problems", "What went wrong and when, without anything private.", h("button.plain", { onclick: showProblems }, "Show"))),
     h("footer", {}, h("span.left"), h("button.go", { onclick: close }, "Done")),
@@ -1373,7 +1380,7 @@ async function setup(first) {
     const all = await invoke("vpns").catch(() => []);
     // Only one VPN is on: that's most likely the one.
     const on = all.filter(v => v.up);
-    if (!vpn && on.length === 1) vpn = on[0].id;
+    if (vpn === null && on.length === 1) vpn = on[0].id;
     const key = JSON.stringify([all, vpn]);
     if (key === before) return;
     before = key;
@@ -1381,18 +1388,34 @@ async function setup(first) {
     vpns.replaceChildren(...all.map(v => h("button.vpn" + (v.up ? ".up" : ""), {
       role: "radio", "aria-checked": String(v.id === vpn), "data-id": v.id, onclick: () => { vpn = v.id; look(); },
     }, h("span.lamp"), h("span", {}, h("b", {}, v.name), h("small", {}, (v.up ? "Connected" : "Not connected") + (v.kind && v.kind !== v.name ? `, ${v.kind}` : ""))))));
-    if (!all.length) vpns.append(h("div.alert.red", { style: "margin:8px 0 0" }, "No VPN found on this PC. Connect yours and it shows up here by itself."));
-    if (all.length && !first && !all.some(v => v.id === vpn)) {
+    if (!all.length) vpns.append(h(vpn === "" ? "p.hint" : "div.alert.red", { style: "margin:8px 0" }, "No VPN found on this PC. If you use one, connect it and it shows up here by itself."));
+    // With a VPN chosen, the switch in the settings turns the guard off, not this.
+    if (first || !now.vpn) vpns.append(h("button.vpn", {
+      role: "radio", "aria-checked": String(vpn === ""), "data-id": "", onclick: () => { vpn = ""; look(); },
+    }, h("span.lamp"), h("span", {}, h("b", {}, "I don't use a VPN"), h("small", {}, "Downloads use your normal internet connection"))));
+    if (all.length && !first && vpn && !all.some(v => v.id === vpn)) {
       vpns.append(h("div.alert", { style: "margin:8px 0 0" }, "Your saved VPN isn't here. If you reinstalled it, choose it again."));
     }
     if (focused) [...vpns.children].find(b => b.dataset.id === focused)?.focus();
-    go.disabled = !all.some(v => v.id === vpn);
+    go.disabled = vpn !== "" && !all.some(v => v.id === vpn);
   };
+  /** Once, before anything starts without a VPN. */
+  const sure = () => new Promise(done => {
+    let yes = false;
+    if (first) $("first").inert = true;
+    box(close => [
+      h("h2", {}, "Download without a VPN?"),
+      h("p", {}, WITHOUT),
+      h("div.inside", {}, h("span.hint", {}, "If you get a VPN later, choose it in the settings. From then on Honryuu only downloads through it.")),
+      h("footer", {}, h("span.left"), h("button.plain", { onclick: close, autofocus: true }, "Go back"), h("button.bad", { onclick: () => { yes = true; close(); } }, "Use it without a VPN")),
+    ], { onclose: () => { if (first) $("first").inert = false; done(yes); } });
+  });
   const change = h("button.plain", { onclick: async () => {
     try { const p = await invoke("pick_folder"); if (p) { folder = p; text(where, p); } text(wrong, ""); } catch (e) { text(wrong, String(e)); }
   } }, "Change");
   const inside = close => {
     go.addEventListener("click", async () => {
+      if (vpn === "" && now.vpn !== "" && !await sure()) return;
       go.disabled = true;
       try {
         await invoke("choose", { vpn, folder });

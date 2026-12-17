@@ -535,7 +535,7 @@ fn news(app: State<App>, since: u64) -> Value {
     let l = &v.light;
     json!({
         "rev": v.rev, "fresh": fresh, "rows": rows, "gone": gone, "notices": notices,
-        "light": { "state": l.state, "vpn": l.vpn, "port": l.port, "nodes": l.dht_nodes, "incoming": l.incoming, "outside": l.outside, "slow": l.slow, "unguarded": l.unguarded, "problem": l.problem },
+        "light": { "state": l.state, "vpn": l.vpn, "port": l.port, "nodes": l.dht_nodes, "incoming": l.incoming, "outside": l.outside, "slow": l.slow, "unguarded": l.unguarded, "none": l.none, "problem": l.problem },
     })
 }
 
@@ -561,15 +561,25 @@ fn pick_folder(handle: AppHandle, window: tauri::WebviewWindow) -> Res<Option<St
     Ok(Some(p.to_string_lossy().into_owned()))
 }
 
-/// Chooses the VPN and the folder. Everything starts again with them.
+/// Chooses the VPN and the folder. Everything starts again with them. An empty VPN means "I don't
+/// use one". That's only for somebody who never chose one: with a VPN, the switch in the settings
+/// and its two warnings are the only way to turn the guard off.
 #[tauri::command(async)]
-fn choose(app: State<App>, vpn: String, folder: String) -> Res<()> {
+fn choose(handle: AppHandle, app: State<App>, vpn: String, folder: String) -> Res<()> {
     let _change = lock(&PREFERENCES);
-    let a = adapters::list().into_iter().find(|a| a.guid == vpn && a.is_vpn()).ok_or("That VPN isn't there any more.")?;
+    let old = app.config();
+    let chosen = if vpn.is_empty() {
+        if old.as_ref().is_some_and(|c| !c.without_vpn()) {
+            return Err("Turn off “Only download through a VPN” in the settings instead.".into());
+        }
+        Fingerprint::default()
+    } else {
+        Fingerprint::of(&adapters::list().into_iter().find(|a| a.guid == vpn && a.is_vpn()).ok_or("That VPN isn't there any more.")?)
+    };
     let folder = store::tidy(Path::new(&folder));
     store::folder_ok(&folder)?;
-    watching::not_around_watched(app.config().as_ref(), &folder)?;
-    let mut c = app.config().unwrap_or_default();
+    watching::not_around_watched(old.as_ref(), &folder)?;
+    let mut c = old.unwrap_or_default();
     // If the same folder as before was deleted, `grant_box` makes it, and gives the box its rights again.
     if c.download_dir != folder || !drive_there(&folder) {
         std::fs::create_dir_all(&folder).map_err(|e| {
@@ -577,16 +587,24 @@ fn choose(app: State<App>, vpn: String, folder: String) -> Res<()> {
             "That folder can't be made. Choose another one."
         })?;
     }
-    if c.vpn.guid == a.guid && c.download_dir == folder && app.runs() {
+    if c.vpn.guid == chosen.guid && c.download_dir == folder && app.runs() {
         return Ok(());
     }
-    c.vpn = Fingerprint::of(&a);
+    // A first VPN switches the guard on; going on without one keeps it off. Another VPN, or only
+    // another folder, leaves the switch as it was.
+    if chosen.guid.is_empty() || c.vpn.guid.is_empty() {
+        c.require_vpn = !chosen.guid.is_empty();
+    }
+    c.vpn = chosen;
     c.download_dir = folder;
     if !app.stop(Duration::from_secs(25), false) {
         return Err(STILL_SAVING.into());
     }
     save(&c, &app.home)?;
     app.start();
+    if !c.require_vpn {
+        lock_in_the_way(&handle);
+    }
     Ok(())
 }
 
@@ -676,17 +694,24 @@ fn watch_firewall(app: AppHandle) {
     std::thread::sleep(Duration::from_secs(20));
     loop {
         let Some(a) = app.try_state::<App>() else { return };
-        let now = firewall::look(&a.home);
+        let mut now = firewall::look(&a.home);
+        // Nobody misses the lock without a VPN: there it's only in the way.
+        let no_vpn = a.config().is_some_and(|c| c.without_vpn());
+        if no_vpn && now == firewall::Lock::Missing {
+            firewall::forget(&a.home);
+            now = firewall::look(&a.home);
+        }
         let before = lock(&FIREWALL).replace(now);
         if before != Some(now) {
             let words = match now {
+                firewall::Lock::On if no_vpn => Some(LOCK_IN_THE_WAY),
                 firewall::Lock::Missing => Some("The extra firewall lock is gone. Check that Only download through a VPN is on. Run the setup again to restore the rules."),
                 firewall::Lock::Changed => Some("The extra firewall lock has changed. Check Windows Firewall, the four rules and your VPN setting."),
                 firewall::Lock::Unreadable if before == Some(firewall::Lock::On) => Some("Windows couldn't confirm the extra firewall lock. Check your VPN setting."),
                 _ => None,
             };
             if let Some(w) = words {
-                if now != firewall::Lock::Unreadable {
+                if !matches!(now, firewall::Lock::Unreadable | firewall::Lock::On) {
                     note(Problem::FirewallLock, Detail::None);
                 }
                 lock(&a.view).notice("bad", w.into());
@@ -695,6 +720,19 @@ fn watch_firewall(app: AppHandle) {
         drop(a);
         std::thread::sleep(Duration::from_secs(300));
     }
+}
+
+const LOCK_IN_THE_WAY: &str = "The extra firewall lock blocks downloads without a VPN. Run Honryuu's setup again to take it out.";
+
+/// Without a VPN the lock blocks every download, so that's said at once.
+fn lock_in_the_way(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let Some(a) = app.try_state::<App>() else { return };
+        if firewall::look(&a.home) == firewall::Lock::On {
+            lock(&a.view).notice("bad", LOCK_IN_THE_WAY.into());
+        }
+    });
 }
 
 /// "I took the lock away myself."
@@ -1003,7 +1041,7 @@ fn settings(app: State<App>) -> Res<Value> {
 
 /// Changes one setting. The VPN and the folder go through `choose`.
 #[tauri::command(async)]
-fn set(app: State<App>, name: String, value: Value) -> Res<()> {
+fn set(handle: AppHandle, app: State<App>, name: String, value: Value) -> Res<()> {
     let _change = lock(&PREFERENCES);
     let mut c = app.config().ok_or("No settings yet.")?;
     let mut again = false;
@@ -1037,6 +1075,9 @@ fn set(app: State<App>, name: String, value: Value) -> Res<()> {
         // Off only through the window's two warnings. Everything starts again either way.
         "require_vpn" => {
             c.require_vpn = flag()?;
+            if c.require_vpn && c.vpn.guid.is_empty() {
+                return Err("Choose your VPN first.".into());
+            }
             again = true;
         }
         "manual_port" => {
@@ -1054,6 +1095,9 @@ fn set(app: State<App>, name: String, value: Value) -> Res<()> {
         }
         save(&c, &app.home)?;
         app.start();
+        if name == "require_vpn" && !c.require_vpn {
+            lock_in_the_way(&handle);
+        }
         return Ok(());
     }
     app.keep(c)

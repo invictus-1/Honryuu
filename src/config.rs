@@ -147,6 +147,12 @@ impl Config {
         }
     }
 
+    /// "I don't use a VPN": the guard is off and no VPN was ever chosen. Turning the guard off with
+    /// a VPN chosen is something else, and feeds and searches keep to that VPN then.
+    pub fn without_vpn(&self) -> bool {
+        !self.require_vpn && self.vpn.guid.is_empty()
+    }
+
     /// A live command may never replace a decision that needs a new worker.
     pub fn accepts_live(&self, next: &Self) -> bool {
         self.require_vpn == next.require_vpn && self.vpn == next.vpn
@@ -160,7 +166,7 @@ impl Config {
 
     /// A newer Honryuu may have written the file, so one odd line never costs the other settings: an
     /// unknown name is skipped, and a value it can't read becomes the default, or "on" if it protects.
-    /// Only a missing VPN or folder is an error.
+    /// Only a missing folder is an error, or a missing VPN while the guard is on.
     pub fn load(home: &Path) -> Result<Config, String> {
         let text = fs::read_to_string(Self::path(home))
             .map_err(|e| format!("can't read {}: {e}", Self::path(home).display()))?;
@@ -204,7 +210,7 @@ impl Config {
         // Older versions allowed more.
         c.active_downloads = c.active_downloads.min(MOST);
         c.active_seeds = c.active_seeds.min(MOST);
-        if c.vpn.guid.is_empty() {
+        if c.vpn.guid.is_empty() && c.require_vpn {
             return Err("no VPN chosen yet: run `honryuu-engine choose`".into());
         }
         if c.download_dir.as_os_str().is_empty() {
@@ -300,6 +306,25 @@ mod tests {
         assert_eq!((old.active_downloads, old.active_seeds), (MOST, MOST));
         assert!(d.slow_plan && d.require_vpn && d.download_dir == c.download_dir);
         assert!(d.watch && d.watch_dir == c.watch_dir && !d.watch_start);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn no_vpn_is_a_choice_and_never_an_accident() {
+        let home = std::env::temp_dir().join(format!("honryuu-conf-none-{}", std::process::id()));
+        let mut c = Config { download_dir: "C:\\somewhere".into(), require_vpn: false, ..Config::default() };
+        c.save(&home).unwrap();
+        assert!(Config::load(&home).unwrap().without_vpn());
+        // The guard on, or a line it can't read: without a VPN nothing starts.
+        for line in ["require_vpn=true", "require_vpn=no?", ""] {
+            let text = fs::read_to_string(Config::path(&home)).unwrap();
+            fs::write(Config::path(&home), text.replace("require_vpn=false", line)).unwrap();
+            assert!(Config::load(&home).is_err(), "{line}");
+            c.save(&home).unwrap();
+        }
+        // Switched off with a VPN chosen isn't the same.
+        c.vpn.guid = "{x}".into();
+        assert!(!c.without_vpn());
         let _ = fs::remove_dir_all(home);
     }
 

@@ -1,7 +1,8 @@
 //! Fetching over https through the VPN only, for the few things Honryuu itself asks the internet
 //! (updates, the leak check). Every connection is bound to the VPN's own address and pinned to its
 //! adapter, names are looked up with the VPN's own name server (`honryuu::dns`), and only so much
-//! of an answer is read. No VPN, no fetch.
+//! of an answer is read. No VPN, no fetch. With "Only download through a VPN" off, the adapter
+//! Windows uses for the internet takes the VPN's place, as it does for the downloads.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -24,13 +25,15 @@ pub struct Way {
     pub server: Ipv4Addr,
     /// Where NAT-PMP is asked: the setting, or the adapter's gateway.
     pub gateway: Option<Ipv4Addr>,
+    /// "Only download through a VPN" is off.
+    pub own: bool,
 }
 
 impl Way {
     fn matches(&self, a: &Adapter) -> bool {
         a.up && !self.guid.is_empty() && a.guid.eq_ignore_ascii_case(&self.guid)
             && self.if_index != 0 && a.if_index == self.if_index && !self.local.is_unspecified()
-            && a.ipv4.contains(&self.local) && v4(&a.dns).or_else(|| v4(&a.gateways)) == Some(self.server)
+            && a.ipv4.contains(&self.local) && a.name_server(self.own) == Some(self.server)
     }
 
     pub fn current(&self) -> bool {
@@ -42,14 +45,17 @@ fn v4(l: &[std::net::IpAddr]) -> Option<Ipv4Addr> {
     l.iter().find_map(|i| if let std::net::IpAddr::V4(x) = i { Some(*x) } else { None })
 }
 
-fn way(a: &Adapter, gateway: Option<Ipv4Addr>) -> Option<Way> {
-    Some(Way { guid: a.guid.clone(), local: *a.ipv4.first()?, if_index: a.if_index, server: v4(&a.dns).or_else(|| v4(&a.gateways))?, gateway: gateway.or_else(|| v4(&a.gateways)) })
+fn way(a: &Adapter, gateway: Option<Ipv4Addr>, own: bool) -> Option<Way> {
+    Some(Way { guid: a.guid.clone(), local: *a.ipv4.first()?, if_index: a.if_index, server: a.name_server(own)?, gateway: gateway.or_else(|| v4(&a.gateways)), own })
 }
 
 /// The VPN chosen in the settings, if it's connected. `no`: what to say if not.
 pub fn the_way(app: &App, no: &str) -> Result<Way, String> {
     let cfg = app.config().ok_or(no)?;
-    adapters::find(&cfg.vpn).filter(|a| a.up).and_then(|a| way(&a, cfg.natpmp_gateway)).ok_or_else(|| no.into())
+    if !cfg.require_vpn {
+        return adapters::default_route().and_then(|a| way(&a, None, true)).ok_or_else(|| "There's no internet connection right now. Connect this PC, then try again.".into());
+    }
+    adapters::find(&cfg.vpn).filter(|a| a.up).and_then(|a| way(&a, cfg.natpmp_gateway, false)).ok_or_else(|| no.into())
 }
 
 /// Https on its own port, to a name (never a bare address), without a user name.

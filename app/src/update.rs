@@ -1,4 +1,5 @@
-//! "Check for updates": only on a click, only through the VPN, only this repository's releases.
+//! "Check for updates": only on a click, only this repository's releases, and only through the VPN
+//! unless "Only download through a VPN" is off.
 //!
 //! Every connection is bound to the VPN's own address and pinned to its adapter, and names are
 //! looked up with the VPN's own name server (`honryuu::dns`), so nothing of this goes past it. No
@@ -91,7 +92,7 @@ fn say(f: Fail, what: &str) -> String {
     match f {
         Fail::Reach => {
             note(Problem::UpdateReach, Detail::None);
-            "GitHub couldn't be reached through the VPN. Try again in a little while.".into()
+            "GitHub couldn't be reached. Try again in a little while.".into()
         }
         Fail::Odd => {
             note(Problem::UpdateRefused, Detail::None);

@@ -192,6 +192,8 @@ pub struct Light {
     pub slow: bool,
     /// "Only download through a VPN" is off: the PC's own connection is used, and the light says so.
     pub unguarded: bool,
+    /// "I don't use a VPN" was chosen: there is none to go back to.
+    pub none: bool,
     /// Why it can't run at all (state "broken").
     pub problem: String,
 }

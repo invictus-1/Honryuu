@@ -61,7 +61,7 @@ function searchSources(c) {
     rows.replaceChildren(...all.map(s => {
       const b = h("button.switch", { role: "switch", "aria-label": `Search ${s.name}`, "aria-checked": String(s.on) });
       b.addEventListener("click", () => invoke("search_source_set", { id: s.id, on: !s.on }).then(draw).catch(bad));
-      return set(s.name, s.here ? "On this PC (Jackett or Prowlarr). It searches the sites itself, outside Honryuu: put it behind your VPN too." : "Asked through the VPN only.", b,
+      return set(s.name, s.here ? "On this PC (Jackett or Prowlarr). It searches the sites itself, outside Honryuu" + (c.vpn ? ": put it behind your VPN too." : ".") : c.vpn ? "Asked through the VPN only." : "Asked over your normal internet connection.", b,
         h("button.plain", { onclick: () => invoke("search_source_remove", { id: s.id }).then(draw).catch(bad) }, "Remove"));
     }));
   };

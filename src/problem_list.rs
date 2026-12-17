@@ -36,7 +36,7 @@ crate::problems! {
     EngineVersion = 16, "Starting the download part", "Its program belongs to another version of Honryuu, so it wasn't started.", "An update may have stopped halfway, or an antivirus put an older file back. Installing Honryuu again puts the right one beside it.";
     EngineSlowEnd = 15, "Stopping the download part", "It took too long to stop.", "Nothing is lost. Some torrents may be checked again at the next start.";
 
-    Connection = 20, "Connecting through the VPN", "The VPN is on, but nothing gets through.", "Connect the VPN again, or choose another server in it.";
+    Connection = 20, "Connecting", "The VPN or the internet connection is on, but nothing gets through.", "Connect the VPN again, or choose another server in it. Without a VPN, check your internet connection.";
     OutsideVpn = 21, "Watching the connections", "Something tried to go past the VPN. It was stopped at once.", "Copy the report and send it to whoever helps you with Honryuu. This should never happen.";
     SocketCheck = 23, "Watching the connections", "Windows didn't show every connection. Honryuu stopped the download part.", "It tries again by itself. If this keeps happening, restart Windows.";
     Sleep = 22, "Watching for sleep", "Windows doesn't tell Honryuu when the PC goes to sleep.", "Honryuu notices it by the clock instead. Restarting the PC usually helps.";
@@ -61,8 +61,8 @@ crate::problems! {
     ClockIcon = 58, "The icon next to the clock", "It couldn't be shown.", "Downloads aren't affected. Starting Honryuu again brings the window back.";
     Moving = 59, "Moving or renaming a torrent", "Its files couldn't be moved.", "Nothing is lost. Check that both drives are connected, that the new folder has enough room, and that no other program uses the files. Then try again.";
     FirewallLock = 61, "The extra firewall lock", "It was there before, and now it's missing or changed.", "Check Windows Firewall, the four rules and your VPN setting.";
-    LeakCheck = 65, "The leak check", "Its server couldn't be asked through the VPN, or answered oddly.", "Nothing changed. Try again in a little while.";
-    UpdateReach = 62, "Checking for updates", "GitHub couldn't be reached through the VPN.", "Check that the VPN is connected, then try again in a little while.";
+    LeakCheck = 65, "The leak check", "Its server couldn't be asked, or answered oddly.", "Nothing changed. Try again in a little while.";
+    UpdateReach = 62, "Checking for updates", "GitHub couldn't be reached.", "Check that your VPN or internet connection is on, then try again in a little while.";
     UpdateRefused = 63, "Checking for updates", "What came back wasn't Honryuu's signed setup, so it wasn't used.", "Nothing was changed. Try again later.";
     UpdateStart = 64, "Installing an update", "The setup couldn't be saved or started.", "Check that the disk isn't full and try again. Nothing was changed.";
     WatchedFolder = 60, "The watched folder", "It couldn't be read.", "Check that its drive is connected, or choose another folder in the settings.";

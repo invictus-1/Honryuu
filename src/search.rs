@@ -140,6 +140,7 @@ pub fn reason(code: &str, here: bool) -> String {
         "connect" if here => "Nothing answered there. Is Jackett or Prowlarr running?".into(),
         "answer" => "Its answer was broken.".into(),
         "redirect" => "It sent Honryuu somewhere else, and that isn't followed.".into(),
+        "offline" => "There's no internet connection right now.".into(),
         "unguarded" => "Sites on the internet are only asked while \"Only download through a VPN\" is on.".into(),
         _ => crate::feeds::reason(code),
     }
