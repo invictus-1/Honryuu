@@ -1252,11 +1252,6 @@ pub fn closing_sign(home: &Path) {
 /// After two seconds a small note says why nothing is there yet, and if it never goes, a message.
 fn wait_while_closing(home: &Path, visible: bool) {
     use std::os::raw::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
     #[link(name = "user32")]
     extern "system" {
         fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
@@ -1273,16 +1268,10 @@ fn wait_while_closing(home: &Path, visible: bool) {
     extern "system" {
         fn GetStockObject(index: i32) -> *mut c_void;
     }
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    let name = honryuu::wide(&format!("{} closing", honryuu::lock_name(home)));
-    let closing = || {
-        let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
-        !h.is_null() && unsafe { CloseHandle(h) } != 0
-    };
     let start = std::time::Instant::now();
     let mut note: *mut c_void = std::ptr::null_mut();
     let mut msg = [0u8; 64];
-    while closing() {
+    while is_closing(home) {
         if start.elapsed() > Duration::from_secs(60) {
             if !note.is_null() {
                 unsafe { DestroyWindow(note) };
@@ -1331,6 +1320,69 @@ fn holds_the_closing_sign() {
     std::thread::sleep(Duration::from_secs(secs));
 }
 
+/// When somebody last started Honryuu while it was open, in Windows' clock.
+static STARTED_AGAIN: Mutex<Option<u32>> = Mutex::new(None);
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount() -> u32;
+}
+
+/// When Windows was last asked to close the window. Taken as the message arrives (`watch_for_shutdown`):
+/// our own "close requested" can come later, and the time would be another message's by then.
+static ASKED_TO_CLOSE: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the start came after the close was asked for. The clock starts over every 49 days.
+fn came_after(start: u32, close: u32) -> bool {
+    start.wrapping_sub(close) as i32 >= 0
+}
+
+/// Asked to close: has it been started again since? When Honryuu is busy, Windows hands it the
+/// later start before the close, and the window would come and go again. So it stays open.
+fn wanted_again() -> bool {
+    let asked = ASKED_TO_CLOSE.load(Ordering::SeqCst);
+    lock(&STARTED_AGAIN).take().is_some_and(|start| came_after(start, asked))
+}
+
+/// This copy is the one that stays, and hasn't handed its start to another.
+static OURS: AtomicBool = AtomicBool::new(false);
+
+/// Let go of when this start was handed to the copy that's open, right before the program ends.
+/// If that one was closing in the same moment, nothing would open. So it starts once more, and that
+/// one waits until the other is gone.
+struct Handed(PathBuf);
+impl tauri::Resource for Handed {}
+impl Drop for Handed {
+    fn drop(&mut self) {
+        if OURS.load(Ordering::SeqCst) || (!is_closing(&self.0) && honryuu::is_open(&self.0)) {
+            return;
+        }
+        if let Ok(me) = std::env::current_exe() {
+            let _ = std::process::Command::new(me).args(std::env::args_os().skip(1)).spawn();
+        }
+    }
+}
+
+/// Whether a copy for this folder is closing right now (`closing_sign`).
+fn is_closing(home: &Path) -> bool {
+    use std::os::raw::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name = honryuu::wide(&format!("{} closing", honryuu::lock_name(home)));
+    let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    !h.is_null() && unsafe { CloseHandle(h) } != 0
+}
+
+#[test]
+fn a_start_after_the_close_counts() {
+    assert!(came_after(101, 100) && came_after(100, 100) && came_after(3, u32::MAX));
+    assert!(!came_after(100, 101) && !came_after(u32::MAX, 3));
+}
+
 static WINDOW: OnceLock<AppHandle> = OnceLock::new();
 
 /// Windows signs out or shuts down, and may end us right after saying so: the
@@ -1344,7 +1396,15 @@ fn watch_for_shutdown(window: &tauri::WebviewWindow) {
         fn DefSubclassProc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize;
     }
     unsafe extern "system" fn after(hwnd: *mut c_void, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetMessageTime() -> i32;
+        }
+        const WM_CLOSE: u32 = 0x10;
         const WM_ENDSESSION: u32 = 0x16;
+        if msg == WM_CLOSE {
+            ASKED_TO_CLOSE.store(GetMessageTime() as u32, Ordering::SeqCst);
+        }
         if msg == WM_ENDSESSION && w != 0 {
             leave();
         }
@@ -1390,15 +1450,17 @@ fn main() {
     let mut builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     // A test copy has an identifier of its own, so it never talks to the normal one.
     if !alone || cfg!(feature = "testing") {
+        if !quit && !quiet {
+            let home = home.clone();
+            builder = builder.plugin(tauri::plugin::Builder::<_, ()>::new("handed").setup(move |app, _| {
+                app.resources_table().add(Handed(home));
+                Ok(())
+            }).build());
+        }
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
             let start = opened_with(args.get(1..).unwrap_or_default());
+            // Opened again just as this one closes: the new one sees that, and starts once more (`Handed`).
             if app.try_state::<App>().is_some_and(|a| a.closing.load(Ordering::SeqCst)) {
-                // Opened again just as this one closes: a new copy, which waits until this one is gone.
-                if !start.quit && !start.quiet {
-                    if let Ok(me) = std::env::current_exe() {
-                        let _ = std::process::Command::new(me).args(args.get(1..).unwrap_or_default()).spawn();
-                    }
-                }
                 return;
             }
             if start.quit {
@@ -1408,6 +1470,7 @@ fn main() {
             if start.quiet {
                 return;
             }
+            *lock(&STARTED_AGAIN) = Some(unsafe { GetTickCount() });
             tray::come_back(app);
             let _ = app.emit("opened", ());
         }));
@@ -1435,6 +1498,7 @@ fn main() {
             if quit || !alone_with(&home) {
                 std::process::exit(0);
             }
+            OURS.store(true, Ordering::SeqCst);
             let crashed = problems::start(&home.join("Problems"));
             let log = home.join("engine.log");
             if !honryuu::log::TESTING {
@@ -1521,6 +1585,9 @@ fn main() {
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
+                if wanted_again() {
+                    return tray::come_back(window.app_handle());
+                }
                 tray::close(window.app_handle());
             }
             // Minimized or closed, nothing has to be drawn.
