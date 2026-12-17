@@ -1328,8 +1328,9 @@ extern "system" {
     fn GetTickCount() -> u32;
 }
 
-/// When Windows was last asked to close the window. Taken as the message arrives (`watch_for_shutdown`):
-/// our own "close requested" can come later, and the time would be another message's by then.
+/// When Windows was last asked to close the window, or 0. Taken as the message arrives
+/// (`watch_for_shutdown`): our own "close requested" can come later, and the time would be another
+/// message's by then.
 static ASKED_TO_CLOSE: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the start came after the close was asked for. The clock starts over every 49 days.
@@ -1340,7 +1341,16 @@ fn came_after(start: u32, close: u32) -> bool {
 /// Asked to close: has it been started again since? When Honryuu is busy, Windows hands it the
 /// later start before the close, and the window would come and go again. So it stays open.
 fn wanted_again() -> bool {
-    let asked = ASKED_TO_CLOSE.load(Ordering::SeqCst);
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetMessageTime() -> i32;
+    }
+    // The window's own X doesn't go through Windows' message, so it leaves no time there. Without
+    // this, a start from any time before would keep the window open at the first click.
+    let asked = match ASKED_TO_CLOSE.swap(0, Ordering::SeqCst) {
+        0 => unsafe { GetMessageTime() as u32 },
+        at => at,
+    };
     lock(&STARTED_AGAIN).take().is_some_and(|start| came_after(start, asked))
 }
 
