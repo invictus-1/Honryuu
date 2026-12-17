@@ -82,6 +82,6 @@ All pictures show made-up torrents.
 
 <a href="https://github.com/invictus-1/Seikatsu/releases/latest"><img src="https://raw.githubusercontent.com/invictus-1/Seikatsu/main/docs/banner.svg" width="100%" alt="Seikatsu: one home for the whole suite"></a>
 
-[**Seikatsu**](https://github.com/invictus-1/Seikatsu) is the hub for the 生活 Suite. Honryuu joins the catalog after its public release.
+[**Seikatsu**](https://github.com/invictus-1/Seikatsu) is the hub for the 生活 Suite. It can get Honryuu and tell you about updates.
 
 [GPLv3](LICENSE) with [additional terms](ADDITIONAL-TERMS.md) · [Security](SECURITY.md) · [Parts by others](licenses/others.txt)
