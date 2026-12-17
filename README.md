@@ -4,7 +4,7 @@
 
 **Honryuu is a torrent client for 64-bit Windows 10 and 11.** VPN protection is on by default. Choose your VPN and a dedicated download folder before adding files.
 
-The first public download is still pending. You can [build it on Windows](BUILDING.md). When the first release is available, open its Honryuu setup to install it for your Windows account.
+**[Download Honryuu for Windows](https://github.com/invictus-1/Honryuu/releases/latest)** and open the setup. It installs for your Windows account only and needs no administrator. You can also [build it yourself](BUILDING.md).
 
 ![Autumn evening with water filling the rows and a Protected light](docs/window.jpg)
 
@@ -12,7 +12,7 @@ The first public download is still pending. You can [build it on Windows](BUILDI
 
 ## Installation
 
-1. Use the setup from [Honryuu releases](https://github.com/invictus-1/Honryuu/releases) once it is published. Check the publisher and source before opening it.
+1. Use the setup from [Honryuu releases](https://github.com/invictus-1/Honryuu/releases). Check the publisher and source before opening it.
 2. Pick a water and choose **Install**. Windows may need the Microsoft Edge WebView2 Runtime. The extra firewall rules are optional. Adding or removing them needs administrator approval.
 3. Connect your VPN and select its adapter in Honryuu. Without a VPN, choose **I don't use a VPN**: everyone you connect to then sees your own internet address, and Honryuu says so before it starts. Pick an empty local folder just for downloads. Keep private files elsewhere. Check the connection light before you add anything.
 

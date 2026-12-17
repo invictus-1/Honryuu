@@ -1,7 +1,7 @@
 //! The leak check: which address the outside world sees, beside the one the VPN says is its own.
 //! Only on a click, and only through the VPN (`web.rs`), like everything Honryuu asks itself.
 //!
-//! The outside is asked by `icanhazip.com` (Chris, 2026-12-14): it answers with nothing but the
+//! The outside is asked by `icanhazip.com` (2026-12-14): it answers with nothing but the
 //! address. The VPN's own address comes from its gateway (NAT-PMP), where the VPN offers that.
 
 use std::net::Ipv4Addr;

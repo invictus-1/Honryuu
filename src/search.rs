@@ -1,4 +1,4 @@
-//! Search, through sources the user adds (Chris, 2026-12-14: no sites built in, the choice is
+//! Search, through sources the user adds (2026-12-14: no sites built in, the choice is
 //! the user's). A source is a search address that answers in RSS or Torznab, the format of
 //! Jackett and Prowlarr. It's only ever read as data, by the feeds' strict reader
 //! (`feedxml.rs`), inside the box.
