@@ -1397,6 +1397,7 @@ static WINDOW: OnceLock<AppHandle> = OnceLock::new();
 
 /// Windows signs out or shuts down, and may end us right after saying so: the
 /// sign "still open" goes first, then whatever can be saved in a moment.
+/// Also keeps Alt from opening the window's hidden menu.
 fn watch_for_shutdown(window: &tauri::WebviewWindow) {
     use std::os::raw::c_void;
     type Proc = unsafe extern "system" fn(*mut c_void, u32, usize, isize, usize, usize) -> isize;
@@ -1412,11 +1413,18 @@ fn watch_for_shutdown(window: &tauri::WebviewWindow) {
         }
         const WM_CLOSE: u32 = 0x10;
         const WM_ENDSESSION: u32 = 0x16;
+        const WM_SYSCOMMAND: u32 = 0x112;
+        const SC_KEYMENU: usize = 0xF100;
         if msg == WM_CLOSE {
             ASKED_TO_CLOSE.store(GetMessageTime() as u32, Ordering::SeqCst);
         }
         if msg == WM_ENDSESSION && w != 0 {
             leave();
+        }
+        // Alt or F10 alone would open a menu nobody sees: the page then waits for it, and the next key is lost.
+        // Alt+Space, which has the space with it, still opens the one to move the window with.
+        if msg == WM_SYSCOMMAND && w & 0xFFF0 == SC_KEYMENU && l == 0 {
+            return 0;
         }
         DefSubclassProc(hwnd, msg, w, l)
     }

@@ -5,6 +5,7 @@
 //! list, statistics and settings always stay.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alt;
 mod firewall;
 mod payload;
 mod place;
@@ -257,6 +258,7 @@ fn main() {
                 .additional_browser_args(&browser)
                 .data_directory(folder)
                 .build()?;
+            alt::opens_no_menu(&window);
             // On a small screen with large writing the window wouldn't fit.
             if let Ok(Some(m)) = window.primary_monitor() {
                 let (free, f) = (m.work_area().size, m.scale_factor());
