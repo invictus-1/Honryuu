@@ -362,6 +362,8 @@ struct Unreadable {
     /// Its notes: stopped until they can be read.
     held: HashSet<PathBuf>,
     damaged: HashSet<PathBuf>,
+    /// Damaged notes that couldn't be put aside, and when that was tried.
+    stubborn: HashMap<PathBuf, Instant>,
     tried: Option<Instant>,
 }
 
@@ -1126,7 +1128,11 @@ impl Supervisor {
                 self.unread.places.insert(f, p);
             }
         }
-        let busy = |f: &Path| Prefs::read(f) == Err(Unread::Busy) || is_torrent(f) && store::names(f) == Err(Unread::Busy);
+        let busy = |f: &Path| {
+            let why = [Prefs::read(f).err(), store::names(f).err().filter(|_| is_torrent(f))];
+            // On a full disk a damaged one can't be put aside: not again every few seconds.
+            why.contains(&Some(Unread::Busy)) || why.contains(&Some(Unread::Damaged)) && self.unread.stubborn.get(f).is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+        };
         let back: Vec<String> = self.torrents.iter().filter(|(_, t)| t.unread.is_some() && t.seen && !t.again && !busy(&t.file)).map(|(id, _)| id.clone()).collect();
         for id in back {
             self.get_again(&id);
@@ -1151,6 +1157,7 @@ impl Supervisor {
                 return Err(e.to_string());
             }
         };
+        self.unread.later.remove(&f);
         let magnet = f.extension().is_some_and(|x| x.eq_ignore_ascii_case("magnet"));
         let conf = f.with_extension("conf");
         let (mut damaged, mut fresh) = (false, false);
@@ -1183,6 +1190,9 @@ impl Supervisor {
         let unread = note.is_err() || names.is_err();
         if unread {
             self.unread.held.insert(f.clone());
+            if note.as_ref().err() == Some(&Unread::Damaged) || names == Err(Unread::Damaged) {
+                self.unread.stubborn.insert(f.clone(), Instant::now());
+            }
             tell(Problem::TorrentRestore, Detail::None);
         } else {
             self.unread.held.remove(&f);
@@ -2824,7 +2834,11 @@ impl Supervisor {
                 let file = self.torrents.get(f[0]).filter(|t| t.again && is_torrent(&t.file)).map(|t| t.file.clone());
                 if let Some(file) = file {
                     self.save_files(Duration::from_secs(5), Duration::from_millis(300));
-                    if let Err(e) = self.add_file(file, None) {
+                    if let Err(e) = self.add_file(file.clone(), None) {
+                        // Only busy: it's tried again soon, and until then it's still on its way.
+                        if self.unread.later.contains_key(&file) {
+                            return;
+                        }
                         log!("torrent: {} couldn't be added again ({e})", short(f[0]));
                         tell(Problem::TorrentRestore, Detail::None);
                         if let Some(t) = self.torrents.get_mut(f[0]) {
@@ -4543,6 +4557,18 @@ mod attack {
         assert!(Prefs::load(&file).unwrap().paused && s.torrents[&id].state() == "error");
         s.remove(&id, Vec::new());
         assert!(s.writer.wait(Duration::from_secs(5)) && !file.with_extension("conf-damaged").exists());
+        // It can't be kept beside: then it isn't written over either, and it isn't tried all the time.
+        let file = with_files(&mut s, &id, "w");
+        fs::write(file.with_extension("conf"), &odd).unwrap();
+        fs::create_dir(file.with_extension("conf-damaged")).unwrap();
+        put_in(&mut s, &file, &id);
+        s.unread.tried = None;
+        s.read_again();
+        assert!(s.torrents[&id].state() == "error" && !s.torrents[&id].again);
+        assert_eq!(fs::read(file.with_extension("conf")).unwrap(), odd);
+        fs::remove_dir(file.with_extension("conf-damaged")).unwrap();
+        s.torrents.clear();
+        fs::remove_file(&file).unwrap();
         // Emptied by a power cut: as before.
         let file = with_files(&mut s, &id, "z");
         fs::write(file.with_extension("conf"), [0; 40]).unwrap();
@@ -4569,6 +4595,16 @@ mod attack {
         assert_eq!(s.adding.len(), 1);
         s.handle(FromWorker::Added(s.token, id.clone()));
         assert_eq!(s.torrents[&id].file, file);
+        // Busy in the moment in which the worker gets it once more: it isn't given up either.
+        s.get_again(&id);
+        let lock = held(&file);
+        s.handle(FromWorker::Event { kind: "removed".into(), text: id.clone(), blob: None });
+        assert!(s.adding.is_empty() && s.torrents[&id].error.is_empty());
+        drop(lock);
+        s.unread.tried = None;
+        s.read_again();
+        s.handle(FromWorker::Added(s.token, id.clone()));
+        assert!(!s.torrents[&id].again);
     }
 
     #[test]

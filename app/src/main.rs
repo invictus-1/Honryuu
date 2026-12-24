@@ -1505,12 +1505,14 @@ mod tests {
         std::fs::remove_dir(Config::path(&app.home)).unwrap();
         c.save(&app.home).unwrap();
         // It can be read, but not replaced.
-        let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(Config::path(&app.home)).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(Config::path(&app.home)).unwrap();
         c.require_vpn = false;
         assert!(app.start_with(&c).is_err());
         assert!(lock(&app.engine).is_some(), "it goes on");
         assert!(app.config().unwrap().require_vpn, "with the guard it had");
         assert!(app.stop(Duration::from_secs(10), true));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&app.home);
     }
 
     #[test]
@@ -1533,6 +1535,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(3400), "Windows doesn't wait");
         let f = fs_frame(&app.home).unwrap();
         assert!(f.normal == Some((-1600, 90, 1200, 700)) && f.screen.as_deref() == Some("Left") && f.maximized && !f.minimized);
+        let _ = std::fs::remove_dir_all(&app.home);
     }
 }
 

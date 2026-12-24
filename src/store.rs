@@ -309,6 +309,7 @@ fn a_failed_save_leaves_nothing_behind() {
     assert!(crate::config::Config::default().save(&dir).is_err());
     let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
     assert!(left.is_empty(), "{left:?}");
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[cfg(test)]
