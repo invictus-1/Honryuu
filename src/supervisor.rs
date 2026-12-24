@@ -1194,9 +1194,12 @@ impl Supervisor {
         let token = self.token;
         // Cut off in a move, see relocate.rs: it waits.
         let stuck = f.with_extension(relocate::NOTE).exists();
-        let gone = !stuck && !magnet && !unread && prefs.finished > 0 && {
+        let gone = !stuck && !magnet && !unread && if prefs.finished > 0 {
             let all = relocate::own_places(&f, &prefs.folder).unwrap_or_default();
             !all.is_empty() && !all.iter().any(|p| p.exists())
+        } else {
+            // Half of it is on a drive that isn't there. Started, it would forget that half.
+            !prefs.folder.is_dir() && resume.as_ref().is_some_and(|r| moving::has_pieces(r))
         };
         if prefs.forced && !prefs.paused && self.past_queue(&f) >= PAST {
             prefs.forced = false;
@@ -1657,7 +1660,11 @@ impl Supervisor {
                     return false;
                 }
             }
-            Act::Recheck => t.prefs.finished = 0,
+            Act::Recheck => {
+                t.prefs.finished = 0;
+                // Otherwise it would wait for that drive again.
+                self.writer.put(t.file.with_extension("resume"), None);
+            }
             _ => return true,
         }
         (t.prefs.paused, t.prefs.forced) = (false, false);
@@ -4577,6 +4584,40 @@ mod attack {
         s.add_file(bad, None).unwrap();
         s.handle(FromWorker::AddFailed(s.token, "bad torrent".into()));
         assert!(s.others_places(&file).is_some());
+    }
+
+    #[test]
+    fn half_a_download_waits_for_its_drive() {
+        let mut s = victim();
+        let id = "a".repeat(40);
+        let file = with_files(&mut s, &id, "x");
+        let away = s.home.join("stick");
+        assert!(Prefs { added: 5, folder: away.clone(), ..Prefs::default() }.save(&file));
+        let resume = file.with_extension("resume");
+        // Nothing arrived yet: it just starts.
+        fs::write(&resume, b"d6:pieces2:\0\0e").unwrap();
+        put_in(&mut s, &file, &id);
+        assert!(!s.torrents[&id].gone);
+        let progress = b"d6:pieces2:\x01\0e";
+        fs::write(&resume, progress).unwrap();
+        put_in(&mut s, &file, &id);
+        assert!(s.torrents[&id].gone && s.torrents[&id].state() == "error");
+        s.save_resume_blob(&id, b"d6:pieces2:\0\0e");
+        assert!(s.writer.wait(Duration::from_secs(5)));
+        assert_eq!(fs::read(&resume).unwrap(), progress);
+        // The drive is back.
+        fs::create_dir_all(away.join("t")).unwrap();
+        fs::write(away.join("t\\a.txt"), "aa").unwrap();
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::Resume });
+        assert!(s.torrents[&id].again);
+        // Given up instead: then it starts from nothing.
+        fs::rename(&away, s.home.join("gone")).unwrap();
+        put_in(&mut s, &file, &id);
+        assert!(s.torrents[&id].gone);
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::Recheck });
+        assert!(s.writer.wait(Duration::from_secs(5)) && !resume.exists());
+        put_in(&mut s, &file, &id);
+        assert!(!s.torrents[&id].gone);
     }
 
     #[test]

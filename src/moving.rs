@@ -188,6 +188,11 @@ pub fn name_ok(rel: &str) -> bool {
         && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+/// Whether libtorrent's note says that at least one piece had arrived.
+pub(crate) fn has_pieces(resume: &[u8]) -> bool {
+    Reader::all(resume).is_some_and(|r| r.bytes("pieces").iter().any(|b| b & 1 == 1))
+}
+
 pub(crate) fn reserved_top(torrent: &[u8]) -> Option<String> {
     let t = Reader::all(torrent)?;
     let info = t.get("info")?;
