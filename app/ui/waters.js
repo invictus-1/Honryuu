@@ -43,7 +43,7 @@ vec3 world(vec2 u,float a){
   // moon
   vec2 m=u-vec2(a*.79,.74);float d=length(m);
   c+=vec3(.36,.52,.50)*exp(-d*5.5)*.55;
-  c=mix(c,vec3(.93,.95,.86)-.10*fbm(m*16.+4.),smoothstep(.118,.111,d));
+  c=mix(c,vec3(.95,.96,.87)-vec3(.21,.18,.14)*smoothstep(.34,.72,fbm(m*11.+4.6))-.10*smoothstep(.05,.118,d),smoothstep(.118,.112,d));
   // An outer ice halo and a cool rim on the moon.
   c+=vec3(.10,.21,.26)*exp(-abs(d-.20)*50.)*.38;
   c+=vec3(.16,.28,.25)*exp(-abs(d-.114)*108.);
@@ -53,8 +53,11 @@ vec3 world(vec2 u,float a){
   float cl=fbm(vec2(u.x*1.4-T*.018,y*6.));
   c=mix(c,vec3(.07,.19,.235),smoothstep(.52,.82,cl)*.5*smoothstep(.45,.7,y));
   // far, middle and near mountains, mist between them
-  float r1=.50+.34*ridge(u.x,.85,3.);
-  c=mix(c,mix(vec3(.075,.215,.265),vec3(.045,.135,.175),smoothstep(H,r1,y)),smoothstep(.006,-.006,y-r1));
+  vec2 al=alps(u.x*1.15,2.);
+  float r1=.45+.26*al.x+.022*noise(vec2(u.x*17.,3.));
+  c=mix(c,mix(vec3(.080,.225,.275),vec3(.046,.138,.178),smoothstep(H,r1,y)),smoothstep(.004,-.004,y-r1));
+  // the moon lies along its top
+  c+=vec3(.10,.17,.17)*exp(-abs(y-r1+.004)*170.)*exp(-pow((u.x-a*.79)*1.1,2.));
   float x0=a*.52,gx=u.x-x0;
   // the peak the stream comes from, with the gorge it has cut
   float top=.53+.34*ridge(x0,1.35,11.);
@@ -120,19 +123,17 @@ vec3 world(vec2 u,float a){
   // spray where it lands
   float sp=exp(-pow((u.x-x0)*4.2,2.)-pow((y-H)*13.,2.))*(.35+.65*fbm(vec2(u.x*7.,y*9.-T*.35)));
   c+=vec3(.42,.60,.62)*sp*(.35+.55*F)*(1.-S);
-  // trees along the bank
-  float r3=H+.022+.075*ridge(u.x,3.3,23.)+.032*noise(vec2(u.x*42.,1.));
-  r3-=.10*exp(-pow((u.x-x0)*3.2,2.));
-  // Pines along the ragged edge. The stream leaves a gap in the middle.
-  float pine=u.x*22., tree=hash(vec2(floor(pine),6.));
-  float base=H+.034+.028*noise(vec2(floor(pine)*.12,3.));
-  float v=(y-base)/(.052+.088*tree);
-  float limb=abs(fract(pine)-.5)+.34*v-.06*fract(4.*v);
-  float grove=(1.-smoothstep(.34,.44,limb))*step(0.,v)*step(v,1.)*smoothstep(.14,.50,abs(gx));
-  c=mix(c,vec3(.020,.080,.100)+vec3(.025,.079,.09)*fract(pine),grove*.92);
-  c=mix(c,vec3(.012,.046,.062),smoothstep(.004,-.004,y-r3));
-  float shelf=abs(y-H-.006-.008*sin(gx*55.));
-  c+=vec3(.09,.24,.27)*(1.-smoothstep(.001,.008,shelf))*smoothstep(.12,.28,abs(gx))*gl;
+  // firs along both banks, the far ones in the mist. The stream leaves a gap in the middle.
+  float open=smoothstep(.16,.62,abs(gx)),lie=.018*noise(vec2(u.x*5.,1.));
+  for(int i=0;i<2;i++){
+    float k=float(i),fx=u.x*(31.-12.*k)+k*5.3,at=floor(fx),h=hash(vec2(at,6.+k));
+    float tall=(.050+.062*h+.022*k)*(.30+.70*open),foot=H+.030-.016*k+lie;
+    float tree=fir(vec2(fract(fx)-.5+.22*(h-.5),(y-foot)/tall),.05)*step(.10,h);
+    float bank=smoothstep(.004,-.004,y-foot-.012*noise(vec2(u.x*30.,k)));
+    c=mix(c,mix(vec3(.040,.125,.152),vec3(.010,.040,.055),k),max(tree,bank)*(.80+.20*k)*smoothstep(.04,.16,abs(gx)));
+  }
+  // light on the wet stones where the banks meet the water
+  c+=vec3(.10,.24,.27)*exp(-abs(y-H-.004)*300.)*smoothstep(.35,.75,noise(vec2(u.x*34.,2.)))*exp(-abs(gx)*1.1);
   float mist=fbm(vec2(u.x*1.1-T*.03,y*4.+2.));
   c+=vec3(.12,.23,.25)*smoothstep(.16,.0,abs(y-H-.05))*mist*.55;
   return c;
@@ -170,32 +171,51 @@ vec3 world(vec2 u,float a){
   c=mix(c,mix(vec3(.60,.25,.17),vec3(.33,.12,.16),smoothstep(H,r1,y)),smoothstep(.006,-.006,y-r1));
   float r2=.36+.33*ridge(u.x,1.25,17.)+.06*smoothstep(a*.40,0.,u.x);
   c=mix(c,mix(vec3(.36,.13,.09),vec3(.19,.065,.075),smoothstep(H,r2,y)),smoothstep(.005,-.005,y-r2));
-  // the gate in the water
-  vec2 g=(u-vec2(a*.50,H))/.31;float gx=abs(g.x);
-  float post=step(abs(gx-.350+.03*g.y),.036)*step(g.y,.90);
-  float gate=max(post,step(gx,.47)*step(abs(g.y-.68),.038));
-  gate=max(gate,step(gx,.030)*step(abs(g.y-.79),.09));
-  gate=max(gate,step(gx,.62)*step(abs(g.y-.93-.16*gx*gx),.055));
-  vec3 red=mix(vec3(.42,.055,.030),vec3(.86,.19,.08),smoothstep(-.1,.45,g.x)*.75+.12);
-  red=mix(red,vec3(.10,.03,.035),step(.955+.16*gx*gx,g.y));
-  // Vermilion joinery with brass collars on the posts, sunlit roof and name tablet.
-  float band=step(abs(gx-.350+.03*g.y),.047)*step(abs(g.y-.595),.021);
-  float tab=step(gx,.066)*step(abs(g.y-.79),.089);
-  red=mix(red,vec3(.14,.043,.042),max(band,tab));
-  float rim=1.-smoothstep(.007,.017,abs(g.y-.98-.16*gx*gx));
-  float gilt=max(tab*step(.047,gx),max(band*.8,rim*step(gx,.63)));
-  c=mix(c,red,max(gate,max(band,tab))*step(0.,g.y));
-  c+=vec3(.86,.46,.10)*gilt*(.63+.34*smoothstep(-.5,.5,g.x));
-  c+=vec3(1.,.66,.12)*tab*step(gx,.025)*step(.32,fract(g.y*24.));
-  // maples on both banks
+  // geese on their way south
+  if(abs(u.x-a*.655)<.10&&abs(y-.75)<.05)for(int i=0;i<5;i++){
+    float k=float(i)-2.;vec2 b=u-vec2(a*.655+k*.034+.010*sin(k*5.),.765-abs(k)*.018+.004*sin(T*.6+k));
+    if(abs(b.x)<.015){b.y-=.30*abs(b.x)*(.7+.5*sin(T*3.+k*2.));c=mix(c,vec3(.16,.05,.08),smoothstep(.0045,.0015,abs(b.y-.10*b.x*b.x*20.))*smoothstep(.015,.010,abs(b.x))*.85);}
+  }
+  // the gate in the water, each edge as soft as one dot
+  vec2 g=(u-vec2(a*.50,H))/.31;float gx=abs(g.x),e=1.1/(R.y*.31);
+  if(gx<.72&&g.y>-.02&&g.y<1.2){
+    float lean=gx-.350+.03*g.y,post=smoothstep(.036+e,.036-e,abs(lean))*step(g.y,.90);
+    float beam=smoothstep(.47+e,.47-e,gx)*smoothstep(.038+e,.038-e,abs(g.y-.68));
+    float bow=g.y-.93-.16*gx*gx,roof=smoothstep(.62+e,.62-e,gx-.35*bow)*smoothstep(.055+e,.055-e,abs(bow));
+    float mid=smoothstep(.030+e,.030-e,gx)*smoothstep(.09+e,.09-e,abs(g.y-.79));
+    float gate=max(max(post,beam),max(roof,mid));
+    // round posts, lit by the sun on the right; under each beam its shadow
+    float turn=mix(.5+.5*clamp((g.x>0.?1.:-1.)*lean/.036,-1.,1.),smoothstep(-.5,.5,g.x),max(beam,roof));
+    vec3 red=mix(vec3(.33,.040,.028),vec3(.93,.23,.09),turn*.80+.08);
+    red*=1.-.45*post*(1.-beam)*max(smoothstep(.10,.0,.642-g.y)*step(g.y,.642),smoothstep(.09,.0,.875-g.y)*step(.72,g.y));
+    red+=vec3(.30,.10,.03)*smoothstep(.022,.034,g.y-.68)*beam;
+    // black feet, black roof with a gilded edge, brass collars
+    red=mix(red,vec3(.075,.026,.032),max(smoothstep(.095+e,.095-e,g.y)*post,smoothstep(-.002,.008,bow-.012)*roof));
+    float band=smoothstep(.047+e,.047-e,abs(lean))*smoothstep(.018+e,.018-e,abs(g.y-.598));
+    float gilt=max(band*(.45+.55*turn),smoothstep(.013,.004,abs(bow-.046))*roof);
+    // the name tablet, two characters in gold
+    vec2 t=vec2(g.x,g.y-.80);float tab=smoothstep(.060+e,.060-e,gx)*smoothstep(.088+e,.088-e,abs(t.y));
+    vec2 s1=vec2(t.x,abs(t.y)-.038);
+    float ink=max(smoothstep(.007+e,.007-e,abs(abs(s1.y)-.014))*step(gx,.026),smoothstep(.006+e,.006-e,gx)*step(abs(s1.y),.027));
+    red=mix(red,vec3(.105,.032,.034),tab);
+    gilt=max(gilt*(1.-tab),tab*max(ink,max(smoothstep(.046,.050,gx),smoothstep(.074,.078,abs(t.y)))*.8));
+    c=mix(c,red,max(gate,max(band,tab))*step(0.,g.y));
+    c=mix(c,vec3(1.,.66,.22)*(.72+.28*smoothstep(-.5,.5,g.x)),gilt*step(0.,g.y));
+  }
+  // maples on both banks: round crowns one behind the other, lit from the side of the sun
   float side=smoothstep(a*.30,0.,u.x)+smoothstep(a*.74,a*1.02,u.x)*.8;
-  float r3=H+.018+.030*noise(vec2(u.x*30.,5.))+side*(.19+.20*fbm(vec2(u.x*5.5,9.)));
-  float leaf=fbm(u*vec2(24.,27.)+3.);
-  vec3 tree=mix(vec3(.17,.028,.030),mix(vec3(.80,.15,.045),vec3(.95,.45,.09),noise(u*vec2(5.,6.)+8.)),smoothstep(.36,.72,leaf)*(.45+.55*smoothstep(H,r3,y)));
-  float tips=y-r3+.05*(leaf-.5);
-  tree+=vec3(.80,.32,.035)*smoothstep(.50,.73,leaf)*smoothstep(-.12,.01,tips);
-  c=mix(c,tree,smoothstep(.006,-.006,tips));
-  c+=vec3(.60,.18,.02)*exp(-abs(tips)*95.)*leaf*side;
+  float low=(.030+.014*noise(vec2(u.x*24.,5.)))*(.40+.60*smoothstep(.10,.24,abs(u.x-a*.50)));
+  if(y<H+low+side*.29+.02){
+    vec3 t=crowns(u+vec2(0.,.006),side,low);
+    if(t.z>=0.)c=mix(vec3(.17,.030,.032),vec3(.52,.105,.040),clamp(t.x*.8,0.,1.));
+    // leaves in two layers, the lit ones from crimson to gold
+    for(int i=0;i<2;i++){
+      vec3 d=dab(u,50.+22.*float(i),17.3*float(i));t=crowns(d.xy,side,low);
+      float s=hash(floor(d.xy*611.)),lit=clamp(t.x+.55*(s-.45),0.,1.);
+      vec3 gold=mix(vec3(.90,.20,.055),vec3(1.,.62,.16),clamp(t.y*.9+.35*(s-.5),0.,1.));
+      if(t.z>=0.)c=mix(c,mix(vec3(.24,.040,.036),gold,lit*lit*(1.15-.35*lit)),d.z*(.70+.25*lit));
+    }
+  }
   float mist=fbm(vec2(u.x*1.1-T*.03,y*4.+2.));
   c+=vec3(.45,.20,.08)*smoothstep(.13,.0,abs(y-H-.04))*mist*.45;
   return c;
@@ -231,15 +251,23 @@ vec3 world(vec2 u,float a){
   c=mix(c,vec3(.69,.74,.83),smoothstep(.006,-.006,y-r1)*.85);
   // blossoming trees, like clouds
   float side=smoothstep(a*.36,0.,u.x)+smoothstep(a*.66,a*1.04,u.x);
-  float puff=fbm(u*vec2(7.,8.)+21.),tip=fbm(u*vec2(30.,32.)+2.);
-  float r3=H+.016+.03*noise(vec2(u.x*16.,5.))+side*(.22+.20*noise(vec2(u.x*6.,2.)));
-  vec3 bloom=mix(vec3(.86,.50,.62),vec3(1.,.90,.93),smoothstep(.30,.62,puff*.55+tip*.45+.25*(y-H)));
-  // Tiny five-lobed blossoms at the crowns, warm white with carmine hearts.
-  vec2 bud=u*32., bc=fract(bud)-.5;
-  float petals=.26+.065*cos(5.*atan(bc.y,bc.x+.0001));
-  float flower=(1.-smoothstep(petals,petals+.09,length(bc)))*step(.53,hash(floor(bud)));
-  bloom=mix(bloom,mix(vec3(.92,.30,.48),vec3(1.,.98,.96),smoothstep(.05,.15,length(bc))),flower*.82);
-  c=mix(c,bloom,smoothstep(.010,-.010,y-r3+.10*(tip-.5)));
+  float low=.016+.03*noise(vec2(u.x*16.,5.));
+  if(y<H+low+side*.31+.02){
+    vec3 t=crowns(u+vec2(0.,.006),side,low);
+    if(t.z>=0.)c=mix(vec3(.87,.56,.68),vec3(.985,.80,.86),clamp(t.x,0.,1.));
+    // blossom in two layers: rosy shade inside each crown, morning light on top of it
+    for(int i=0;i<2;i++){
+      vec3 d=dab(u,46.+20.*float(i),17.3*float(i));t=crowns(d.xy,side,low);
+      float s=hash(floor(d.xy*611.)),lit=clamp(t.x+.50*(s-.40),0.,1.);
+      if(t.z>=0.)c=mix(c,mix(mix(vec3(.84,.48,.62),vec3(.90,.60,.71),t.y),vec3(1.,.93,.945),lit),d.z*(.55+.35*s));
+    }
+  }
+  // single blossoms among them, each turned its own way, with a carmine heart
+  vec2 bud=u*24.;vec2 bi=floor(bud);float bh=hash(bi+3.);
+  vec2 bc=fract(bud)-.5-.42*(vec2(bh,hash(bi+8.))-.5);
+  float size=.19+.09*bh,petals=size*(.86+.20*cos(5.*atan(bc.y,bc.x+.0001)+bh*40.)),bl=length(bc);
+  float flower=smoothstep(petals+.05,petals-.03,bl)*step(.50,hash(bi))*smoothstep(.030,.075,H+low+side*.19-y)*smoothstep(.25,.55,side);
+  c=mix(c,mix(vec3(.86,.30,.46),vec3(1.,.985,.97),smoothstep(.03,.10,bl)),flower*(.45+.45*bh));
   float mist=fbm(vec2(u.x*1.1-T*.03,y*4.+2.));
   c=mix(c,vec3(1.,.95,.94),smoothstep(.11,.0,abs(y-H-.03))*mist*.8);
   return c;
@@ -289,21 +317,28 @@ vec3 world(vec2 u,float a){
   c+=mix(vec3(.06,.62,.38),vec3(.46,.175,.70),smoothstep(.0,.16,dy))*veil*.63;
   c+=vec3(.12,.65,.47)*exp(-abs(dy)*80.)*.16;
   // snowy peaks
-  float r1=.46+.33*ridge(u.x,1.05,53.);
-  // the side that faces the light is bright, the other blue
-  float f1=.5+(ridge(u.x+.012,1.05,53.)-ridge(u.x-.012,1.05,53.))*9.+(fbm(vec2(u.x*7.+y*3.,y*5.-u.x*2.))-.47)*.9;
-  c=mix(c,mix(vec3(.23,.35,.53),mix(vec3(.17,.27,.45),vec3(.62,.76,.92),smoothstep(.30,.72,f1)),smoothstep(H,r1,y)),smoothstep(.004,-.004,y-r1));
-  float r2=H+.03+.20*ridge(u.x,1.9,29.);
-  float f2=.5+(ridge(u.x+.012,1.9,29.)-ridge(u.x-.012,1.9,29.))*6.+(fbm(vec2(u.x*9.-y*4.,y*7.))-.47)*.7;
-  c=mix(c,mix(vec3(.40,.54,.72),vec3(.72,.84,.95),smoothstep(.28,.74,f2)),smoothstep(.004,-.004,y-r2));
-  // firs
-  float tx=u.x*19.,ti=floor(tx),tf=fract(tx)-.5;
-  float th=(.055+.085*hash(vec2(ti,3.)))*step(.30,hash(vec2(ti,8.)))*smoothstep(.10,.34,abs(u.x/a-.52));
-  float up=(y-H-.006)/max(th,.001);
-  float fir=step(0.,up)*step(up,1.)*step(abs(tf),(1.-up)*.30*(.72+.28*step(.5,fract(up*5.)))+.015);
-  c=mix(c,mix(vec3(.035,.085,.14),vec3(.55,.68,.82),step(.62,fract(up*5.))*.45),fir);
-  c+=vec3(.24,.40,.64)*fir*smoothstep(.67,.94,fract(up*5.));
-  c+=vec3(.34,.54,.70)*exp(-abs(y-r2)*120.)*.36*(1.-fir);
+  // Each summit has a side in the light and a blue one, cut by gullies that spread out on their way down.
+  vec2 al=alps(u.x*1.5+3.,2.);
+  float dn=.40+.27*al.x+.020*noise(vec2(u.x*21.,3.))+.008*noise(vec2(u.x*70.,5.))-y;
+  float fan=al.y/(max(dn,0.)+.16),gully=noise(vec2(fan*15.+1.2*noise(vec2(u.x*12.,y*15.)),y*9.));
+  float f1=smoothstep(-.09,.05,.03-al.y+.10*(noise(vec2(dn*17.,al.y*9.))-.5));
+  vec3 snowy=mix(mix(vec3(.085,.160,.330),vec3(.215,.340,.555),gully),mix(vec3(.46,.61,.82),vec3(.80,.90,1.),gully),f1);
+  // bare rock in the steepest cuts
+  snowy=mix(snowy,vec3(.075,.125,.240),smoothstep(.34,.20,gully)*smoothstep(.02,.07,dn)*.60);
+  c=mix(c,mix(vec3(.25,.38,.56),snowy,smoothstep(H+.02,H+.15,y)),smoothstep(-.003,.003,dn));
+  c+=vec3(.10,.30,.26)*exp(-abs(dn)*130.)*.4;
+  // soft drifts in front
+  float r2=H+.035+.15*ridge(u.x,1.7,29.),lee=fbm(vec2(u.x*3.2-y*6.,y*11.));
+  c=mix(c,mix(vec3(.36,.50,.70),vec3(.74,.86,.97),smoothstep(.36,.66,lee+.9*(y-H-.05))),smoothstep(.004,-.004,y-r2));
+  c+=vec3(.20,.30,.36)*exp(-abs(y-r2+.003)*150.)*.7;
+  // firs with snow on their branches, a far row and a near one
+  for(int i=0;i<2;i++){
+    float k=float(i),tx=u.x*(33.-15.*k)+k*3.7,ti=floor(tx),h=hash(vec2(ti,3.+k));
+    float th=(.034+.040*h+.050*k)*smoothstep(.06,.34,abs((ti+.5-k*3.7)/(33.-15.*k)/a-.52)),up=(y-H-.022+.017*k)/max(th,.001);
+    vec2 q=vec2(fract(tx)-.5+.24*(h-.5),up);
+    float tree=fir(q,.055)*step(.24,hash(vec2(ti,8.+k)))*step(.03,th),tier=fract(up*6.+abs(q.x)*1.8);
+    c=mix(c,mix(mix(vec3(.16,.27,.43),vec3(.030,.080,.135),k),vec3(.62,.77,.93),smoothstep(.34,.70,tier)*(.40+.32*smoothstep(-.06,.06,q.x))),tree*(.75+.25*k));
+  }
   c+=vec3(.16,.25,.36)*smoothstep(.10,.0,abs(y-H-.02))*fbm(vec2(u.x*1.2-T*.03,y*4.))*.6;
   return c;
 }`,
@@ -347,16 +382,24 @@ float crestAt(float x,float k){
 }
 vec3 picture(vec2 u,float a){
   vec3 c=world(u,a);
-  float calm=mix(1.,.28,S)*(.75+.45*F);
+  float calm=mix(1.,.28,S)*(.75+.45*F),ln=max(.0034,1.05/R.y); // no line thinner than a dot, or it breaks up
   for(int i=0;i<6;i++){
     float k=float(i);
     // the tops lean forward, the great wave on the left most of all
     float big=i==2?exp(-pow((u.x-a*.35)*2.3,2.)):0.;
     float base=H+.035-.078*k;
-    float x=u.x-max(u.y-base,0.)*(.55+big*.75);
+    vec2 v=u;float lw=ln;
+    if(i==2){
+      // the paper is turned around the hollow of the great wave, so its crest rolls over
+      vec2 o=u-vec2(a*.35+.185,H+.250);
+      float turn=2.7*exp(-dot(o,o)*30.)*calm;
+      lw*=1.+.55*turn;
+      v=u-o+vec2(o.x*cos(turn)-o.y*sin(turn),o.x*sin(turn)+o.y*cos(turn));
+    }
+    float x=v.x-max(v.y-base,0.)*(.55+big*.75);
     float h=base+(crestAt(x,k)+big*.42*(.84+.16*sin(P*.8)))*calm;
-    float fing=.016*fbm(vec2(x*34.+P*2.,k*5.))+.010*abs(sin(x*62.+k))*(.6+big);
-    float d=h-u.y;
+    float claw=big*smoothstep(.10,.30,v.y-base),d=h-v.y,fing=0.;
+    if(d>0.&&d<.16)fing=claw*.030*pow(abs(sin(x*27.+.6*sin(x*61.))),.7)+.016*fbm(vec2(x*34.+P*2.,k*5.))+.010*abs(sin(x*62.+k))*(.6+big);
     if(d>0.){
       vec3 deep=mix(vec3(.42,.58,.68),vec3(.075,.17,.33),min(1.,k*.17+.12));
       // printed stripes follow the wave
@@ -364,8 +407,8 @@ vec3 picture(vec2 u,float a){
       vec3 w=mix(deep,mix(deep,vec3(.80,.86,.84),.62),smoothstep(.60,.64,st)*smoothstep(.34,.03,d)*.85);
       float foam=.015+fing+.030*big;
       w=mix(vec3(.975,.95,.88),w,smoothstep(foam,foam+.003,d));
-      w=mix(vec3(.06,.11,.22),w,smoothstep(.0025,.0045,d));
-      w=mix(vec3(.06,.11,.22),w,smoothstep(.0012,.003,abs(d-foam)));
+      w=mix(vec3(.06,.11,.22),w,smoothstep(lw*.7,lw*1.35,d));
+      w=mix(vec3(.06,.11,.22),w,smoothstep(lw*.35,lw*.9,abs(d-foam)));
       // A second narrow key line follows each cut in the wood.
       float stroke=1.-smoothstep(.016,.052,abs(st-.50));
       w=mix(w,vec3(.08,.18,.32),stroke*.56*step(foam+.005,d));
@@ -374,11 +417,11 @@ vec3 picture(vec2 u,float a){
       w=mix(w,vec3(.99,.97,.91),comb*step(foam,d)*(.24+.65*big));
       c=w;
     }else if(i==2&&big>.12){
-      // Detached droplets with an indigo outline on the cream paper.
-      vec2 seed=vec2((x+.025*P)*21.,d*34.);
-      float dotR=length((fract(seed)-.5)*vec2(1.2,.94));
-      float spray=step(.64,hash(floor(seed)))*smoothstep(.116,.014,-d)*big;
-      c=mix(c,mix(vec3(1.,.98,.90),vec3(.08,.17,.31),smoothstep(.16,.22,dotR)),spray*(1.-smoothstep(.20,.30,dotR)));
+      // Drops thrown off the crest, with an indigo outline on the cream paper.
+      vec2 cell=(u-vec2(.022,.010)*P)*30.,ci=floor(cell);
+      float ch=hash(ci),dotR=length(fract(cell)-.5-.4*(vec2(ch,hash(ci+4.))-.5))/(.45+.75*hash(ci+7.));
+      float spray=step(.45,ch)*step(-.085-.05*ch,d)*step(H+.30,u.y)*smoothstep(.12,.35,big);
+      c=mix(c,mix(vec3(1.,.98,.90),vec3(.08,.17,.31),smoothstep(.15,.20,dotR)),spray*(1.-smoothstep(.23,.29,dotR)));
     }
   }
   // grain of the wood and the paper
@@ -410,7 +453,9 @@ vec3 world(vec2 u,float a){
     float inward=step(0.,(.5-fract(x))*m.x);
     t+=vec3(.014,.024,.006)*ray;
     c+=vec3(.15,.26,.08)*exp(-abs(w-f)*43.)*step(.01,w)*inward*(.23+ray);
-    float lf=fbm(u*vec2(6.+3.*k,7.+3.*k)+k*13.);
+    // bark: a few long lines, only on the near ones
+    if(i>0)t*=1.-.17*k*smoothstep(.45,.75,noise(vec2(x*46.,y*7.)));
+    float lf=fbm(u*vec2(6.+3.*k,7.+3.*k)+k*13.)+.17*(noise(u*(58.+14.*k)+k*3.)-.5);
     c=mix(c,t*1.25,smoothstep(.50,.60,lf+(y-.83)*(.9+.3*k))*.85);
   }
   // A scattering of distant lights behind the larger moving ones.
@@ -420,8 +465,17 @@ vec3 world(vec2 u,float a){
   vec2 off=fract(swarm)-.5+.23*sin(vec2(18.,30.)*l+T*.4);
   float flash=step(.46,l)*(.55+.45*sin(l*30.+T*1.5))*smoothstep(.91,.52,y);
   c+=vec3(.71,.96,.17)*(exp(-dot(off,off)*420.)+.18*exp(-dot(off,off)*24.))*flash;
-  // ferns on the bank
-  float r3=H+.018+.030*noise(vec2(u.x*9.,4.))+.050*pow(abs(sin(u.x*38.+3.*noise(vec2(u.x*6.,1.)))),5.)*noise(vec2(u.x*11.,7.));
+  // reeds and long grass on the bank, each blade with a bend of its own, moving a little
+  float r3=H+.014+.022*noise(vec2(u.x*9.,4.));
+  if(y<H+.17){
+    for(int i=0;i<3;i++){
+      float k=float(i),up=y-H,bow=(noise(vec2(u.x*4.+k*5.,2.))-.5)*1.5+.10*sin(T*.8+u.x*3.+k);
+      float gx=(u.x-bow*up*up*7.)*(36.+15.*k)+k*7.3,id=floor(gx),h=hash(vec2(id,13.+k));
+      float tall=(.022+.115*h*h*noise(vec2(id*.13,5.+k))*1.7)*(1.-.12*k),v=up/tall;
+      float blade=smoothstep(.10,.0,abs(fract(gx)-.5+.3*(h-.5))-.20*(1.-v))*step(v,1.);
+      c=mix(c,mix(vec3(.050,.115,.055),vec3(.010,.034,.022),k*.5)+vec3(.045,.080,.020)*v*(1.-.4*k),blade*.92);
+    }
+  }
   c=mix(c,vec3(.012,.040,.026),smoothstep(.004,-.004,y-r3));
   float mist=fbm(vec2(u.x*1.1-T*.03,y*4.+2.));
   c+=vec3(.16,.25,.13)*smoothstep(.15,.0,abs(y-H-.05))*mist*.60;
@@ -431,11 +485,16 @@ vec3 world(vec2 u,float a){
         deep: ".020,.085,.050", crest: ".55,.80,.42", glint: ".80,.95,.55", lx: ".60",
         // water lilies near the banks
         foam: `
-  vec2 lc=vec2(q.x*1.9,q.y*2.6),li=floor(lc),lf=fract(lc)-.5-(vec2(hash(li+1.),hash(li+6.))-.5)*.36;
-  float pad=smoothstep(.34,.31,length(lf))*step(.52,hash(li+3.))*smoothstep(.16,.36,abs(u.x/a-.5))*step(.12,abs(atan(lf.y,lf.x)-.6));
-  c=mix(c,mix(vec3(.050,.135,.065),vec3(.14,.29,.12),smoothstep(-.3,.3,lf.x+lf.y)),pad*.94);
-  float rib=abs(sin(atan(lf.y,lf.x+.0001)*4.));
-  c+=vec3(.16,.26,.07)*pad*((1.-smoothstep(.02,.10,rib))*.38+smoothstep(.26,.34,length(lf))*.55);
+  vec2 lc=vec2(q.x*5.2,q.y*3.1),li=floor(lc);float lh=hash(li+3.);
+  vec2 lf=fract(lc)-.5-(vec2(hash(li+1.),hash(li+6.))-.5)*.30;
+  float lr=length(lf),la=atan(lf.y,lf.x+.0001),size=.24+.10*lh;
+  float near=smoothstep(.10,.24,dep)*smoothstep(.10,.30,abs(u.x/a-.5));
+  float pad=smoothstep(size+.03,size-.02,lr)*step(.50,lh)*near*smoothstep(.06,.14,abs(la-6.*lh+4.2));
+  c=mix(c,mix(vec3(.040,.115,.055),vec3(.13,.27,.11),smoothstep(-.3,.3,lf.y-lf.x)),pad*.92);
+  c+=vec3(.14,.24,.07)*pad*((1.-smoothstep(.05,.22,abs(sin(la*4.))))*.30+smoothstep(size-.09,size,lr)*.55);
+  // here and there a flower on its pad, that shines a little
+  vec2 lb=(lf-vec2(.02,.05))*vec2(1.,.75);float bloom=length(lb)*(1.+.35*abs(sin(atan(lb.y,lb.x+.0001)*3.5)));
+  c=mix(c,mix(vec3(1.,.93,.62),vec3(.86,.93,.80),smoothstep(.02,.06,bloom)),smoothstep(.105,.075,bloom)*step(.80,lh)*near*.90);
   `,
       }),
       grey: ".95,1.05,.97", drop: "225,250,190", air: "firefly", many: 34,
@@ -449,6 +508,11 @@ vec3 world(vec2 u,float a){
   float y=u.y;
   vec3 c=mix(vec3(.30,.10,.31),vec3(.030,.022,.075),smoothstep(H,.98,y));
   c+=vec3(.16,.05,.15)*fbm(vec2(u.x*1.2-T*.015,y*3.))*smoothstep(1.,.5,y);
+  // the city goes on far behind, in the haze
+  float sk=u.x*11.,si=floor(sk),sh=hash(vec2(si,21.));
+  float far=H+.17+.26*sh*noise(vec2(u.x*1.7,3.)),fy=(y-H)*92.;
+  vec2 fw=vec2(sk*7.,fy);
+  if(y<far+.004)c=mix(c,vec3(.105,.050,.150)+vec3(.55,.36,.30)*step(.80,hash(floor(fw)))*step(.3,fract(fw.x))*step(.35,fract(fw.y))*.55,smoothstep(.003,-.003,y-far)*.80);
   for(int i=0;i<3;i++){
     float k=float(i),s=4.6-.95*k,x=u.x*s+k*4.3,id=floor(x),f=fract(x);
     float h=hash(vec2(id,k+2.)),h2=hash(vec2(id,k+7.));
@@ -456,31 +520,53 @@ vec3 world(vec2 u,float a){
     float gap=i==2?smoothstep(.10,.16,abs((id+.5-k*4.3)/s/a-.52)):1.;
     float top=H+(.20+.40*h)*(1.-.19*k)*mix(.25,1.,gap);
     float house=step(y,top)*step(.006*s,f);
-    vec3 wall=mix(vec3(.135,.060,.175),vec3(.030,.020,.062),k*.5)*(.75+.5*smoothstep(H+.3,H,y));
+    vec3 wall=mix(vec3(.135,.060,.175),vec3(.030,.020,.062),k*.5)*(.70+.65*smoothstep(H+.3,H,y));
     vec2 w=vec2(f*(5.+floor(h2*4.)),(y-H)*(30.-5.*k)),wi=floor(w),wf=fract(w);
-    float on=step(.66-.06*k,hash(wi+vec2(id*3.1,k*17.)))*step(.22,wf.x)*step(wf.x,.80)*step(.28,wf.y)*step(wf.y,.74)*step(y,top-.02);
-    wall+=mix(vec3(.95,.66,.34),vec3(.40,.72,.90),step(.72,hash(wi+id)))*on*(.30+.16*k);
-    // Cool rooflines, aerials and slow red beacons behind the next row.
-    float ay=y-top, ax=(f-.30-.38*h2)/s;
-    float mast=step(.56,h2)*step(0.,ay)*step(ay,.048)*step(abs(ax),.0025);
-    c=mix(c,wall,mast);
-    if(ay>0.&&ay<.12&&h2>.56){
-      vec2 b=vec2(ax,ay-.048);
-      c+=vec3(1.,.045,.135)*(.63+.28*sin(T*1.8+h*10.))*exp(-length(b)*78.);
+    // Windows: some bright, some with only a lamp or a curtain, the dark ones just a pane.
+    float wh=hash(wi+vec2(id*3.1,k*17.)),pane=step(.20,wf.x)*step(wf.x,.80)*step(.26,wf.y)*step(wf.y,.76)*step(y,top-.02);
+    float on=step(.66-.06*k,wh),dim=.45+.75*fract(wh*37.);
+    dim*=1.-.42*step(wf.y,.30+.40*fract(wh*91.))*step(.5,fract(wh*53.));
+    dim*=1.-.55*step(abs(wf.x-.50),.035);
+    wall+=pane*(1.-on)*vec3(.018,.022,.045);
+    wall+=mix(vec3(1.,.66,.32),vec3(.40,.72,.92),step(.74,hash(wi+id)))*on*pane*dim*(.34+.18*k);
+    // a dark line under every floor
+    wall*=1.-.28*step(wf.y,.07);
+    // Tanks on some roofs, aerials with small red lights on others.
+    float ay=y-top,ax=(f-.30-.38*h2)/s;
+    if(ay>0.&&ay<.10){
+      if(h2>.56){
+        c=mix(c,wall,step(ay,.048)*step(abs(ax),.0025));
+        vec2 b=vec2(ax,ay-.050);
+        c+=vec3(1.,.07,.13)*(.55+.45*sin(T*1.8+h*10.))*(exp(-dot(b,b)*42000.)+.22*exp(-length(b)*70.));
+      }else if(h2<.34){
+        float tank=step(abs(ax),.022)*step(.010,ay)*step(ay,.036+.010*(1.-abs(ax)*40.));
+        tank=max(tank,step(abs(abs(ax)-.015),.0022)*step(ay,.012));
+        c=mix(c,wall*.75+vec3(.06,.03,.10)*smoothstep(.0,.022,-ax),tank);
+      }
     }
     wall+=vec3(.26,.15,.46)*smoothstep(-.009,0.,ay);
     wall+=vec3(.14,.21,.34)*smoothstep(.04,.014,f);
     c=mix(c,wall,house);
-    // signs
+    // signs: a dark board, characters in light, a tube around it
     if(i>0&&h2>.28){
-      vec2 p=vec2((f-.22-.5*h)/s,y-H-.085-.10*h2);float sh=.060+.075*h;
-      vec2 b=abs(p)-vec2(.017+.008*h2,sh);float d=max(b.x,b.y);
+      vec2 p=vec2((f-.22-.5*h)/s,y-H-.085-.10*h2);float sh=.060+.075*h,sw=.017+.008*h2;
+      vec2 b=abs(p)-vec2(sw,sh);float d=max(b.x,b.y);
       float lit=(.86+.14*sin(T*(1.5+h*3.)+h2*30.))*step(.04,fract(T*.11+h2*9.))*gap;
       vec3 n=neon(hash(vec2(id+3.,k)));
       c+=n*exp(-max(d,0.)*26.)*.40*lit;
-      float glyph=step(.22,fract((p.y+sh)*34.))*step(.34,hash(floor(vec2(p.x*260.,(p.y+sh)*150.))+id));
-      c=mix(c,mix(n*.30,mix(n,vec3(1.),.55),glyph),smoothstep(.002,-.001,d)*lit);
-      c=mix(c,n*1.15,smoothstep(.0035,.0015,abs(d))*lit);
+      if(d<.006){
+        // each character: strokes across and down, chosen by its own number
+        float cell=sw*1.75,n0=floor((2.*sh-.010)/cell);
+        vec2 g=vec2(p.x/cell+.5,(p.y+n0*cell*.5)/cell);float gi=floor(g.y),gh=hash(vec2(gi+id*7.,k+31.));
+        vec2 q=vec2(g.x,fract(g.y))*1.25-.125;
+        float in1=step(0.,g.y)*step(g.y,n0)*step(abs(q.x-.5),.5)*step(abs(q.y-.5),.42),th=.075;
+        float across=max(step(abs(q.y-.86),th),max(step(abs(q.y-.50),th)*step(.25,gh),step(abs(q.y-.14),th)*step(fract(gh*7.),.70)));
+        float down=max(step(abs(q.x-.50),th)*step(.35,fract(gh*13.)),max(step(abs(q.x-.12),th)*step(fract(gh*29.),.62)*step(q.y,.90),step(abs(q.x-.88),th)*step(fract(gh*41.),.62)*step(q.y,.56+.4*step(.5,gh))));
+        float glyph=max(across,down)*in1;
+        vec3 board=n*.13+vec3(.02,.01,.04);
+        c=mix(c,mix(board,mix(n,vec3(1.),.50)*1.05,glyph),smoothstep(.002,-.001,d)*max(lit,.55*gap));
+        c=mix(c,mix(n,vec3(1.),.15)*1.15,smoothstep(.0035,.0015,abs(d))*lit);
+      }
     }
   }
   // Rails in front of the signs. A trace of reflected neon on the wet top.
@@ -497,7 +583,7 @@ vec3 world(vec2 u,float a){
       water: mirror({
         deep: ".035,.020,.075", crest: ".75,.45,.90", glint: ".95,.55,.85", lx: ".52", cover: ".06",
         // wet light, drawn out downwards
-        foam: "for(int i=0;i<4;i++){float k=float(i);c+=world(vec2(u.x+bend*(.8+.5*k),H+.03+(H-u.y)*(.25+.45*k)),a)*.13;}c*=.86;",
+        foam: "for(int i=0;i<3;i++){float k=float(i);c+=world(vec2(u.x+bend*(.8+.6*k),H+.03+(H-u.y)*(.30+.60*k)),a)*.17;}c*=.86;",
       }),
       grey: ".92,.97,1.12", drop: "255,190,235", air: "rain", many: 90,
     },
@@ -510,40 +596,50 @@ vec3 world(vec2 u,float a){
   vec3 c=mix(vec3(.36,.085,.035),vec3(.040,.018,.026),smoothstep(H,.96,y));
   vec2 top=vec2(a*.55,.735),sm=u-top;
   // smoke, lit from below
-  float plume=fbm(vec2(u.x*2.6-T*.030,y*2.8-T*.055)+fbm(u*3.-T*.02));
-  float in0=smoothstep(.26+.62*max(sm.y,0.),.0,abs(sm.x-.45*max(sm.y,0.)))*smoothstep(-.05,.10,sm.y);
-  c=mix(c,mix(vec3(.60,.17,.055),vec3(.085,.048,.055),smoothstep(-.02,.22,sm.y+.18*(plume-.5))),in0*smoothstep(.30,.62,plume)*.92);
+  float up=max(sm.y,0.),in0=smoothstep(.11+.75*up,.02,abs(sm.x-.45*up-.03*sin(y*23.-T*.2)))*smoothstep(-.03,.05,sm.y);
+  if(in0>0.){
+    float plume=fbm(vec2(u.x*2.6-T*.030,y*2.8-T*.055)+fbm(u*3.-T*.02));
+    float puff=fbm(vec2((sm.x-.45*up)*9./(1.+3.*up),sm.y*8.-T*.10)+plume);
+    vec3 smoke=mix(vec3(.075,.036,.040),vec3(.23,.095,.075),smoothstep(.38,.66,puff));
+    smoke+=vec3(.90,.24,.05)*exp(-up*8.)*smoothstep(.30,.65,puff)*live;
+    c=mix(c,smoke,in0*smoothstep(.22,.50,puff+.10)*.90);
+  }
   c+=vec3(1.,.34,.07)*exp(-length(sm*vec2(1.,1.3))*6.)*.85*live*(.85+.15*sin(T*1.7));
   float cl=fbm(vec2(u.x*1.3-T*.016,y*5.));
   c=mix(c,vec3(.17,.050,.040),smoothstep(.48,.78,cl)*.55*smoothstep(.45,.75,y));
-  // Ash rising through the plume, cooling as it drifts.
-  if(abs(sm.x)<.48&&sm.y>-.11){
-    vec2 ash=vec2((sm.x-.55*sm.y)*32.,sm.y*29.-T*1.35);
-    vec2 coal=fract(ash)-.5;
-    float heat=step(.70,hash(floor(ash)))*exp(-abs(sm.x-.5*sm.y)*6.)*live;
-    c+=vec3(1.,.57,.13)*exp(-dot(coal,coal)*24.)*heat;
+  // Glowing cinders thrown up out of it in arcs, each on a way of its own.
+  if(abs(sm.x)<.45&&sm.y>-.10){
+    for(int i=0;i<14;i++){
+      float k=float(i),h=hash(vec2(k,3.)),t=fract(T*(.16+.10*h)+h*7.),s=hash(vec2(k,9.))-.5;
+      vec2 p=sm-vec2(s*.62*t,(.62+.45*h)*t-.95*t*t);
+      c+=vec3(1.,.50,.13)*(exp(-dot(p,p)*(26000.+9000.*h))*1.2+.13*exp(-length(p)*70.))*(1.-t)*live;
+    }
   }
   // the mountain
   float mx=abs(u.x-top.x);
   float m=H+.385-.40*pow(mx/.80,.66)+.045*(ridge(u.x,5.,3.)-.5);
-  m=min(m,top.y-.004+.010*noise(vec2(u.x*50.,2.)));
-  float rock=fbm(vec2(u.x*11.,y*13.));
-  vec3 mc=mix(vec3(.135,.042,.032),vec3(.034,.017,.021),smoothstep(H,top.y,y))*(.65+.8*rock);
-  // rivers of fire down its sides
-  float run=0.;
-  for(int i=0;i<4;i++){
-    float k=float(i),dn=max(top.y-y,0.);
-    float px=top.x+(k-1.5)*(.040+.46*dn)+.045*sin(dn*(13.+3.*k)+k*2.)*(.3+dn*2.);
-    float w=.0075+.022*dn*hash(vec2(k,4.));
-    run=max(run,smoothstep(w,w*.25,abs(u.x-px))*(.65+.35*fbm(vec2(u.x*40.,y*16.+P*1.6))));
-    run=max(run,.24*exp(-abs(u.x-px)*34.));
+  m=min(m,top.y-.017+.016*noise(vec2(u.x*50.,2.)));
+  if(y<m+.005){
+    float rock=fbm(vec2(u.x*11.,y*13.));
+    vec3 mc=mix(vec3(.135,.042,.032),vec3(.034,.017,.021),smoothstep(H,top.y,y))*(.65+.8*rock);
+    // ribs of cooled rock that spread out on their way down, the glow of the sea on their feet
+    float depth=max(top.y-y,0.),fan=(u.x-top.x)/(depth+.05);
+    float rib=noise(vec2(fan*9.+1.4*noise(vec2(u.x*16.,y*12.)),y*7.));
+    mc*=.55+1.15*smoothstep(.25,.80,rib);
+    mc+=vec3(.150,.030,.010)*smoothstep(.45,.85,rib)*smoothstep(H+.24,H,y)*live;
+    // rivers of fire: they leave the crater together, part, and cool towards their edges
+    float run=0.,glow=0.;
+    for(int i=0;i<5;i++){
+      float k=float(i),s=(k-2.)*.5,h=hash(vec2(k,4.));
+      float px=top.x+s*(.026*smoothstep(0.,.03,depth)+.52*pow(depth/.40,1.45)*(.80+.30*h))+.020*sin(depth*(21.+5.*k)+k*2.)*smoothstep(0.,.12,depth);
+      float w=(.0050+.020*depth*h)*smoothstep(.40+.3*h,.10,depth*(1.-.6*h)),q=abs(u.x-px);
+      run=max(run,smoothstep(w,w*.2,q)*(.62+.38*noise(vec2(u.x*70.,y*22.+P*1.6))));
+      glow=max(glow,exp(-q*38.)*step(.001,w));
+    }
+    mc+=mix(vec3(.80,.11,.015),vec3(1.,.76,.30),run)*run*(.42+.75*live)+vec3(.42,.065,.010)*glow*glow*(.35+.65*live);
+    mc+=vec3(.85,.19,.025)*exp(-abs(m-y)*70.)*live*(.18+.50*exp(-depth*7.));
+    c=mix(c,mc,smoothstep(.004,-.004,y-m));
   }
-  mc+=mix(vec3(.85,.13,.02),vec3(1.,.72,.24),run)*run*(.42+.75*live);
-  float depth=top.y-y;
-  float vein=abs(fract(rock*3.+depth*1.4)-.5);
-  mc+=vec3(1.,.24,.025)*(1.-smoothstep(.012,.064,vein))*smoothstep(.025,.15,run)*live*.53;
-  mc+=vec3(.85,.19,.025)*exp(-abs(m-y)*54.)*live*.45;
-  c=mix(c,mc,smoothstep(.004,-.004,y-m));
   c+=vec3(1.,.48,.11)*exp(-length(sm*vec2(1.,4.))*19.)*live;
   // black rocks in front
   float r3=H+.012+.11*ridge(u.x,2.5,61.)*smoothstep(.05,.40,abs(u.x/a-.52));

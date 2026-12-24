@@ -20,6 +20,29 @@ float stars(vec2 u){
   vec2 off=vec2(hash(id+3.1),hash(id+7.7))-.5;
   return smoothstep(.10,.0,length(fract(g)-.5-off*.7))*step(.9,h)*(.45+.55*sin(T*(1.+h*2.)+h*40.));
 }
+// mountains side by side: how high at x, 0..1, and how far from the summit. One fir: q.x from its trunk, q.y 0 at its foot and 1 at its tip, e how soft its edge is
+vec2 alps(float x,float o){
+  vec2 r=vec2(-2.,0.);float n=floor(x);
+  for(int i=-1;i<2;i++){float c=n+float(i),h=hash(vec2(c,o)),d=x-c-.5-.6*(hash(vec2(o,c))-.5),t=.45+.55*h-abs(d)*(.62+.30*h);if(t>r.x)r=vec2(t,d);}
+  return r;
+}
+// Round tree crowns in three rows on a bank, side: how high it is there. Says how much light, which tree, which row (-1 none).
+vec3 crowns(vec2 p,float side,float low){
+  vec3 r=vec3(0.,0.,-1.);
+  for(int i=0;i<3;i++){
+    float k=float(i),x=p.x*(5.8+1.5*k)+k*2.7,h=hash(vec2(floor(x),3.+k)),m=fract(x)-.5+.24*(h-.5);
+    float d=H+low*(1.-.25*k)+side*(.255-.08*k)*(.70+.42*h)*sqrt(max(0.,1.-3.2*m*m))-p.y;
+    if(d>0.)r=vec3(smoothstep(.42,-.02,d/(.05+.21*side))*.80+.45*m,h,k);
+  }
+  return r;
+}
+// One dab of paint in a grid of n: where its middle is, and how much of it is here.
+vec3 dab(vec2 u,float n,float o){
+  vec2 q=u*n+o,id=floor(q),j=vec2(hash(id),hash(id+5.3))-.5,v=q-id-.5-.55*j;
+  float s=sin(j.x*5.),c=cos(j.x*5.);
+  return vec3((id+.5+.55*j-o)/n,smoothstep(.50,.36,length(vec2(v.x*c+v.y*s,(v.y*c-v.x*s)*1.6))));
+}
+float fir(vec2 q,float e){float x=abs(q.x);return smoothstep(e,-e,x-(1.-q.y)*.40*(1.-.52*fract(q.y*6.+x*1.8))-.012)*step(0.,q.y)*step(q.y,1.);}
 ${w.world}
 ${w.water}
 void main(){
@@ -140,16 +163,18 @@ void main(){
       ctx.restore();
     },
   });
+  const MAPLE = new Path2D("M0-1.05 .17-.55 .42-.62 .36-.28 .98-.42 .72-.08 .86 .1 .36 .22 .44 .5 .06 .4 .1 .98-.02 .98-.06 .4-.44 .5-.36 .22-.86 .1-.72-.08-.98-.42-.36-.28-.42-.62-.17-.55Z");
+  const VEINS = new Path2D("M0 .4V-.8M0 .3 .7-.25M0 .3-.7-.25");
   /** make: a new one, step: false when it's gone, draw. */
   const AIR = {
     maple: drifting(l => {
-      ctx.fillStyle = `hsla(${8 + l.hue * 18},72%,52%,.78)`;
-      ctx.beginPath();
-      for (let i = 0; i < 10; i++) {
-        const a = i * Math.PI / 5, d = i % 2 ? l.s * .42 : l.s;
-        ctx.lineTo(Math.cos(a) * d, Math.sin(a) * d);
-      }
-      ctx.fill();
+      // Five pointed lobes and a stalk, with a lighter vein down the middle.
+      ctx.fillStyle = `hsla(${8 + l.hue * 24},${70 + l.hue * 12}%,${46 + l.hue * 10}%,.88)`;
+      ctx.scale(l.s * 1.3, l.s * 1.3);
+      ctx.fill(MAPLE);
+      ctx.strokeStyle = "rgba(255,206,140,.35)";
+      ctx.lineWidth = .09;
+      ctx.stroke(VEINS);
     }),
     petal: drifting(l => {
       const s = l.s * 1.15;
@@ -374,7 +399,7 @@ void main(){
       });
       run();
     },
-    wear, prepare, build,
+    wear, prepare, build, source: frag,
     /** A still picture of each water, one after the other so that nothing stutters.
      *  `on`: whether somebody is still looking. */
     async pictures(all, on) {
