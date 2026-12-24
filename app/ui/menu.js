@@ -28,17 +28,17 @@ const moves = r => r.down > 0 || r.up > 0;
 
 /** id, name, which ones, only there if it has some */
 const KINDS = [
-  ["all", "All", () => true],
-  ["down", "Downloading", r => r.state === "downloading" || r.state === "asking"],
-  ["share", "Sharing", r => r.state === "sharing"],
-  ["full", "Finished", r => r.ppm >= 1e6],
-  ["active", "Active now", moves],
-  ["rest", "Stopped", r => r.state === "paused" || r.state === "done"],
-  ["wait", "Waiting", r => r.state === "queued", true],
-  ["choose", "Waiting for you", r => r.state === "choose", true],
-  ["check", "Checking", r => r.state === "checking", true],
-  ["stuck", "Standing still", r => (r.state === "downloading" || r.state === "asking") && !(r.down > 0), true],
-  ["bad", "Problems", r => r.state === "error", true],
+  ["all", T("All"), () => true],
+  ["down", T("Downloading"), r => r.state === "downloading" || r.state === "asking"],
+  ["share", T("Sharing"), r => r.state === "sharing"],
+  ["full", T("Finished"), r => r.ppm >= 1e6],
+  ["active", T("Active now"), moves],
+  ["rest", T("Stopped"), r => r.state === "paused" || r.state === "done"],
+  ["wait", T("Waiting"), r => r.state === "queued", true],
+  ["choose", T("Waiting for you"), r => r.state === "choose", true],
+  ["check", T("Checking"), r => r.state === "checking", true],
+  ["stuck", T("Standing still"), r => (r.state === "downloading" || r.state === "asking") && !(r.down > 0), true],
+  ["bad", T("Problems"), r => r.state === "error", true],
 ];
 let place = "list", filter = { state: "all", label: null, host: null }, allHosts = false, menuKey = "";
 const quiet = r => r.hosts.length > 0 && !r.trackerOk && !isOff(r) && r.state !== "queued";
@@ -64,7 +64,7 @@ function go(where) {
   for (const e of ["quick", "views"]) $(e).hidden = !isList;
   $("sort").hidden = !isList || looks === "table";
   $("find").hidden = where === "stats";
-  $("q").placeholder = where === "history" ? "Search your history" : "Search";
+  $("q").placeholder = where === "history" ? T("Search your history") : T("Search");
   $("q").value = query = "";
   clearInterval(statsTimer);
   if (where === "stats") { showStats(); statsTimer = setInterval(() => { if (!document.hidden) showStats(true); }, 3000); }
@@ -102,19 +102,19 @@ function drawMenu() {
   const some = [];
   KINDS.forEach(([id, name, , rare], i) => { if (!rare || n[i] || filter.state === id) some.push(["state", id, name, id, n[i]]); });
   if (labels.size) {
-    some.push("Labels", ...[...labels].sort((a, b) => byName.compare(a[0], b[0])).map(([l, c]) => ["label", l, l, null, c]));
-    if (plain) some.push(["label", "", "Without a label", "label", plain]);
+    some.push(T("Labels"), ...[...labels].sort((a, b) => byName.compare(a[0], b[0])).map(([l, c]) => ["label", l, l, null, c]));
+    if (plain) some.push(["label", "", T("Without a label"), "label", plain]);
   }
   if (rows.size) {
-    some.push("Trackers");
-    if (silent || filter.host === "\n") some.push(["host", "\n", "Not answering", "bad", silent]);
-    if (bare || filter.host === "") some.push(["host", "", "No trackers", "bare", bare]);
+    some.push(T("Trackers"));
+    if (silent || filter.host === "\n") some.push(["host", "\n", T("Not answering"), "bad", silent]);
+    if (bare || filter.host === "") some.push(["host", "", T("No trackers"), "bare", bare]);
     const all = [...hosts].sort((a, b) => b[1] - a[1] || byName.compare(a[0], b[0])), few = 8;
     all.slice(0, allHosts ? 300 : few).forEach(([t, c]) => some.push(["host", t, t, "tracker", c]));
-    if (all.length > few) some.push(["more", "", allHosts ? "Show fewer" : `Show ${all.length - few} more`, "more", null]);
+    if (all.length > few) some.push(["more", "", allHosts ? T("Show fewer") : TN(all.length - few, "Show 1 more", "Show {n} more"), "more", null]);
   }
   const pinned = some.length;
-  some.push(["go", "stats", "Statistics", "stats", null], ["go", "history", "History", "history", null]);
+  some.push(["go", "stats", T("Statistics"), "stats", null], ["go", "history", T("History"), "history", null]);
   const key = JSON.stringify(some.map(x => typeof x === "string" ? x : x.slice(0, 3))), nav = $("menu");
   if (key !== menuKey) {
     menuKey = key;
@@ -127,12 +127,12 @@ function drawMenu() {
         onclick: () => part === "go" ? go(v) : part === "more" ? (allHosts = !allHosts, drawMenu()) : choose(part, v),
         oncontextmenu: part === "label" && v ? ev => {
           ev.preventDefault();
-          menu(ev.clientX, ev.clientY, [{ name: `Delete the label “${v}”`, danger: true, run: () => setLabel([...rows.values()].filter(labelTest(v)).map(r => r.id), v, false) }]);
+          menu(ev.clientX, ev.clientY, [{ name: T("Delete the label “{label}”", { label: v }), danger: true, run: () => setLabel([...rows.values()].filter(labelTest(v)).map(r => r.id), v, false) }]);
         } : null,
       }, pic ? icon(pic) : h("i.dot", { style: `background:${dot(v)}` }), h("span.n", {}, name), h("span.c"));
     }), scroll = h("div.scroll", {}, all.slice(0, pinned));
     const fold = () => localStorage.setItem("narrow", document.body.classList.toggle("narrow") ? "1" : "");
-    nav.replaceChildren(scroll, h("div.pinned", {}, all.slice(pinned)), h("button.mi.fold", { title: "Wide or narrow menu", "aria-label": "Wide or narrow menu", onclick: fold }, icon("fold"), h("span.n", {}, "Make narrow")));
+    nav.replaceChildren(scroll, h("div.pinned", {}, all.slice(pinned)), h("button.mi.fold", { title: T("Wide or narrow menu"), "aria-label": T("Wide or narrow menu"), onclick: fold }, icon("fold"), h("span.n", {}, T("Make narrow"))));
     scroll.scrollTop = at;
     if (had) [...nav.querySelectorAll(".mi")].find(b => b.dataset.k === had)?.focus();
   }
@@ -141,7 +141,7 @@ function drawMenu() {
     const on = part === "go" ? place === v : place === "list" && (part === "state" ? filter.state === v : filter[part] === v);
     b[i].setAttribute("aria-current", on);
     b[i].classList.toggle("alarm", (v === "bad" || v === "\n") && c > 0);
-    text(b[i].lastChild, c === null ? "" : c.toLocaleString());
+    text(b[i].lastChild, c === null ? "" : c.toLocaleString(LOCALE));
   });
 }
 
@@ -157,28 +157,28 @@ function labelMenu(x, y, ids) {
       return { name: l, dot: dot(l), key: on ? "✓" : null, run: () => setLabel(ids, l, !on) };
     }),
     known.length > 0 && "-",
-    { name: "New label…", run: () => newLabel(ids) },
+    { name: T("New label…"), run: () => newLabel(ids) },
   ]);
 }
 /** Labels to give a torrent while adding it: the known ones to pick, and a new one to type. */
 function labelPicker() {
   const known = [...new Set([...rows.values()].flatMap(r => r.labels))].sort(byName.compare).slice(0, 12), on = new Set();
-  const fresh = h("input.field.tagname", { maxLength: 40, spellcheck: false, placeholder: "New label", "aria-label": "New label" });
+  const fresh = h("input.field.tagname", { maxLength: 40, spellcheck: false, placeholder: T("New label"), "aria-label": T("New label") });
   const tags = known.map(l => {
     const b = h("button.tag", { type: "button", "aria-pressed": "false", onclick: () => { const v = !on.has(l); if (v) on.add(l); else on.delete(l); b.setAttribute("aria-pressed", String(v)); } }, h("i", { style: `background:${dot(l)}` }), l);
     return b;
   });
-  return { e: h("div.tags", { role: "group", "aria-label": "Labels" }, h("span.hint", {}, "Labels"), ...tags, fresh), value: () => [...on, ...(fresh.value.trim() ? [fresh.value.trim()] : [])] };
+  return { e: h("div.tags", { role: "group", "aria-label": T("Labels") }, h("span.hint", {}, T("Labels")), ...tags, fresh), value: () => [...on, ...(fresh.value.trim() ? [fresh.value.trim()] : [])] };
 }
 
 function newLabel(ids) {
-  const name = h("input.field.wide", { autofocus: true, maxLength: 40, spellcheck: false, placeholder: "Films, Linux, for Sunday…", "aria-label": "Name of the label" });
+  const name = h("input.field.wide", { autofocus: true, maxLength: 40, spellcheck: false, placeholder: T("Films, Linux, for Sunday…"), "aria-label": T("Name of the label") });
   box(close => {
     const put = () => { if (name.value.trim()) { close(); setLabel(ids, name.value.trim(), true); } };
     name.addEventListener("keydown", ev => { if (ev.key === "Enter") put(); });
     return [
-      h("h2", {}, "New label"), h("p", {}, "A torrent can have several. They show up in the menu on the left."), h("div.inside", {}, name),
-      h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, "Cancel"), h("button.go", { onclick: put }, "Add")),
+      h("h2", {}, T("New label")), h("p", {}, T("A torrent can have several. They show up in the menu on the left.")), h("div.inside", {}, name),
+      h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, T("Cancel")), h("button.go", { onclick: put }, T("Add"))),
     ];
   });
 }
@@ -187,20 +187,20 @@ function newLabel(ids) {
 
 /** icon, what it does, run(ids), which torrents it works on */
 const QUICK = [
-  ["link", "Add a magnet link", () => magnet(), null],
-  ["search", "Search", () => search(), null],
-  ["share", "Share your own files", () => share(), null],
-  ["remove", "Remove", ids => askRemove(ids), () => true],
+  ["link", T("Add a magnet link"), () => magnet(), null],
+  ["search", T("Search"), () => search(), null],
+  ["share", T("Share your own files"), () => share(), null],
+  ["remove", T("Remove"), ids => askRemove(ids), () => true],
   "-",
-  ["play", "Start", ids => start(ids), r => isOff(r)],
-  ["pause", "Pause", ids => act(ids, "pause"), r => !isOff(r)],
-  ["folder", "Show in folder", ids => showFiles(ids[0]), () => picked.size === 1],
-  ["label", "Labels", (ids, b) => { const r = b.getBoundingClientRect(); labelMenu(r.left, r.bottom + 6, ids); }, () => true],
+  ["play", T("Start"), ids => start(ids), r => isOff(r)],
+  ["pause", T("Pause"), ids => act(ids, "pause"), r => !isOff(r)],
+  ["folder", T("Show in folder"), ids => showFiles(ids[0]), () => picked.size === 1],
+  ["label", T("Labels"), (ids, b) => { const r = b.getBoundingClientRect(); labelMenu(r.left, r.bottom + 6, ids); }, () => true],
   "q",
-  ["top", "First in the queue", ids => act(ids, "top"), r => r.place >= 0],
-  ["up", "Earlier in the queue", ids => act(ids, "up"), r => r.place >= 0],
-  ["later", "Later in the queue", ids => act(ids, "down"), r => r.place >= 0],
-  ["bottom", "Last in the queue", ids => act(ids, "bottom"), r => r.place >= 0],
+  ["top", T("First in the queue"), ids => act(ids, "top"), r => r.place >= 0],
+  ["up", T("Earlier in the queue"), ids => act(ids, "up"), r => r.place >= 0],
+  ["later", T("Later in the queue"), ids => act(ids, "down"), r => r.place >= 0],
+  ["bottom", T("Last in the queue"), ids => act(ids, "bottom"), r => r.place >= 0],
 ];
 function quick() {
   const bar = $("quick");
@@ -210,7 +210,7 @@ function quick() {
       if (typeof q === "string") { inQueue = q === "q"; bar.append(h("hr" + (inQueue ? ".queue" : ""))); continue; }
       bar.append(h("button.icon" + (inQueue ? ".queue" : ""), { title: q[1], "aria-label": q[1], onclick: ev => q[2]([...picked], ev.currentTarget) }, icon(q[0])));
     }
-    for (const [v, name] of [["flow", "Flowing list"], ["table", "Table"]]) {
+    for (const [v, name] of [["flow", T("Flowing list")], ["table", T("Table")]]) {
       $("views").append(h("button.icon", { role: "radio", title: name, "aria-label": name, "data-v": v, onclick: () => look(v) }, icon(v)));
     }
   }
@@ -220,28 +220,28 @@ function quick() {
 
 // ---------- the table ----------
 
-const when = t => t ? new Date(t * 1000).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" }) : "–";
+const when = t => t ? new Date(t * 1000).toLocaleDateString(LOCALE, { day: "numeric", month: "short", year: "numeric" }) : "–";
 const left = r => r.state === "downloading" && r.calm > 1024 ? (r.size - r.done) / r.calm : r.ppm >= 1e6 ? -1 : 1e15;
 const ratio = r => r.done > 0 ? r.uploaded / r.done : 0;
 const names = f => (a, b) => byName.compare(f(a), f(b));
 /** id, name, width, text, sorted by (one number, or two to compare), there from the start */
 const COLUMNS = [
-  ["name", "Name", "minmax(240px, 1fr)", r => r.name, names(r => r.name), true],
+  ["name", T("Name"), "minmax(240px, 1fr)", r => r.name, names(r => r.name), true],
   ["place", "#", "48px", r => r.place >= 0 ? String(r.place + 1) : "–", r => last(r), false],
-  ["size", "Size", "78px", r => r.size > 0 ? bytes(r.size) : "–", r => r.size, true],
-  ["progress", "Progress", "124px", r => percent(r.ppm) + "%", r => r.ppm, true],
-  ["state", "State", "124px", r => STATES[r.state] || "", names(r => STATES[r.state] || ""), true],
-  ["down", "Down", "84px", r => r.down > 0 ? speed(r.down) : "–", r => r.down, true],
-  ["up", "Up", "84px", r => r.up > 0 ? speed(r.up) : "–", r => r.up, true],
-  ["left", "Time left", "92px", r => r.state === "downloading" && r.calm > 1024 ? duration(left(r)) || "Very long" : "–", r => left(r), true],
-  ["seeds", "Have it all", "84px", r => String(r.seeds), r => r.seeds, false],
-  ["people", "People", "64px", r => String(r.people), r => r.people, true],
-  ["uploaded", "Shared", "78px", r => bytes(r.uploaded), r => r.uploaded, true],
-  ["ratio", "Ratio", "58px", r => r.done > 0 ? ratio(r).toFixed(2) : "–", r => ratio(r), true],
-  ["added", "Added", "98px", r => when(r.added), r => r.added, true],
-  ["finished", "Finished", "98px", r => when(r.finished), r => r.finished, false],
-  ["labels", "Labels", "150px", r => r.labels.join(", "), names(r => r.labels.join()), false],
-  ["tracker", "Tracker", "170px", r => r.hosts[0] ? r.hosts[0] + (r.hosts.length > 1 ? ` and ${r.hosts.length - 1} more` : "") : "–", names(r => r.hosts[0] || ""), false],
+  ["size", T("Size"), "78px", r => r.size > 0 ? bytes(r.size) : "–", r => r.size, true],
+  ["progress", T("Progress"), "124px", r => pct(percent(r.ppm)), r => r.ppm, true],
+  ["state", T("State"), "124px", r => STATES[r.state] || "", names(r => STATES[r.state] || ""), true],
+  ["down", T("Down||download speed or amount, a heading"), "84px", r => r.down > 0 ? speed(r.down) : "–", r => r.down, true],
+  ["up", T("Up||upload speed or amount, a heading"), "84px", r => r.up > 0 ? speed(r.up) : "–", r => r.up, true],
+  ["left", T("Time left"), "92px", r => r.state === "downloading" && r.calm > 1024 ? duration(left(r)) || T("Very long") : "–", r => left(r), true],
+  ["seeds", T("Have it all"), "84px", r => String(r.seeds), r => r.seeds, false],
+  ["people", T("People"), "64px", r => String(r.people), r => r.people, true],
+  ["uploaded", T("Shared"), "78px", r => bytes(r.uploaded), r => r.uploaded, true],
+  ["ratio", T("Ratio"), "58px", r => r.done > 0 ? decimals(ratio(r), 2) : "–", r => ratio(r), true],
+  ["added", T("Added"), "98px", r => when(r.added), r => r.added, true],
+  ["finished", T("Finished"), "98px", r => when(r.finished), r => r.finished, false],
+  ["labels", T("Labels"), "150px", r => r.labels.join(LIST), names(r => r.labels.join()), false],
+  ["tracker", T("Tracker"), "170px", r => !r.hosts[0] ? "–" : r.hosts.length > 1 ? T("{name} and {n} more", { name: r.hosts[0], n: r.hosts.length - 1 }) : r.hosts[0], names(r => r.hosts[0] || ""), false],
 ];
 const saved = (k, or) => { try { return JSON.parse(localStorage.getItem(k)) ?? or; } catch { return or; } };
 let looks = localStorage.getItem("looks") === "table" ? "table" : "flow";
@@ -285,7 +285,7 @@ function dress() {
   };
   const textFirst = ["name", "place", "state", "left", "labels", "tracker"];
   heads.replaceChildren(...cols().map(c => h("button", {
-    "data-c": c[0], title: "Right-click to choose the columns", "aria-label": `Sort by ${c[1]}`, "data-dir": tableSort[0] === c[0] ? (tableSort[1] ? "down" : "up") : null,
+    "data-c": c[0], title: T("Right-click to choose the columns"), "aria-label": T("Sort by {column}", { column: c[1] }), "data-dir": tableSort[0] === c[0] ? (tableSort[1] ? "down" : "up") : null,
     onclick: () => {
       tableSort = [c[0], tableSort[0] === c[0] ? !tableSort[1] : !textFirst.includes(c[0])];
       localStorage.setItem("tableSort", JSON.stringify(tableSort));
@@ -310,6 +310,6 @@ function fillLine(p, r, y) {
   e.setAttribute("aria-selected", picked.has(r.id));
   for (const k of p.cols) text(p.cells[k[0]], k[3](r));
   if (p.cells.name.title !== r.name) p.cells.name.title = r.name;
-  if (p.cells.state) p.cells.state.title = r.state === "error" ? r.error : "";
+  if (p.cells.state) p.cells.state.title = r.state === "error" ? S(r.error) : "";
   if (p.fill && p.ppm !== r.ppm) { p.ppm = r.ppm; p.fill.style.width = r.ppm / 10000 + "%"; }
 }

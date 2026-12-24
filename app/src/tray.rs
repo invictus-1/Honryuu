@@ -14,7 +14,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
-use super::{lock, App};
+use super::{lock, words, words::tr, App};
 
 const ID: &str = "clock";
 /// The window was sent to the tray.
@@ -152,28 +152,31 @@ fn picture(grey: bool) -> Image<'static> {
 
 fn speed(b: i64) -> String {
     let b = b.max(0) as f64;
-    match b {
-        ..1e6 => format!("{:.0} kB/s", b / 1e3),
-        ..1e7 => format!("{:.1} MB/s", b / 1e6),
-        _ => format!("{:.0} MB/s", b / 1e6),
-    }
+    let (n, unit) = match b {
+        ..1e6 => (format!("{:.0}", b / 1e3), tr("kB")),
+        ..1e7 => (format!("{:.1}", b / 1e6), tr("MB")),
+        _ => (format!("{:.0}", b / 1e6), tr("MB")),
+    };
+    // German, Spanish and Russian write 3,2.
+    let n = if (1..=3).contains(&words::now()) { n.replace('.', ",") } else { n };
+    words::fill("{amount}/s||a speed", "amount", &format!("{n} {unit}"))
 }
 
 /// What it says, and whether it's grey.
 fn says(v: &View) -> (String, bool) {
     let what = match v.light.state {
         // Locked, it says no more than the light: not even how fast it goes.
-        "up" | "silent" if crate::gate::shut() => "Working",
+        "up" | "silent" if crate::gate::shut() => tr("Working"),
         "up" | "silent" => {
             let (down, up) = v.rows.values().fold((0, 0), |(d, u), r| (d + r.down, u + r.up));
             return (format!("Honryuu\n↓ {}   ↑ {}", speed(down), speed(up)), false);
         }
-        "connecting" => "Connecting…",
-        "no-vpn" => "No VPN, everything stands still",
-        "vpn-replaced" => "Your VPN was replaced. Choose it again in Settings",
-        "failed" => "Can't get through, trying again",
-        "broken" => "Can't start. Open it to see why",
-        _ => "Starting…",
+        "connecting" => tr("Connecting…"),
+        "no-vpn" => tr("No VPN, everything stands still"),
+        "vpn-replaced" => tr("Your VPN was replaced. Choose it again in Settings"),
+        "failed" => tr("Can't get through, trying again"),
+        "broken" => tr("Can't start. Open it to see why"),
+        _ => tr("Starting…"),
     };
     (format!("Honryuu\n{what}"), true)
 }
@@ -210,18 +213,11 @@ fn put_up(app: &AppHandle, menu: &Menu<Wry>, (tip, grey): &(String, bool)) -> ta
 
 /// Puts the icon there and keeps it right. Without one, starting Honryuu again brings the window back.
 pub fn start(app: &AppHandle) -> tauri::Result<()> {
-    let slow = CheckMenuItem::with_id(app, "slow", "Slower speed", !crate::gate::shut(), false, None::<&str>)?;
-    let vpn = MenuItem::with_id(app, "vpn", "Choose your VPN again…", false, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &MenuItem::with_id(app, "open", "Open Honryuu", true, None::<&str>)?,
-            &vpn,
-            &slow,
-            &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "quit", "Close Honryuu completely", true, None::<&str>)?,
-        ],
-    )?;
+    let slow = CheckMenuItem::with_id(app, "slow", tr("Slower speed"), !crate::gate::shut(), false, None::<&str>)?;
+    let vpn = MenuItem::with_id(app, "vpn", tr("Choose your VPN again…"), false, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", tr("Open Honryuu"), true, None::<&str>)?;
+    let close = MenuItem::with_id(app, "quit", tr("Close Honryuu completely"), true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &vpn, &slow, &PredefinedMenuItem::separator(app)?, &close])?;
     app.on_menu_event(|app, e| match e.id().as_ref() {
         "open" => come_back(app),
         "vpn" => {
@@ -239,8 +235,14 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
     let app = app.clone();
     std::thread::spawn(move || {
         let mut told = false;
+        let mut language = words::now();
         loop {
             std::thread::sleep(Duration::from_secs(2));
+            // Another one was chosen in the settings.
+            if language != words::now() {
+                language = words::now();
+                let _ = (open.set_text(tr("Open Honryuu")), vpn.set_text(tr("Choose your VPN again…")), slow.set_text(tr("Slower speed")), close.set_text(tr("Close Honryuu completely")));
+            }
             let state = app.state::<App>();
             if state.closing.load(Ordering::SeqCst) {
                 return;

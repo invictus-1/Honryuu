@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::{lock, plain, App, Noted, Res, NOT_RUNNING, NO_ANSWER};
+use crate::{lock, plain, words::tr, App, Noted, Res, NOT_RUNNING, NO_ANSWER};
 
 const EVERY: Duration = Duration::from_secs(3);
 /// So many looks without the folder until we say so: a drive can need a moment after the start.
@@ -141,7 +141,7 @@ pub fn watch_set(handle: AppHandle, window: tauri::WebviewWindow, app: State<App
     if !other && !c.watch_dir.as_os_str().is_empty() {
         return switch(&app, Some(&c.watch_dir));
     }
-    let Some(p) = handle.dialog().file().set_parent(&window).set_title("Which folder should Honryuu watch?").blocking_pick_folder() else { return Ok(state(&c)) };
+    let Some(p) = handle.dialog().file().set_parent(&window).set_title(tr("Which folder should Honryuu watch?")).blocking_pick_folder() else { return Ok(state(&c)) };
     switch(&app, Some(&p.into_path().map_err(|e| e.to_string())?))
 }
 

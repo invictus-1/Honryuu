@@ -43,8 +43,8 @@ function write(p) {
   $(".n", box).textContent = Math.floor(p * 100);
   // The two places where it can really stand still.
   const still = p > real - .01, [a, b] = now === "work" ? [.75, .8] : [0, .1];
-  const line = open && still && real >= a && real < b ? "Waiting for Honryuu to save and close…"
-    : still && now === "removing" && real >= .1 && real < .5 ? "Large folders can take a few minutes…"
+  const line = open && still && real >= a && real < b ? T("Waiting for Honryuu to save and close…")
+    : still && now === "removing" && real >= .1 && real < .5 ? T("Large folders can take a few minutes…")
     : list[Math.min(list.length - 1, p * list.length | 0)];
   if ($(".line", box).textContent !== line) $(".line", box).textContent = line;
 }
@@ -73,6 +73,8 @@ function wear(w) {
   draw(() => IDEA.water(w, () => { document.documentElement.dataset.theme = w.id; }));
 }
 
+/** One more sentence behind what's there. */
+const more = (q, text) => { $(q).textContent = sentences($(q).textContent, text); };
 function say(s, text) {
   const p = $(".say", panel(s));
   p.textContent = text;
@@ -92,7 +94,7 @@ async function work(from, during, then, what, args) {
     after = () => then(r);
   } catch (e) {
     go(from);
-    say(from, String(e));
+    say(from, S(e));
   }
 }
 
@@ -102,7 +104,7 @@ async function lock(on, button, text, yes, no) {
   const ok = await invoke("lock", { on }).catch(() => false);
   all.forEach(b => { b.disabled = false; });
   text.textContent = ok ? yes : no;
-  if (ok) text.previousSibling.data = "Extra lock in Windows' firewall";
+  if (ok) text.previousSibling.data = T("Extra lock in Windows' firewall");
   button.hidden = ok;
   $(FIRST[now], panel(now)).focus({ focusVisible: false });
 }
@@ -110,8 +112,8 @@ async function lock(on, button, text, yes, no) {
 const COLOURS = { keiryu: "#1c7d94", koyo: "#d9632f", hana: "#f0a9c0", yuki: "#6aa5ee", nami: "#2e4a7d", hotaru: "#8fbf3a", unga: "#b14fe0", yogan: "#ff5a1f" };
 $("#waters0").append(...WATERS.map(w => {
   const b = document.createElement("button");
-  b.title = `${w.name}: ${w.says}`;
-  b.ariaLabel = w.name;
+  b.title = `${T(w.name)}: ${T(w.says)}`;
+  b.ariaLabel = T(w.name);
   b.dataset.id = w.id;
   b.setAttribute("role", "radio");
   b.style.background = COLOURS[w.id];
@@ -120,18 +122,18 @@ $("#waters0").append(...WATERS.map(w => {
 }));
 $$(".shut, #w-close").forEach(b => { b.onclick = () => invoke("quit"); });
 $("#w-min").onclick = () => window.__TAURI__.window.getCurrentWindow().minimize();
-$("#b-install").onclick = () => work("welcome", "work", linked => { open = false; if (linked === false) $("#done").textContent += " Windows didn't allow the shortcut. You find Honryuu in the folder AppData\\Local\\Programs."; go("done"); }, "install", { desktop: $("#desktop").checked, water: water.id });
+$("#b-install").onclick = () => work("welcome", "work", linked => { open = false; if (linked === false) more("#done", T("Windows didn't allow the shortcut. You find Honryuu in the folder AppData\\Local\\Programs.")); go("done"); }, "install", { desktop: $("#desktop").checked, water: water.id });
 $("#b-remove").onclick = () => work("ask", "removing", r => {
-  if (r.missed) $("#gone").textContent += ` ${r.missed === 1 ? "One folder" : `${r.missed} folders`} couldn't be reached, so a Windows permission for Honryuu is left on ${r.missed === 1 ? "it" : "them"}. It does nothing unless you install Honryuu again.`;
-  if (r.files) $("#gone").textContent += " Some of its own files are in use and stayed. Restart the PC, then delete the folder “Honryuu” in AppData\\Local.";
+  if (r.missed) more("#gone", TN(r.missed, "One folder couldn't be reached, so a Windows permission for Honryuu is left on it. It does nothing unless you install Honryuu again.", "{n} folders couldn't be reached, so a Windows permission for Honryuu is left on them. It does nothing unless you install Honryuu again."));
+  if (r.files) more("#gone", T("Some of its own files are in use and stayed. Restart the PC, then delete the folder “Honryuu” in AppData\\Local."));
   $("#unlock").hidden = !r.lock;
   go("gone");
 }, "uninstall", { everything: $("#everything").checked });
 $("#b-open").onclick = async () => {
-  try { await invoke("launch"); invoke("quit"); } catch (e) { say("done", String(e)); }
+  try { await invoke("launch"); invoke("quit"); } catch (e) { say("done", S(e)); }
 };
-$("#b-lock").onclick = () => lock(true, $("#b-lock"), $("#lock-text"), "Added.", "It wasn't added. Honryuu still keeps to your VPN.");
-$("#b-unlock").onclick = () => lock(false, $("#b-unlock"), $("#unlock-text"), "Removed.", "It's still there. It does no harm.");
+$("#b-lock").onclick = () => lock(true, $("#b-lock"), $("#lock-text"), T("Added."), T("It wasn't added. Honryuu still keeps to your VPN."));
+$("#b-unlock").onclick = () => lock(false, $("#b-unlock"), $("#unlock-text"), T("Removed."), T("It's still there. It does no harm."));
 // Nothing here is meant to be dragged, searched or reloaded.
 addEventListener("contextmenu", e => e.preventDefault());
 addEventListener("dragover", e => e.preventDefault());
@@ -141,21 +143,23 @@ addEventListener("keydown", e => { if (e.key === "F5" || (e.ctrlKey && "rRpPfF".
 (async () => {
   listen("progress", e => { real = Math.max(real, Math.min(.99, e.payload)); });
   const i = await invoke("info");
-  $("#cap").textContent = i.removing ? "Remove Honryuu" : "Honryuu Setup";
+  $("#cap").textContent = i.removing ? T("Remove Honryuu") : T("Honryuu Setup");
   if (i.installed !== null) {
     const same = i.installed === i.version;
-    $("#hello").textContent = same ? `Version ${i.version} is already installed. Your torrents and settings stay.` : `Updates Honryuu${i.installed ? ` from version ${i.installed}` : ""} to ${i.version}. Your torrents and settings stay.`;
-    $("#b-install").textContent = same ? "Install again" : "Update";
+    $("#hello").textContent = same ? T("Version {version} is already installed. Your torrents and settings stay.", { version: i.version })
+      : i.installed ? T("Updates Honryuu from version {old} to {version}. Your torrents and settings stay.", { old: i.installed, version: i.version }) : T("Updates Honryuu to {version}. Your torrents and settings stay.", { version: i.version });
+    $("#b-install").textContent = same ? T("Install again") : T("Update");
     $("#desktop").checked = i.desktop;
-    $("#done").textContent = "Honryuu is up to date.";
+    $("#done").textContent = T("Honryuu is up to date.");
   }
   open = i.open;
-  if (open && i.removing) $("#ask").textContent += " Honryuu is open and will be closed first.";
-  else if (open) $("#hello").textContent = i.installed === null ? "Honryuu is open. Close it completely with the icon next to the clock, then install." : `${$("#hello").textContent} Honryuu closes for a moment.`;
+  if (open && i.removing) more("#ask", T("Honryuu is open and will be closed first."));
+  else if (open && i.installed === null) $("#hello").textContent = T("Honryuu is open. Close it completely with the icon next to the clock, then install.");
+  else if (open) more("#hello", T("Honryuu closes for a moment."));
   if (i.newer) {
-    $("#hello").textContent = `Version ${i.installed} is already installed, and this setup has the older ${i.version}. There's nothing to do.`;
+    $("#hello").textContent = T("Version {new} is already installed, and this setup has the older {version}. There's nothing to do.", { new: i.installed, version: i.version });
     $(".opts", panel("welcome")).hidden = true;
-    $("#b-install").textContent = "Close";
+    $("#b-install").textContent = T("Close");
     $("#b-install").onclick = () => invoke("quit");
   }
   $("#waters0").hidden = i.removing || !i.fresh; // afterwards it's chosen in Honryuu
@@ -166,15 +170,15 @@ addEventListener("keydown", e => { if (e.key === "F5" || (e.ctrlKey && "rRpPfF".
   requestAnimationFrame(ms => { last = ms; tick(ms); requestAnimationFrame(() => invoke("show")); });
   // It's on already: here is the way to take it out, for somebody who stops using a VPN.
   if (!i.removing && await invoke("locked").catch(() => false)) {
-    $("#lock-text").textContent = "It's on. It blocks downloads over your cable and Wi-Fi, so only a VPN is left. Take it out if you don't use one.";
-    $("#b-lock").textContent = "Take it out";
-    $("#b-lock").onclick = () => lock(false, $("#b-lock"), $("#lock-text"), "Taken out.", "It's still there.");
+    $("#lock-text").textContent = T("It's on. It blocks downloads over your cable and Wi-Fi, so only a VPN is left. Take it out if you don't use one.");
+    $("#b-lock").textContent = T("Take it out");
+    $("#b-lock").onclick = () => lock(false, $("#b-lock"), $("#lock-text"), T("Taken out."), T("It's still there."));
   }
 })().catch(e => {
   pageError(e);
-  $("#hello").textContent = "Something went wrong. Restart the PC and try again.";
+  $("#hello").textContent = T("Something went wrong. Restart the PC and try again.");
   $$(".panel").forEach(p => { p.inert = p.dataset.s !== "welcome"; });
-  $("#b-install").textContent = "Close";
+  $("#b-install").textContent = T("Close");
   $("#b-install").onclick = () => invoke("quit");
   invoke("show");
 });

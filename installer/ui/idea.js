@@ -450,7 +450,7 @@ void main(){vec2 q=gl_FragCoord.xy/R;float X=q.x*${VW}.+(${VX - CX}.),Y=(${WL - 
   }
   return {
     secs: { work: 8, removing: 6 },
-    lines: { work: ["Finding the waterfall…", "Swimming up against the current…", "One more leap…", "Over the edge…"], removing: ["Coming down from the sky…", "Back into the water…", "Letting the river rest…"] },
+    lines: { work: [T("Finding the waterfall…"), T("Swimming up against the current…"), T("One more leap…"), T("Over the edge…")], removing: [T("Coming down from the sky…"), T("Back into the water…"), T("Letting the river rest…")] },
     start(api) { A = api; g = api.ctx; calm = api.calm; standing = rise(); },
     /** `then`: gives the page the new colours, in the moment the river has them too. */
     async water(w, then) {

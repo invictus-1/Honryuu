@@ -19,12 +19,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const FILES: [&str; 2] = [EXE, ENGINE];
 const FOLDERS: [&str; 1] = ["licenses"];
 /// Everything Honryuu writes into its own folder. A download folder in there isn't among them.
-const DATA: [&str; 29] = [
+const DATA: [&str; 30] = [
     "engine.conf", "engine-damaged.conf", "order.txt", "watched.txt", "port.txt", "secret.txt", "records.bin", "records.key", "records.old", "box-folders.txt", "box-granted.txt", "box-again.txt",
     "box-test-write.tmp", "status.txt", "wakes.log", "worker-errors.log", "engine.log", "engine-old.log", "test-endpoint.txt", "stop", "water.txt",
     // Since 1.0: feeds and search sources (their addresses can hold personal keys), what feeds found,
     // the window's password, the firewall lock's note and the block list.
-    "feeds.conf", "feeds-found.txt", "feeds-done.txt", "search.conf", "window password", "firewall lock.txt", "block list", "block list.txt",
+    "feeds.conf", "feeds-found.txt", "feeds-done.txt", "search.conf", "window password", "firewall lock.txt", "block list", "block list.txt", "language",
 ];
 /// "update" holds a downloaded setup.
 const DATA_FOLDERS: [&str; 3] = ["torrents", "webview", "update"];
@@ -210,7 +210,7 @@ fn link(p: &Place, at: &Path) -> io::Result<()> {
     let wrong = |e| io::Error::other(format!("{e:?}"));
     let mut l = mslnk::ShellLink::new(p.exe()).map_err(wrong)?;
     l.set_working_dir(Some(p.program.display().to_string()));
-    l.set_name(Some("Torrents, only ever through your VPN".into()));
+    l.set_name(Some(crate::words::tr("Torrents, only ever through your VPN").into()));
     l.create_lnk(at).map_err(wrong)
 }
 

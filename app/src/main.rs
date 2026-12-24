@@ -16,6 +16,9 @@ mod web;
 mod move_in;
 mod tray;
 mod watching;
+mod words;
+#[cfg(test)]
+mod words_test;
 
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
@@ -41,8 +44,17 @@ use honryuu::supervisor::{book_not_saved, grant_box, tell, Supervisor, NOT_YET};
 use honryuu::view::{Act, Command, FileRow, Info, Leaving, Light, Shared, Source};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use words::tr;
 use tauri::{window::Color, AppHandle, DragDropEvent, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
+
+/// The texts of every language but English, and the part of them for Windows' own windows (words.rs).
+const LANGUAGES: [&str; 6] = [
+    include_str!("../lang/de.json"), include_str!("../lang/es.json"), include_str!("../lang/ru.json"), include_str!("../lang/zh.json"), include_str!("../lang/ja.json"), include_str!("../lang/ko.json"),
+];
+const PART: &str = "native";
+/// The language chosen in the settings, in Honryuu's folder.
+const LANGUAGE: &str = "language";
 
 const BIGGEST: u64 = 32 * 1024 * 1024;
 /// So many torrents, or so many bytes of them, wait at most to be added.
@@ -585,7 +597,7 @@ fn first_folder() -> String {
 
 #[tauri::command(async)]
 fn pick_folder(handle: AppHandle, window: tauri::WebviewWindow) -> Res<Option<String>> {
-    let Some(p) = handle.dialog().file().set_parent(&window).set_title("Where should downloads go?").blocking_pick_folder() else { return Ok(None) };
+    let Some(p) = handle.dialog().file().set_parent(&window).set_title(tr("Where should downloads go?")).blocking_pick_folder() else { return Ok(None) };
     let p = p.into_path().map_err(|e| e.to_string())?;
     store::folder_ok(&p)?;
     Ok(Some(p.to_string_lossy().into_owned()))
@@ -638,7 +650,7 @@ fn choose(handle: AppHandle, app: State<App>, vpn: String, folder: String) -> Re
 
 #[tauri::command(async)]
 fn pick_torrents(handle: AppHandle, window: tauri::WebviewWindow, app: State<App>) -> Vec<Value> {
-    let picked = handle.dialog().file().set_parent(&window).set_title("Choose torrents").add_filter("Torrents", &["torrent"]).blocking_pick_files().unwrap_or_default();
+    let picked = handle.dialog().file().set_parent(&window).set_title(tr("Choose torrents")).add_filter(tr("Torrents"), &["torrent"]).blocking_pick_files().unwrap_or_default();
     let picked: Vec<PathBuf> = picked.into_iter().filter_map(|p| p.into_path().ok()).collect();
     let mut all = Vec::new();
     app.look_all(&picked, |some| all.extend(some));
@@ -778,7 +790,7 @@ fn block_note(home: &Path) -> Option<Value> {
 /// Reads a block list from a file the user picks, and keeps Honryuu's own copy.
 #[tauri::command(async)]
 fn block_pick(handle: AppHandle, window: tauri::WebviewWindow, app: State<App>) -> Res<Option<Value>> {
-    let picked = handle.dialog().file().set_parent(&window).set_title("Choose a block list").add_filter("Block lists", &["p2p", "dat", "txt", "list"]).add_filter("All files", &["*"]).blocking_pick_file();
+    let picked = handle.dialog().file().set_parent(&window).set_title(tr("Choose a block list")).add_filter(tr("Block lists"), &["p2p", "dat", "txt", "list"]).add_filter(tr("All files"), &["*"]).blocking_pick_file();
     let Some(p) = picked else { return Ok(None) };
     let p = p.into_path().map_err(|e| e.to_string())?;
     let big = std::fs::metadata(&p).map_err(|_| "It can't be read.".to_string())?.len();
@@ -931,7 +943,7 @@ fn remove(app: State<App>, ids: Vec<String>, files: bool) -> Res<()> {
 #[tauri::command(async)]
 fn move_to(handle: AppHandle, window: tauri::WebviewWindow, app: State<App>, ids: Vec<String>) -> Res<bool> {
     let now = ids.first().and_then(|id| lock(&app.view).rows.get(id).map(|r| r.folder.clone())).ok_or("It isn't in the list any more.")?;
-    let mut ask = handle.dialog().file().set_parent(&window).set_title("Where should it go?");
+    let mut ask = handle.dialog().file().set_parent(&window).set_title(tr("Where should it go?"));
     if !store::on_the_network(&now.to_string_lossy()) && now.is_dir() {
         ask = ask.set_directory(&now);
     }
@@ -1206,10 +1218,44 @@ fn record_problems(on: bool) -> bool {
     problems::set_on(on)
 }
 
+/// The language chosen in the settings. Empty, also for anything unknown or damaged: the same as Windows.
+fn language(home: &Path) -> String {
+    let chosen = std::fs::read(home.join(LANGUAGE)).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    words::TAGS.into_iter().find(|t| *t == chosen.trim()).unwrap_or_default().into()
+}
+
+fn keep_language(home: &Path, choice: &str) -> std::io::Result<()> {
+    let to = home.join(LANGUAGE);
+    if choice.is_empty() {
+        return match std::fs::remove_file(&to) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let new = home.join("language.tmp");
+    std::fs::write(&new, choice)?;
+    std::fs::rename(&new, &to)
+}
+
+/// The page loads itself again afterwards. The icon next to the clock looks by itself.
+#[tauri::command(async)]
+fn language_set(app: State<App>, choice: String) -> Res<()> {
+    if !choice.is_empty() && !words::TAGS.contains(&choice.as_str()) {
+        return Err("That didn't work.".into());
+    }
+    let _change = lock(&PREFERENCES);
+    keep_language(&app.home, &choice).map_err(|e| {
+        note(Problem::SettingsSave, &e);
+        format!("Couldn't save the settings: {e}")
+    })?;
+    words::speak(&choice);
+    Ok(())
+}
+
 /// An error in the page: which of our files, line and column, never its text.
 #[tauri::command(async)]
 fn page_problem(part: u8, line: u32, column: u32) {
-    const OURS: [&str; 6] = [include_str!("../ui/app.js"), include_str!("../ui/menu.js"), include_str!("../ui/book.js"), include_str!("../ui/scene.js"), include_str!("../ui/moving.js"), include_str!("../ui/waters.js")];
+    const OURS: [&str; 9] = [include_str!("../ui/app.js"), include_str!("../ui/menu.js"), include_str!("../ui/book.js"), include_str!("../ui/scene.js"), include_str!("../ui/moving.js"), include_str!("../ui/waters.js"), include_str!("../ui/words.js"), include_str!("../ui/feeds.js"), include_str!("../ui/search.js")];
     static SEEN: AtomicU32 = AtomicU32::new(0);
     let seen = SEEN.load(Ordering::Relaxed);
     if seen >= 10 {
@@ -1251,7 +1297,7 @@ fn alone_with(home: &Path) -> bool {
     let e = std::io::Error::last_os_error().raw_os_error();
     if m.is_null() && e == Some(NOT_ALLOWED) {
         // It's there, but somebody with more rights opened it.
-        let (text, title) = (honryuu::wide("Honryuu is already open, started as administrator. Close that one first."), honryuu::wide("Honryuu"));
+        let (text, title) = (honryuu::wide(tr("Honryuu is already open, started as administrator. Close that one first.")), honryuu::wide("Honryuu"));
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x40) };
         return false;
     }
@@ -1302,7 +1348,7 @@ fn wait_while_closing(home: &Path, visible: bool) {
                 unsafe { DestroyWindow(note) };
             }
             if visible {
-                let (text, title) = (honryuu::wide("Honryuu is still closing from last time and doesn't finish. Try again in a minute. If it stays this way, restart Windows."), honryuu::wide("Honryuu"));
+                let (text, title) = (honryuu::wide(tr("Honryuu is still closing from last time and doesn't finish. Try again in a minute. If it stays this way, restart Windows.")), honryuu::wide("Honryuu"));
                 unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x30) };
             }
             std::process::exit(1);
@@ -1315,7 +1361,7 @@ fn wait_while_closing(home: &Path, visible: bool) {
             const WS_EX_TOPMOST_TOOL: u32 = 0x0008 | 0x0080;
             let (w, h) = (420, 90);
             let (x, y) = unsafe { ((GetSystemMetrics(0) - w) / 2, (GetSystemMetrics(1) - h) / 2) };
-            let (class, text) = (honryuu::wide("STATIC"), honryuu::wide("Honryuu is finishing its last session\u{2026}"));
+            let (class, text) = (honryuu::wide("STATIC"), honryuu::wide(tr("Honryuu is finishing its last session…")));
             note = unsafe { CreateWindowExW(WS_EX_TOPMOST_TOOL, class.as_ptr(), text.as_ptr(), WS_POPUP | WS_VISIBLE | WS_BORDER | SS_CENTER_BOTH,
                 x, y, w, h, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
             if !note.is_null() {
@@ -1590,11 +1636,12 @@ fn main() {
     // this person, and none of them may lead one with more rights somewhere.
     if raised() {
         if !quit && !quiet {
+            words::speak(""); // nothing is read from the folder yet
             #[link(name = "user32")]
             extern "system" {
                 fn MessageBoxW(window: *mut std::ffi::c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
             }
-            let (text, title) = (honryuu::wide("Start this normally, not as administrator. Honryuu is only for your own Windows account and needs no special rights."), honryuu::wide("Honryuu"));
+            let (text, title) = (honryuu::wide(tr("Start this normally, not as administrator. Honryuu is only for your own Windows account and needs no special rights.")), honryuu::wide("Honryuu"));
             unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x30) };
         }
         std::process::exit(6);
@@ -1603,6 +1650,7 @@ fn main() {
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
     let _ = std::fs::create_dir_all(&home);
+    words::speak(&language(&home));
     // Asked to close: the closing copy is doing that already.
     if !quit {
         wait_while_closing(&home, !quiet);
@@ -1655,7 +1703,7 @@ fn main() {
             move_there,
             #[cfg(feature = "testing")]
             watching::watch_there,
-            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, stats_top, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem,
+            boot, show, backdrop, news, vpns, first_folder, pick_folder, choose, pick_torrents, add, forget, add_magnet, files_to_choose, chosen, opened, opens_state, opens_set, opens_choose, heard, close_how, startup_state, startup_set, startup_choose, act, details, priorities, remove, move_to, stop_moving, rename, show_files, settings, set, watching::watch_set, label, stats, stats_top, history, add_again, forget_history, forget_stats, problem_log, clear_problems, record_problems, page_problem, language_set,
             move_in::move_look, move_in::move_step, move_in::move_bring, move_in::move_end,
             gate::gate_shut, gate::gate_enter, gate::gate_close, gate::gate_set, firewall_forget, update::update_check, update::update_install, leak::leak_check,
             make::make_pick, make::make_torrent, make::make_stop, block_pick, block_remove, feeds::feeds_state, feeds::feeds_do,
@@ -1740,6 +1788,15 @@ fn main() {
                 .additional_browser_args(&browser)
                 .data_directory(home.join("webview"))
                 .on_navigation(|u| u.scheme() == "tauri" || u.host_str() == Some("tauri.localhost"))
+                // The page asks for its words each time it's loaded, so a new choice counts at once.
+                .on_web_resource_request({
+                    let home = home.clone();
+                    move |ask, answer| {
+                        if ask.uri().path() == "/words-now.js" {
+                            *answer.body_mut() = words::page(&language(&home), "words", "said").into();
+                        }
+                    }
+                })
                 .build()?;
             watch_for_shutdown(&window);
             let state = app.state::<App>();

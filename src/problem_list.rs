@@ -14,7 +14,7 @@ pub const APP: &str = "Honryuu";
 /// with the folders in `SOURCES`.
 pub const FILES: &[&str] = &[
     "adapters.rs", "blocklist.rs", "config.rs", "crypto.rs", "dns.rs", "feeds.rs", "feedxml.rs", "fetch.rs", "find.rs", "firewall.rs", "gate.rs", "hex.rs", "leak.rs", "lib.rs", "log.rs", "main.rs", "make.rs", "making.rs", "move_in.rs", "moving.rs", "natpmp.rs", "opens.rs", "power.rs",
-    "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs", "records.rs", "relocate.rs", "sandbox.rs", "search.rs", "sockets.rs", "startup.rs", "store.rs", "supervisor.rs", "tls.rs", "tray.rs", "update.rs", "view.rs", "wall.rs", "watch.rs", "watching.rs", "web.rs", "worker.rs",
+    "problem_list.rs", "problems.rs", "problems_test.rs", "proto.rs", "rand.rs", "records.rs", "relocate.rs", "sandbox.rs", "search.rs", "sockets.rs", "startup.rs", "store.rs", "supervisor.rs", "tls.rs", "tray.rs", "update.rs", "view.rs", "wall.rs", "watch.rs", "watching.rs", "web.rs", "words.rs", "words_test.rs", "worker.rs",
 ];
 #[cfg(test)]
 pub const SOURCES: &[&str] = &["src", "app/src"];

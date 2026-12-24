@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::{plain, App, Res};
+use crate::{plain, words::tr, App, Res};
 
 const OUTSIDE: &str = "Only what's inside your download folder can be shared: the download part may read nothing else. Move it there first.";
 
@@ -33,7 +33,7 @@ pub fn make_pick(handle: AppHandle, window: tauri::WebviewWindow, app: State<App
     if let Some(cfg) = app.config() {
         d = d.set_directory(&cfg.download_dir);
     }
-    let picked = if folder { d.set_title("Which folder should be shared?").blocking_pick_folder() } else { d.set_title("Which file should be shared?").blocking_pick_file() };
+    let picked = if folder { d.set_title(tr("Which folder should be shared?")).blocking_pick_folder() } else { d.set_title(tr("Which file should be shared?")).blocking_pick_file() };
     let Some(p) = picked else { return Ok(None) };
     let p = p.into_path().map_err(|e| e.to_string())?;
     let (real, size) = checked(&app, &p)?;
@@ -68,9 +68,9 @@ pub fn make_torrent(handle: AppHandle, window: tauri::WebviewWindow, app: State<
         .dialog()
         .file()
         .set_parent(&window)
-        .set_title("Where should the torrent file go?")
+        .set_title(tr("Where should the torrent file go?"))
         .set_file_name(making::file_name(&real))
-        .add_filter("Torrent", &["torrent"])
+        .add_filter(tr("Torrents"), &["torrent"])
         .blocking_save_file()
         .and_then(|p| p.into_path().ok());
     let saved = match &save {

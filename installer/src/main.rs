@@ -13,6 +13,15 @@ mod steps;
 #[cfg(test)]
 mod tests;
 mod webview2;
+#[path = "../../app/src/words.rs"]
+mod words;
+
+/// Only the setup's part of them (build.rs).
+const LANGUAGES: [&str; 6] = [
+    include_str!(concat!(env!("OUT_DIR"), "/de.json")), include_str!(concat!(env!("OUT_DIR"), "/es.json")), include_str!(concat!(env!("OUT_DIR"), "/ru.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/zh.json")), include_str!(concat!(env!("OUT_DIR"), "/ja.json")), include_str!(concat!(env!("OUT_DIR"), "/ko.json")),
+];
+const PART: &str = "setup";
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +32,7 @@ use tauri::{window::Color, AppHandle, Emitter, Manager, WebviewUrl, WebviewWindo
 
 use place::{Place, UNINSTALLER};
 use steps::Stop;
+use words::tr;
 
 struct Setup {
     place: Place,
@@ -61,19 +71,22 @@ fn raised() -> bool {
 
 /// A plain message of Windows, for when there's no window of ours. True if they said yes.
 fn tell(text: &str, ask: bool) -> bool {
-    use windows::{core::{w, HSTRING}, Win32::UI::WindowsAndMessaging::*};
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Honryuu Setup"), if ask { MB_YESNO | MB_ICONQUESTION } else { MB_OK | MB_ICONWARNING }) == IDYES }
+    use windows::{core::HSTRING, Win32::UI::WindowsAndMessaging::*};
+    unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(tr("Honryuu Setup")), if ask { MB_YESNO | MB_ICONQUESTION } else { MB_OK | MB_ICONWARNING }) == IDYES }
 }
 
 fn me() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
 }
 
+const LINKED: &str = "A folder or shortcut is linked or can't be checked. Check Honryuu's folders and shortcuts before trying again.";
+
+/// In English: the page puts it into the language.
 fn say(e: Stop) -> String {
     match e {
         Stop::Open => "Honryuu is still open. Close it completely with the icon next to the clock, then try again.".into(),
         Stop::Moving => "Honryuu was interrupted while it moved a torrent. Open it once so it can finish, then try again. Or remove it without deleting the list.".into(),
-        Stop::Link => "A folder or shortcut is linked or can't be checked. Check Honryuu's folders and shortcuts before trying again.".into(),
+        Stop::Link => LINKED.into(),
         Stop::Newer => "A newer Honryuu is already installed. Remove it first if you really want this older one.".into(),
         Stop::Other(s) => s,
     }
@@ -173,6 +186,7 @@ fn main() {
     // some folders others could swap it meanwhile. The uninstaller has to move itself away.
     let own = if uninstaller { None } else { Some(payload::patient(|| steps::hold(&me()))) };
     let _ = std::env::set_current_dir(std::env::temp_dir());
+    words::speak(""); // Windows' own
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     // Started by ourselves, as administrator, for this one thing.
@@ -193,26 +207,29 @@ fn main() {
     let silent = has("--silent") || has("/S");
     if matches!(own, Some(Err(_))) {
         if !silent {
-            tell("Another program is using this setup file. Close it, or copy the file to another folder, then try again.", false);
+            tell(tr("Another program is using this setup file. Close it, or copy the file to another folder, then try again."), false);
         }
         std::process::exit(1);
     }
     if raised() {
         if !silent {
-            tell("Start this normally, not as administrator. Honryuu is only for your own Windows account and needs no special rights.", false);
+            tell(tr("Start this normally, not as administrator. Honryuu is only for your own Windows account and needs no special rights."), false);
         }
         std::process::exit(6);
     }
     if let Err(reason) = steps::no_detour(&place, is_admin()) {
         if !silent {
-            tell(&say(reason), false);
+            tell(tr(match reason {
+                Stop::Link => LINKED,
+                _ => "Something went wrong. Restart the PC and try again.",
+            }), false);
         }
         std::process::exit(1);
     }
     // Two setups at once would write the same files.
     let Some(_alone) = steps::Held::get(&format!("{}-setup", honryuu::lock_name(&place.program.with_extension("setup")))) else {
         if !silent {
-            tell("The setup is already open.", false);
+            tell(tr("The setup is already open."), false);
         }
         std::process::exit(7);
     };
@@ -222,17 +239,17 @@ fn main() {
     }
     if removing && tauri::webview_version().is_err() {
         // No reason to fetch something for the window just to remove Honryuu.
-        if tell("Remove Honryuu?\n\nYour downloads, list, statistics and settings stay.", true) && quietly(&place, true) != 0 {
-            tell("Honryuu couldn't be removed. Close it completely, then try again.", false);
+        if tell(tr("Remove Honryuu?\n\nYour downloads, list, statistics and settings stay."), true) && quietly(&place, true) != 0 {
+            tell(tr("Honryuu couldn't be removed. Close it completely, then try again."), false);
         }
         std::process::exit(0);
     }
-    if !webview2::ensure("Honryuu Setup", false) {
+    if !webview2::ensure(tr("Honryuu Setup"), false) {
         std::process::exit(1);
     }
     // Without this, a window that can't be made would just be nothing at all.
     std::panic::set_hook(Box::new(|_| {
-        tell("Something went wrong, and the setup has to close. Restart the PC and try again.", false);
+        tell(tr("Something went wrong, and the setup has to close. Restart the PC and try again."), false);
     }));
     let cache = std::env::temp_dir().join(format!("honryuu-setup-{}", std::process::id()));
     let folder = cache.clone();
@@ -246,7 +263,7 @@ fn main() {
             #[cfg(feature = "testing")]
             browser.push_str(" --remote-debugging-port=9378");
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
-                .title(if removing { "Remove Honryuu" } else { "Honryuu Setup" })
+                .title(if removing { tr("Remove Honryuu") } else { tr("Honryuu Setup") })
                 .inner_size(860.0, 560.0)
                 .resizable(false)
                 .maximizable(false)
@@ -257,6 +274,11 @@ fn main() {
                 .background_color(Color(7, 22, 29, 255))
                 .additional_browser_args(&browser)
                 .data_directory(folder)
+                .on_web_resource_request(|ask, answer| {
+                    if ask.uri().path() == "/words-now.js" {
+                        *answer.body_mut() = words::page("", "setup", "setup").into();
+                    }
+                })
                 .build()?;
             alt::opens_no_menu(&window);
             // On a small screen with large writing the window wouldn't fit.
