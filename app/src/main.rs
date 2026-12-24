@@ -1487,6 +1487,13 @@ mod tests {
     }
 
     #[test]
+    fn run_as_administrator_is_refused_and_nothing_else() {
+        assert!(refused(Some(2)) && refused(None));
+        // UAC off or the built-in administrator, and the normal start.
+        assert!(!refused(Some(1)) && !refused(Some(3)));
+    }
+
+    #[test]
     fn settings_that_cant_be_saved_dont_stop_the_downloads() {
         use std::os::windows::fs::OpenOptionsExt;
         let app = made_up();
@@ -1529,10 +1536,56 @@ mod tests {
     }
 }
 
+/// Whether somebody chose "Run as administrator", while their other programs have fewer rights. False
+/// where Windows gives every program those rights: with UAC off, or in the built-in administrator's account.
+fn raised() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(token: *mut c_void, what: i32, into: *mut c_void, room: u32, size: *mut u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+    const TOKEN_QUERY: u32 = 8;
+    const TOKEN_ELEVATION_TYPE: i32 = 18;
+    let (mut token, mut kind, mut size) = (std::ptr::null_mut(), 0i32, 0);
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return true;
+        }
+        let asked = GetTokenInformation(token, TOKEN_ELEVATION_TYPE, (&raw mut kind).cast(), 4, &mut size);
+        CloseHandle(token);
+        refused((asked != 0).then_some(kind))
+    }
+}
+
+/// Windows' word for it: 1 = everything here has the same rights, 2 = raised by hand, 3 = the normal,
+/// lower ones. None = Windows didn't say.
+fn refused(kind: Option<i32>) -> bool {
+    !matches!(kind, Some(1 | 3))
+}
+
 fn main() {
     // `args()` would give up on a file name that isn't proper Unicode.
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let opens::Start { home: own_home, quit, quiet, .. } = opened_with(&args);
+    // Before anything is written or started: the list and the settings can be changed by any program of
+    // this person, and none of them may lead one with more rights somewhere.
+    if raised() {
+        if !quit && !quiet {
+            #[link(name = "user32")]
+            extern "system" {
+                fn MessageBoxW(window: *mut std::ffi::c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
+            }
+            let (text, title) = (honryuu::wide("Start this normally, not as administrator. Honryuu is only for your own Windows account and needs no special rights."), honryuu::wide("Honryuu"));
+            unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x30) };
+        }
+        std::process::exit(6);
+    }
     WITH_WINDOWS.store(quiet, Ordering::SeqCst);
     let alone = own_home.is_some();
     let home = own_home.unwrap_or_else(|| PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("Honryuu"));
