@@ -1549,6 +1549,10 @@ fn main() {
                 let app = app.handle().clone();
                 std::thread::spawn(move || watch_firewall(app));
             }
+            {
+                let home = home.clone();
+                std::thread::spawn(move || update::clear_old(&home, Duration::from_secs(3600)));
+            }
             // Switched on once, and the program has moved since.
             if !alone {
                 if let Ok(exe) = std::env::current_exe() {

@@ -192,6 +192,31 @@ fn folder(home: &Path) -> PathBuf {
     home.join("update")
 }
 
+/// Setups that earlier updates left behind. Only what `save_new` makes, and nothing behind a link.
+/// The one that's still running stays: the next start takes it.
+pub fn clear_old(home: &Path, age: Duration) {
+    use std::os::windows::fs::MetadataExt;
+    let plain = |p: &Path| fs::symlink_metadata(p).ok().filter(|m| m.file_attributes() & 0x400 == 0);
+    let dir = folder(home);
+    if plain(&dir).is_none_or(|m| !m.is_dir()) {
+        return;
+    }
+    for d in fs::read_dir(&dir).into_iter().flatten().flatten().map(|d| d.path()) {
+        let ours = d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+        let old = plain(&d).is_some_and(|m| m.is_dir() && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|a| a >= age)));
+        if !ours || !old {
+            continue;
+        }
+        for f in fs::read_dir(&d).into_iter().flatten().flatten().map(|f| f.path()) {
+            let setup = f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("Honryuu-Setup-") && n.ends_with(".exe"));
+            if setup && plain(&f).is_some_and(|m| m.is_file()) {
+                let _ = fs::remove_file(&f);
+            }
+        }
+        let _ = fs::remove_dir(&d); // only works on an empty one
+    }
+}
+
 /// Fetches the setup the last check found, checks it, and starts it. The setup closes Honryuu,
 /// updates it and opens it again.
 #[tauri::command(async)]
@@ -291,6 +316,27 @@ mod tests {
 
     const DATA: &[u8] = include_bytes!("../tests-data/signature-test.txt");
     const SIG: &str = include_str!("../tests-data/signature-test.txt.sig");
+
+    #[test]
+    fn earlier_setups_are_cleared_away() {
+        let home = std::env::temp_dir().join(format!("honryuu-update-{}", honryuu::rand::name()));
+        fs::create_dir_all(&home).unwrap();
+        let (one, guards) = save_new(&folder(&home), "9.0.0", b"old").unwrap();
+        drop(guards);
+        let kept = folder(&home).join("mine");
+        fs::create_dir(&kept).unwrap();
+        fs::write(kept.join("Honryuu-Setup-1.exe"), "x").unwrap();
+        let (two, guards) = save_new(&folder(&home), "9.0.1", b"with something else").unwrap();
+        drop(guards);
+        let note = two.with_file_name("note.txt");
+        fs::write(&note, "x").unwrap();
+        clear_old(&home, Duration::from_secs(3600));
+        assert!(one.is_file() && two.is_file(), "one that's just been fetched stays");
+        clear_old(&home, Duration::ZERO);
+        assert!(!one.parent().unwrap().exists() && !two.exists());
+        assert!(note.is_file() && kept.join("Honryuu-Setup-1.exe").is_file(), "only what an update made");
+        fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn only_the_suites_signature_counts() {
