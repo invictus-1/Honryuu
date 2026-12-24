@@ -499,6 +499,7 @@ fn show(window: tauri::WebviewWindow) {
     let minimize = FIRST_SHOW.swap(false, Ordering::SeqCst) && WITH_WINDOWS.load(Ordering::SeqCst)
         && lock(&FRAME).as_ref().is_some_and(|f| f.minimized);
     let _ = window.show();
+    tray::unhide(&window);
     if minimize {
         let _ = window.minimize();
     } else {

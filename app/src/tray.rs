@@ -51,7 +51,32 @@ pub fn come_back(app: &AppHandle) {
     AWAY.store(false, Ordering::SeqCst);
     draws(app, true);
     if let Some(w) = app.get_webview_window("main") {
-        let _ = (w.show(), w.unminimize(), w.set_focus());
+        let _ = w.show();
+        unhide(&w);
+        let _ = (w.unminimize(), w.set_focus());
+    }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    fn ShowWindow(hwnd: *mut std::ffi::c_void, how: i32) -> i32;
+}
+
+/// Another program can hide the window behind Tauri's back. Tauri still counts it as shown then, and
+/// its show() does nothing.
+pub fn unhide(w: &tauri::WebviewWindow) {
+    if let Ok(h) = w.hwnd() {
+        show_hidden(h.0.cast());
+    }
+}
+
+fn show_hidden(hwnd: *mut std::ffi::c_void) {
+    const SW_SHOW: i32 = 5;
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
     }
 }
 
@@ -257,6 +282,24 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_window_hidden_by_others_comes_back() {
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: *mut c_void, menu: *mut c_void, instance: *mut c_void, param: *mut c_void) -> *mut c_void;
+            fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        }
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let none = std::ptr::null_mut();
+        // Off every screen, never in the taskbar, never in front: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP.
+        let w = unsafe { CreateWindowExW(0x0800_0080, class.as_ptr(), std::ptr::null(), 0x8000_0000, -30000, -30000, 1, 1, none, none, none, none) };
+        assert!(!w.is_null() && unsafe { super::IsWindowVisible(w) } == 0);
+        super::show_hidden(w);
+        assert!(unsafe { super::IsWindowVisible(w) } != 0);
+        unsafe { DestroyWindow(w) };
+    }
+
     #[test]
     fn speeds_in_few_words() {
         assert_eq!([-5, 0, 88_400, 3_240_000, 15_700_000].map(super::speed), ["0 kB/s", "0 kB/s", "88 kB/s", "3.2 MB/s", "16 MB/s"]);
