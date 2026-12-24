@@ -3,7 +3,9 @@
 // its colours for the rest of the window are in themes.css.
 //
 // world(u, a): the picture at u (0..1 high, 0..a wide, H is the waterline).
-// water(u, a): the same below it. `mirror` is the usual one.
+// water(u, a): the same below it. `mirror` is the usual one. Without a graphics card
+// every dot works out both, so what can't be seen in moving water is left out there:
+// a world made twice, `fine` or not.
 // P: how far the water has flowed. F: how fast it flows. S: 1 = no VPN, it
 // stands still. T: time.
 "use strict";
@@ -12,7 +14,7 @@ const WATERS = (() => {
   /** Water that shows the world above it. deep: its own colour, crest: light on
    *  the waves, glint: the same under the light at `lx`, cover: how little of
    *  the world it shows, foam: what else is on it. */
-  const mirror = ({ deep, crest, glint, lx = ".79", cover = ".30", foam = "" }) => `
+  const mirror = ({ deep, crest, glint, lx = ".79", cover = ".30", foam = "", shows = "world" }) => `
 vec3 water(vec2 u,float a){
   float dep=(H-u.y)/H;float z=.10/(H-u.y+.018);
   vec2 q=vec2((u.x-a*.52)*z*1.15,z*2.4);
@@ -21,7 +23,7 @@ vec3 water(vec2 u,float a){
   float n2=fbm(vec2(q.x*5.-P*1.9,q.y*7.+4.));
   float bend=((n-.47)*.23+(n2-.47)*.07)*(.18+dep)*mix(.10,1.,live)*(.55+.65*F);
   vec2 m=vec2(u.x+bend*.55,2.*H-u.y+abs(bend)*.5+bend*.35);
-  vec3 c=world(vec2(m.x,max(m.y,H+.002)),a);
+  vec3 c=${shows}(vec2(m.x,max(m.y,H+.002)),a);
   c=mix(c,vec3(${deep}),${cover}+.25*dep);
   // crests catch the light, most of all under the moon or the sun
   float crest=smoothstep(.60,.83,n*.6+n2*.5);
@@ -29,6 +31,134 @@ vec3 water(vec2 u,float a){
   c+=vec3(${crest})*crest*live*(.13+.36*F+.30*light);
   c+=vec3(${glint})*smoothstep(.58,.74,n2)*light*.30*(.35+.65*live)*(1.-dep*.45);
   ${foam}
+  return c;
+}`;
+
+  const forest = (name, fine) => `
+vec3 ${name}(vec2 u,float a){
+  float y=u.y;
+  vec3 c=mix(vec3(.115,.235,.130),vec3(.014,.052,.040),smoothstep(H,1.,y));
+  // moonlight falls through the leaves
+  vec2 m=u-vec2(a*.60,1.02);
+  float ang=atan(m.x,-m.y);
+  float ray=smoothstep(.42,.80,${fine ? "fbm(vec2(ang*7.,T*.02))" : ".165+.65*noise(vec2(ang*7.,T*.02))"})*exp(-length(m)*1.5);
+  c+=vec3(.36,.52,.25)*ray*.75+vec3(.22,.34,.17)*exp(-length(m)*2.1)*.7;
+  // trunks, three rows deep
+  for(int i=0;i<3;i++){
+    float k=float(i),s=5.2-1.5*k,x=u.x*s+k*3.7+.10*sin(y*(3.+k)+k*2.);
+    float id=floor(x),f=abs(fract(x)-.5-(hash(vec2(id,k))-.5)*.5);
+    float w=(.055+.055*hash(vec2(id,k+5.)))*(1.+.9*smoothstep(H+.16,H,y))*step(.34-.04*k,hash(vec2(id,k+9.)));
+    vec3 t=mix(vec3(.062,.135,.085),vec3(.010,.030,.022),k*.5);
+    ${fine ? "t*=1.-.17*k*smoothstep(.45,.75,line(x*46.+1.5*sin(y*11.+x*9.),k));" : ""} // bark: a few long lines, only on the near ones
+    c=mix(c,t,smoothstep(w,w-.012*s,f)*(.80+.10*k));
+    // A fine line of light on the side of each trunk facing the clearing.
+    float inward=step(0.,(.5-fract(x))*m.x);
+    t+=vec3(.014,.024,.006)*ray;
+    c+=vec3(.15,.26,.08)*exp(-abs(w-f)*43.)*step(.01,w)*inward*(.23+ray);
+    // leaves, which only begin some way up: below that, nothing is worked out
+    float up=(y-.83)*(.9+.3*k);
+    if(up>-.42)c=mix(c,t*1.25,smoothstep(.50,.60,up+fbm(u*vec2(6.+3.*k,7.+3.*k)+k*13.)${fine ? "+.17*(noise(u*(58.+14.*k)+k*3.)-.5)" : ""})*.85);
+  }
+  // A scattering of distant lights behind the larger moving ones.
+  vec2 swarm=vec2(u.x*5.5,(y-H)*7.);
+  vec2 box=floor(swarm);
+  float l=hash(box+9.);
+  vec2 off=fract(swarm)-.5+.23*sin(vec2(18.,30.)*l+T*.4);
+  float flash=step(.46,l)*(.55+.45*sin(l*30.+T*1.5))*smoothstep(.91,.52,y);
+  c+=vec3(.71,.96,.17)*(exp(-dot(off,off)*420.)+.18*exp(-dot(off,off)*24.))*flash;
+  // reeds and long grass on the bank, each blade with a bend of its own, moving a little
+  if(y<H+.17){
+    for(int i=0;i<3;i++){
+      float k=float(i),up=y-H,bow=(line(u.x*4.+k*5.,2.)-.5)*1.5+.10*sin(T*.8+u.x*3.+k);
+      float gx=(u.x-bow*up*up*7.)*(36.+15.*k)+k*7.3,id=floor(gx),h=hash(vec2(id,13.+k));
+      float tall=(.022+.115*h*h*line(id*.13,5.+k)*1.7)*(1.-.12*k),v=up/tall;
+      float blade=smoothstep(.10,.0,abs(fract(gx)-.5+.3*(h-.5))-.20*(1.-v))*step(v,1.);
+      c=mix(c,mix(vec3(.050,.115,.055),vec3(.010,.034,.022),k*.5)+vec3(.045,.080,.020)*v*(1.-.4*k),blade*.92);
+    }
+  }
+  if(y<H+.040)c=mix(c,vec3(.012,.040,.026),smoothstep(.004,-.004,y-H-.014-.022*line(u.x*9.,4.)));
+  if(y<H+.20)c+=vec3(.16,.25,.13)*smoothstep(.15,.0,abs(y-H-.05))*${fine ? "fbm(vec2(u.x*1.1-T*.03,y*4.+2.))" : "(.165+.65*noise(vec2(u.x*1.1-T*.03,y*4.+2.)))"}*.60;
+  return c;
+}`;
+
+  const city = (name, fine) => `
+vec3 ${name}(vec2 u,float a){
+  float y=u.y;
+  vec3 c=mix(vec3(.30,.10,.31),vec3(.030,.022,.075),smoothstep(H,.98,y));
+  c+=vec3(.16,.05,.15)*${fine ? "fbm(vec2(u.x*1.2-T*.015,y*3.))" : ".47"}*smoothstep(1.,.5,y);
+  // the city goes on far behind, in the haze
+  if(y<H+.434){
+  float sk=u.x*11.,sh=hash(vec2(floor(sk),21.));
+  float far=H+.17+.26*sh*${fine ? "line(u.x*1.7,3.)" : ".5"};
+  vec2 fw=vec2(sk*7.,(y-H)*92.);
+  if(y<far+.004)c=mix(c,vec3(.105,.050,.150)+vec3(.55,.36,.30)*step(.80,hash(floor(fw)))*step(.3,fract(fw.x))*step(.35,fract(fw.y))*.55,smoothstep(.003,-.003,y-far)*.80);
+  }
+  for(int i=0;i<3;i++){
+    float k=float(i),s=4.6-.95*k,x=u.x*s+k*4.3,id=floor(x),f=fract(x);
+    float h=hash(vec2(id,k+2.)),h2=hash(vec2(id,k+7.));
+    // the nearest row leaves the middle open
+    float gap=i==2?smoothstep(.10,.16,abs((id+.5-k*4.3)/s/a-.52)):1.;
+    float top=H+(.20+.40*h)*(1.-.19*k)*mix(.25,1.,gap);
+    float house=step(y,top)*step(.006*s,f);
+    vec3 wall=mix(vec3(.135,.060,.175),vec3(.030,.020,.062),k*.5)*(.70+.65*smoothstep(H+.3,H,y));
+    vec2 w=vec2(f*(5.+floor(h2*4.)),(y-H)*(30.-5.*k)),wi=floor(w),wf=fract(w);
+    // Windows: some bright, some with only a lamp or a curtain, the dark ones just a pane.
+    if(y<=top-.02&&wf.x>=.20&&wf.x<=.80&&wf.y>=.26&&wf.y<=.76){
+    float wh=hash(wi+vec2(id*3.1,k*17.));
+    float on=step(.66-.06*k,wh),dim=.45+.75*fract(wh*37.);
+    ${fine ? "dim*=1.-.42*step(wf.y,.30+.40*fract(wh*91.))*step(.5,fract(wh*53.));dim*=1.-.55*step(abs(wf.x-.50),.035);" : "dim*=.86;"}
+    wall+=(1.-on)*vec3(.018,.022,.045);
+    wall+=mix(vec3(1.,.66,.32),vec3(.40,.72,.92),step(.74,hash(wi+id)))*on*dim*(.34+.18*k);
+    }
+    // a dark line under every floor
+    wall*=1.-.28*step(wf.y,.07);
+    // Tanks on some roofs, aerials with small red lights on others.
+    float ay=y-top,ax=(f-.30-.38*h2)/s;
+    if(ay>0.&&ay<.10){
+      if(h2>.56){
+        c=mix(c,wall,step(ay,.048)*step(abs(ax),.0025));
+        vec2 b=vec2(ax,ay-.050);
+        c+=vec3(1.,.07,.13)*(.55+.45*sin(T*1.8+h*10.))*(exp(-dot(b,b)*42000.)+.22*exp(-length(b)*70.));
+      }${fine ? `else if(h2<.34){
+        float tank=step(abs(ax),.022)*step(.010,ay)*step(ay,.036+.010*(1.-abs(ax)*40.));
+        tank=max(tank,step(abs(abs(ax)-.015),.0022)*step(ay,.012));
+        c=mix(c,wall*.75+vec3(.06,.03,.10)*smoothstep(.0,.022,-ax),tank);
+      }` : ""}
+    }
+    wall+=vec3(.26,.15,.46)*smoothstep(-.009,0.,ay);
+    wall+=vec3(.14,.21,.34)*smoothstep(.04,.014,f);
+    c=mix(c,wall,house);
+    // signs: a dark board, characters in light, a tube around it
+    if(i>0&&h2>.28){
+      vec2 p=vec2((f-.22-.5*h)/s,y-H-.085-.10*h2);float sh=.060+.075*h,sw=.017+.008*h2;
+      vec2 b=abs(p)-vec2(sw,sh);float d=max(b.x,b.y);
+      float lit=(.86+.14*sin(T*(1.5+h*3.)+h2*30.))*step(.04,fract(T*.11+h2*9.))*gap;
+      vec3 n=neon(hash(vec2(id+3.,k)));
+      c+=n*exp(-max(d,0.)*26.)*.40*lit;
+      if(d<.006){
+        ${fine ? `// each character: strokes across and down, chosen by its own number
+        float cell=sw*1.75,n0=floor((2.*sh-.010)/cell);
+        vec2 g=vec2(p.x/cell+.5,(p.y+n0*cell*.5)/cell);float gi=floor(g.y),gh=hash(vec2(gi+id*7.,k+31.));
+        vec2 q=vec2(g.x,fract(g.y))*1.25-.125;
+        float in1=step(0.,g.y)*step(g.y,n0)*step(abs(q.x-.5),.5)*step(abs(q.y-.5),.42),th=.075;
+        float across=max(step(abs(q.y-.86),th),max(step(abs(q.y-.50),th)*step(.25,gh),step(abs(q.y-.14),th)*step(fract(gh*7.),.70)));
+        float down=max(step(abs(q.x-.50),th)*step(.35,fract(gh*13.)),max(step(abs(q.x-.12),th)*step(fract(gh*29.),.62)*step(q.y,.90),step(abs(q.x-.88),th)*step(fract(gh*41.),.62)*step(q.y,.56+.4*step(.5,gh))));
+        float glyph=max(across,down)*in1;` : "float glyph=.27;"}
+        vec3 board=n*.13+vec3(.02,.01,.04);
+        c=mix(c,mix(board,mix(n,vec3(1.),.50)*1.05,glyph),smoothstep(.002,-.001,d)*max(lit,.55*gap));
+        c=mix(c,mix(n,vec3(1.),.15)*1.15,smoothstep(.0035,.0015,abs(d))*lit);
+      }
+    }
+  }
+  // Rails in front of the signs. A trace of reflected neon on the wet top.
+  float rail=1.-smoothstep(.001,.004,abs(y-H-.031));
+  c=mix(c,vec3(.21,.15,.35)+vec3(.05,.18,.20)*sin(u.x*19.),rail*.87);
+  c=mix(c,vec3(.02,.01,.05),step(.94,fract(u.x*16.))*step(y,H+.031));
+  // quay and lamps
+  c=mix(c,vec3(.025,.016,.045),smoothstep(H+.020,H+.017,y));
+  vec2 lp=vec2((fract(u.x*3.2)-.5)/3.2,y-H-.052);
+  c=mix(c,vec3(.03,.02,.05),step(abs(lp.x),.0016)*step(lp.y,0.));
+  c+=vec3(1.,.70,.40)*(exp(-dot(lp,lp)*2600.)+.30*exp(-length(lp)*28.));
   return c;
 }`;
 
@@ -433,68 +563,23 @@ vec3 picture(vec2 u,float a){
 
     {
       id: "hotaru", ja: "蛍火", name: "Fireflies", says: "A warm night deep in the forest",
-      world: `
-vec3 world(vec2 u,float a){
-  float y=u.y;
-  vec3 c=mix(vec3(.115,.235,.130),vec3(.014,.052,.040),smoothstep(H,1.,y));
-  // moonlight falls through the leaves
-  vec2 m=u-vec2(a*.60,1.02);
-  float ang=atan(m.x,-m.y);
-  float ray=smoothstep(.42,.80,fbm(vec2(ang*7.,T*.02)))*exp(-length(m)*1.5);
-  c+=vec3(.36,.52,.25)*ray*.75+vec3(.22,.34,.17)*exp(-length(m)*2.1)*.7;
-  // trunks, three rows deep
-  for(int i=0;i<3;i++){
-    float k=float(i),s=5.2-1.5*k,x=u.x*s+k*3.7+.10*sin(y*(3.+k)+k*2.);
-    float id=floor(x),f=abs(fract(x)-.5-(hash(vec2(id,k))-.5)*.5);
-    float w=(.055+.055*hash(vec2(id,k+5.)))*(1.+.9*smoothstep(H+.16,H,y))*step(.34-.04*k,hash(vec2(id,k+9.)));
-    vec3 t=mix(vec3(.062,.135,.085),vec3(.010,.030,.022),k*.5);
-    c=mix(c,t,smoothstep(w,w-.012*s,f)*(.80+.10*k));
-    // A fine line of light on the side of each trunk facing the clearing.
-    float inward=step(0.,(.5-fract(x))*m.x);
-    t+=vec3(.014,.024,.006)*ray;
-    c+=vec3(.15,.26,.08)*exp(-abs(w-f)*43.)*step(.01,w)*inward*(.23+ray);
-    // bark: a few long lines, only on the near ones
-    if(i>0)t*=1.-.17*k*smoothstep(.45,.75,noise(vec2(x*46.,y*7.)));
-    float lf=fbm(u*vec2(6.+3.*k,7.+3.*k)+k*13.)+.17*(noise(u*(58.+14.*k)+k*3.)-.5);
-    c=mix(c,t*1.25,smoothstep(.50,.60,lf+(y-.83)*(.9+.3*k))*.85);
-  }
-  // A scattering of distant lights behind the larger moving ones.
-  vec2 swarm=vec2(u.x*5.5,(y-H)*7.);
-  vec2 box=floor(swarm);
-  float l=hash(box+9.);
-  vec2 off=fract(swarm)-.5+.23*sin(vec2(18.,30.)*l+T*.4);
-  float flash=step(.46,l)*(.55+.45*sin(l*30.+T*1.5))*smoothstep(.91,.52,y);
-  c+=vec3(.71,.96,.17)*(exp(-dot(off,off)*420.)+.18*exp(-dot(off,off)*24.))*flash;
-  // reeds and long grass on the bank, each blade with a bend of its own, moving a little
-  float r3=H+.014+.022*noise(vec2(u.x*9.,4.));
-  if(y<H+.17){
-    for(int i=0;i<3;i++){
-      float k=float(i),up=y-H,bow=(noise(vec2(u.x*4.+k*5.,2.))-.5)*1.5+.10*sin(T*.8+u.x*3.+k);
-      float gx=(u.x-bow*up*up*7.)*(36.+15.*k)+k*7.3,id=floor(gx),h=hash(vec2(id,13.+k));
-      float tall=(.022+.115*h*h*noise(vec2(id*.13,5.+k))*1.7)*(1.-.12*k),v=up/tall;
-      float blade=smoothstep(.10,.0,abs(fract(gx)-.5+.3*(h-.5))-.20*(1.-v))*step(v,1.);
-      c=mix(c,mix(vec3(.050,.115,.055),vec3(.010,.034,.022),k*.5)+vec3(.045,.080,.020)*v*(1.-.4*k),blade*.92);
-    }
-  }
-  c=mix(c,vec3(.012,.040,.026),smoothstep(.004,-.004,y-r3));
-  float mist=fbm(vec2(u.x*1.1-T*.03,y*4.+2.));
-  c+=vec3(.16,.25,.13)*smoothstep(.15,.0,abs(y-H-.05))*mist*.60;
-  return c;
-}`,
+      world: forest("world", true) + forest("under", false),
       water: mirror({
-        deep: ".020,.085,.050", crest: ".55,.80,.42", glint: ".80,.95,.55", lx: ".60",
+        deep: ".020,.085,.050", crest: ".55,.80,.42", glint: ".80,.95,.55", lx: ".60", shows: "under",
         // water lilies near the banks
         foam: `
   vec2 lc=vec2(q.x*5.2,q.y*3.1),li=floor(lc);float lh=hash(li+3.);
+  float near=smoothstep(.10,.24,dep)*smoothstep(.10,.30,abs(u.x/a-.5));
+  if(near>0.&&lh>=.5){
   vec2 lf=fract(lc)-.5-(vec2(hash(li+1.),hash(li+6.))-.5)*.30;
   float lr=length(lf),la=atan(lf.y,lf.x+.0001),size=.24+.10*lh;
-  float near=smoothstep(.10,.24,dep)*smoothstep(.10,.30,abs(u.x/a-.5));
-  float pad=smoothstep(size+.03,size-.02,lr)*step(.50,lh)*near*smoothstep(.06,.14,abs(la-6.*lh+4.2));
+  float pad=smoothstep(size+.03,size-.02,lr)*near*smoothstep(.06,.14,abs(la-6.*lh+4.2));
   c=mix(c,mix(vec3(.040,.115,.055),vec3(.13,.27,.11),smoothstep(-.3,.3,lf.y-lf.x)),pad*.92);
   c+=vec3(.14,.24,.07)*pad*((1.-smoothstep(.05,.22,abs(sin(la*4.))))*.30+smoothstep(size-.09,size,lr)*.55);
   // here and there a flower on its pad, that shines a little
   vec2 lb=(lf-vec2(.02,.05))*vec2(1.,.75);float bloom=length(lb)*(1.+.35*abs(sin(atan(lb.y,lb.x+.0001)*3.5)));
   c=mix(c,mix(vec3(1.,.93,.62),vec3(.86,.93,.80),smoothstep(.02,.06,bloom)),smoothstep(.105,.075,bloom)*step(.80,lh)*near*.90);
+  }
   `,
       }),
       grey: ".95,1.05,.97", drop: "225,250,190", air: "firefly", many: 34,
@@ -504,86 +589,11 @@ vec3 world(vec2 u,float a){
       id: "unga", ja: "運河", name: "Neon canal", says: "A city in the rain, long after midnight",
       world: `
 vec3 neon(float h){ return h<.30?vec3(1.,.20,.52):h<.55?vec3(.14,.86,.95):h<.75?vec3(.66,.34,1.):h<.90?vec3(1.,.56,.18):vec3(.35,1.,.62); }
-vec3 world(vec2 u,float a){
-  float y=u.y;
-  vec3 c=mix(vec3(.30,.10,.31),vec3(.030,.022,.075),smoothstep(H,.98,y));
-  c+=vec3(.16,.05,.15)*fbm(vec2(u.x*1.2-T*.015,y*3.))*smoothstep(1.,.5,y);
-  // the city goes on far behind, in the haze
-  float sk=u.x*11.,si=floor(sk),sh=hash(vec2(si,21.));
-  float far=H+.17+.26*sh*noise(vec2(u.x*1.7,3.)),fy=(y-H)*92.;
-  vec2 fw=vec2(sk*7.,fy);
-  if(y<far+.004)c=mix(c,vec3(.105,.050,.150)+vec3(.55,.36,.30)*step(.80,hash(floor(fw)))*step(.3,fract(fw.x))*step(.35,fract(fw.y))*.55,smoothstep(.003,-.003,y-far)*.80);
-  for(int i=0;i<3;i++){
-    float k=float(i),s=4.6-.95*k,x=u.x*s+k*4.3,id=floor(x),f=fract(x);
-    float h=hash(vec2(id,k+2.)),h2=hash(vec2(id,k+7.));
-    // the nearest row leaves the middle open
-    float gap=i==2?smoothstep(.10,.16,abs((id+.5-k*4.3)/s/a-.52)):1.;
-    float top=H+(.20+.40*h)*(1.-.19*k)*mix(.25,1.,gap);
-    float house=step(y,top)*step(.006*s,f);
-    vec3 wall=mix(vec3(.135,.060,.175),vec3(.030,.020,.062),k*.5)*(.70+.65*smoothstep(H+.3,H,y));
-    vec2 w=vec2(f*(5.+floor(h2*4.)),(y-H)*(30.-5.*k)),wi=floor(w),wf=fract(w);
-    // Windows: some bright, some with only a lamp or a curtain, the dark ones just a pane.
-    float wh=hash(wi+vec2(id*3.1,k*17.)),pane=step(.20,wf.x)*step(wf.x,.80)*step(.26,wf.y)*step(wf.y,.76)*step(y,top-.02);
-    float on=step(.66-.06*k,wh),dim=.45+.75*fract(wh*37.);
-    dim*=1.-.42*step(wf.y,.30+.40*fract(wh*91.))*step(.5,fract(wh*53.));
-    dim*=1.-.55*step(abs(wf.x-.50),.035);
-    wall+=pane*(1.-on)*vec3(.018,.022,.045);
-    wall+=mix(vec3(1.,.66,.32),vec3(.40,.72,.92),step(.74,hash(wi+id)))*on*pane*dim*(.34+.18*k);
-    // a dark line under every floor
-    wall*=1.-.28*step(wf.y,.07);
-    // Tanks on some roofs, aerials with small red lights on others.
-    float ay=y-top,ax=(f-.30-.38*h2)/s;
-    if(ay>0.&&ay<.10){
-      if(h2>.56){
-        c=mix(c,wall,step(ay,.048)*step(abs(ax),.0025));
-        vec2 b=vec2(ax,ay-.050);
-        c+=vec3(1.,.07,.13)*(.55+.45*sin(T*1.8+h*10.))*(exp(-dot(b,b)*42000.)+.22*exp(-length(b)*70.));
-      }else if(h2<.34){
-        float tank=step(abs(ax),.022)*step(.010,ay)*step(ay,.036+.010*(1.-abs(ax)*40.));
-        tank=max(tank,step(abs(abs(ax)-.015),.0022)*step(ay,.012));
-        c=mix(c,wall*.75+vec3(.06,.03,.10)*smoothstep(.0,.022,-ax),tank);
-      }
-    }
-    wall+=vec3(.26,.15,.46)*smoothstep(-.009,0.,ay);
-    wall+=vec3(.14,.21,.34)*smoothstep(.04,.014,f);
-    c=mix(c,wall,house);
-    // signs: a dark board, characters in light, a tube around it
-    if(i>0&&h2>.28){
-      vec2 p=vec2((f-.22-.5*h)/s,y-H-.085-.10*h2);float sh=.060+.075*h,sw=.017+.008*h2;
-      vec2 b=abs(p)-vec2(sw,sh);float d=max(b.x,b.y);
-      float lit=(.86+.14*sin(T*(1.5+h*3.)+h2*30.))*step(.04,fract(T*.11+h2*9.))*gap;
-      vec3 n=neon(hash(vec2(id+3.,k)));
-      c+=n*exp(-max(d,0.)*26.)*.40*lit;
-      if(d<.006){
-        // each character: strokes across and down, chosen by its own number
-        float cell=sw*1.75,n0=floor((2.*sh-.010)/cell);
-        vec2 g=vec2(p.x/cell+.5,(p.y+n0*cell*.5)/cell);float gi=floor(g.y),gh=hash(vec2(gi+id*7.,k+31.));
-        vec2 q=vec2(g.x,fract(g.y))*1.25-.125;
-        float in1=step(0.,g.y)*step(g.y,n0)*step(abs(q.x-.5),.5)*step(abs(q.y-.5),.42),th=.075;
-        float across=max(step(abs(q.y-.86),th),max(step(abs(q.y-.50),th)*step(.25,gh),step(abs(q.y-.14),th)*step(fract(gh*7.),.70)));
-        float down=max(step(abs(q.x-.50),th)*step(.35,fract(gh*13.)),max(step(abs(q.x-.12),th)*step(fract(gh*29.),.62)*step(q.y,.90),step(abs(q.x-.88),th)*step(fract(gh*41.),.62)*step(q.y,.56+.4*step(.5,gh))));
-        float glyph=max(across,down)*in1;
-        vec3 board=n*.13+vec3(.02,.01,.04);
-        c=mix(c,mix(board,mix(n,vec3(1.),.50)*1.05,glyph),smoothstep(.002,-.001,d)*max(lit,.55*gap));
-        c=mix(c,mix(n,vec3(1.),.15)*1.15,smoothstep(.0035,.0015,abs(d))*lit);
-      }
-    }
-  }
-  // Rails in front of the signs. A trace of reflected neon on the wet top.
-  float rail=1.-smoothstep(.001,.004,abs(y-H-.031));
-  c=mix(c,vec3(.21,.15,.35)+vec3(.05,.18,.20)*sin(u.x*19.),rail*.87);
-  c=mix(c,vec3(.02,.01,.05),step(.94,fract(u.x*16.))*step(y,H+.031));
-  // quay and lamps
-  c=mix(c,vec3(.025,.016,.045),smoothstep(H+.020,H+.017,y));
-  vec2 lp=vec2((fract(u.x*3.2)-.5)/3.2,y-H-.052);
-  c=mix(c,vec3(.03,.02,.05),step(abs(lp.x),.0016)*step(lp.y,0.));
-  c+=vec3(1.,.70,.40)*(exp(-dot(lp,lp)*2600.)+.30*exp(-length(lp)*28.));
-  return c;
-}`,
+` + city("world", true) + city("shine", false),
       water: mirror({
         deep: ".035,.020,.075", crest: ".75,.45,.90", glint: ".95,.55,.85", lx: ".52", cover: ".06",
         // wet light, drawn out downwards
-        foam: "for(int i=0;i<3;i++){float k=float(i);c+=world(vec2(u.x+bend*(.8+.6*k),H+.03+(H-u.y)*(.30+.60*k)),a)*.17;}c*=.86;",
+        foam: "for(int i=0;i<3;i++){float k=float(i);c+=shine(vec2(u.x+bend*(.8+.6*k),H+.03+(H-u.y)*(.30+.60*k)),a)*.17;}c*=.86;",
       }),
       grey: ".92,.97,1.12", drop: "255,190,235", air: "rain", many: 90,
     },

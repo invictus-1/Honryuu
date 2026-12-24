@@ -1,7 +1,7 @@
 // Pictures of every water on its main pages, always the same moment, so two versions can be laid side by side.
 // Everything in them is made up. Needs Edge, which runs without a window and with a profile of its own.
 // node app/dev/theme-pictures.mjs <folder with ui and dev> <out folder> [waters, or all] [pages, or all] [cost]
-// cost: no pictures, but how long the graphics card takes for each scene. SOFT=1: without a graphics card.
+// cost: no pictures, but how long the graphics card takes for each scene. SOFT=1 or SOFT=warp: without a graphics card, in the two ways Windows has.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -45,7 +45,7 @@ mkdirSync(out, { recursive: true });
 
 const port = 9500 + Math.floor(Math.random() * 400);
 const edge = spawn(EDGE, ["--headless=new", "--inprivate", `--user-data-dir=${resolve(out, "profile")}`, "--no-first-run", `--remote-debugging-port=${port}`, `--window-size=${SIZE}`,
-  ...(process.env.SOFT ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : ["--use-angle=d3d11", "--enable-gpu"]), "about:blank"], { stdio: "ignore" });
+  ...(process.env.SOFT === "warp" ? ["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"] : process.env.SOFT ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : ["--use-angle=d3d11", "--enable-gpu"]), "about:blank"], { stdio: "ignore" });
 const end = setTimeout(() => { edge.kill(); console.log("took too long"); process.exit(1); }, 400e3);
 let target;
 for (let i = 0; i < 60 && !target; i++) {

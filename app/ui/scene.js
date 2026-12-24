@@ -13,6 +13,8 @@ const float H = .37;
 float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
 float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
   return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+// The same as noise(vec2(x,o)) for a whole o, at half the work.
+float line(float x,float o){float i=floor(x),f=x-i;return mix(hash(vec2(i,o)),hash(vec2(i+1.,o)),f*f*(3.-2.*f));}
 float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*noise(p);p=p*2.03+17.;a*=.5;}return s;}
 float ridge(float x,float k,float o){return fbm(vec2(x*k+o,o));}
 float stars(vec2 u){
