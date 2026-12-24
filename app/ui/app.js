@@ -1369,7 +1369,7 @@ async function turtle() {
 
 /** The list of problems has something in it. Without settings there is no other way to it. */
 let troubled = false;
-async function setup(first) {
+async function setup(first, unread) {
   let vpn = null, folder, timer, now = { vpn: null };
   if (first) folder = await invoke("first_folder");
   else { now = await invoke("settings"); vpn = now.vpn; folder = now.folder; }
@@ -1424,8 +1424,8 @@ async function setup(first) {
       } catch (e) { text(wrong, String(e)); go.disabled = false; }
     });
     return [
-      h("h2", {}, first ? "Welcome to Honryuu" : "VPN and folder"),
-      h("p", {}, first ? "A torrent app with VPN protection on by default. Two things first." : "Changing these starts the connections again."),
+      h("h2", {}, unread ? "Choose your VPN again" : first ? "Welcome to Honryuu" : "VPN and folder"),
+      h("p", {}, unread ? "Honryuu's settings can't be read, so nothing is downloaded until you choose again. Your torrents are still here." : first ? "A torrent app with VPN protection on by default. Two things first." : "Changing these starts the connections again."),
       h("div.inside", {}, h("h3", {}, "Which VPN?"), vpns, h("h3", { style: "margin-top:18px" }, "Where should downloads go?"), h("div.where", {}, where, change),
         !first && h("p.hint", { style: "margin:8px 0 0" }, "Torrents already in the list stay in their old folder."), wrong),
       h("footer", {}, h("span.left"), first ? troubled && h("button.plain", { onclick: showProblems }, "Problems") : h("button.plain", { onclick: close }, "Cancel"), go),
@@ -1445,7 +1445,11 @@ async function setup(first) {
     })));
   } else box(inside, { onclose: () => clearInterval(timer) });
   await look();
-  timer = setInterval(look, 1500);
+  timer = setInterval(async () => {
+    look();
+    // Another program only held them: then everything is as it was.
+    if (unread && !go.matches(":focus-within") && !document.querySelector(".shade") && (await invoke("boot").catch(() => ({}))).ready) location.reload();
+  }, 1500);
 }
 
 // ---------- start ----------
@@ -1524,7 +1528,7 @@ listen("looked", ev => { $("over").hidden = true; looked(ev.payload); });
     if (b.problem) toast("bad", b.problem);
     if (b.crashed) toast("info", "Last time Honryuu ended without closing. Your torrents are still here. If it keeps happening, look under Problems" + (b.ready ? " in the settings." : "."), 15000);
     if (!b.ready) troubled = await invoke("problem_log").then(l => l.list.length > 0, () => false);
-    if (b.ready) open(); else await setup(true);
+    if (b.ready) open(); else await setup(true, b.unread);
   } catch (e) { bad(e); }
   await document.fonts.ready;
   requestAnimationFrame(() => invoke("show"));

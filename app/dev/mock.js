@@ -83,7 +83,7 @@
   const answers = {
     problem_log: () => log, clear_problems: () => { if (ask.has("stuck")) return false; log.list = []; return true; }, record_problems: ({ on }) => { if (ask.has("stuck")) return false; log.on = on; log.list = []; return true; },
     page_problem: a => { (window.noted ||= []).push(a); },
-    boot: () => ({ ready: !first, version: "1.0.0", crashed: ask.has("crashed") }),
+    boot: () => ({ ready: !first, unread: first && ask.has("unread"), version: "1.0.0", crashed: ask.has("crashed") }),
     news: ({ since }) => {
       for (const r of all) if (r[2] === "downloading") { r[10] = Math.min(r[11], r[10] + r[8] / 2); r[4] = Math.floor(r[10] / r[11] * 1e6); r[8] *= .95 + Math.random() * .1; if (r[4] >= 1e6) { r[2] = "sharing"; r[8] = 0; r[13] = -1; notices.push(["good", r[1]]); } }
       const g = gone, k = notices;

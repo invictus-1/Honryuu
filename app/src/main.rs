@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use honryuu::adapters::{self, Fingerprint};
 use honryuu::blocklist;
-use honryuu::config::{Config, NUMBERS};
+use honryuu::config::{Before, Config, NUMBERS};
 use honryuu::opens::{self, is_torrent, Opened};
 use honryuu::problem_list::Problem;
 use honryuu::problems::{self, note, Detail};
@@ -181,6 +181,16 @@ impl App {
         })?
     }
 
+    /// After `stop`: saves these settings and starts with them. If they can't be saved, it goes on with
+    /// the ones it had, so nothing is less protected than before.
+    fn start_with(&self, c: &Config) -> Res<()> {
+        let r = save(c, &self.home);
+        if r.is_ok() || self.config().is_some() {
+            self.start();
+        }
+        r
+    }
+
     fn config(&self) -> Option<Config> {
         Config::load(&self.home).ok()
     }
@@ -304,7 +314,7 @@ fn save(c: &Config, home: &Path) -> Res<()> {
 }
 
 fn supervise(home: PathBuf, rx: Receiver<Command>, view: Shared, book: Book, leaving: Leaving) -> Res<()> {
-    let cfg = noted(Problem::EngineStart, Config::load(&home))?;
+    let cfg = noted(Problem::EngineStart, Config::load_patiently(&home))?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("honryuu-engine.exe");
     if !exe.is_file() {
         note(Problem::EngineMissing, Detail::None);
@@ -365,8 +375,17 @@ fn files_json(f: &[FileRow]) -> Vec<Value> {
     f.iter().take(20_000).map(|f| json!([f.index, f.size, f.done, f.prio, f.path, f.danger])).collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn boot(app: State<App>) -> Value {
+    let ready = {
+        let _change = lock(&PREFERENCES);
+        let ready = Config::load_patiently(&app.home).is_ok();
+        // Another program held them when Honryuu started, so nothing was started then.
+        if ready && lock(&app.engine).is_none() {
+            app.start();
+        }
+        ready
+    };
     // A page that was loaded again doesn't know them any more.
     lock(&app.looked).clear();
     // Chosen in the setup, and only for the very first start.
@@ -375,7 +394,7 @@ fn boot(app: State<App>) -> Value {
     if first.is_some() {
         let _ = std::fs::remove_file(&water);
     }
-    json!({ "water": first, "ready": app.config().is_some(), "version": env!("CARGO_PKG_VERSION"), "problem": lock(&app.book).problem.take(), "crashed": app.crashed.swap(false, Ordering::Relaxed) })
+    json!({ "water": first, "ready": ready, "unread": !ready && !matches!(Config::before(&app.home), Before::Nothing), "version": env!("CARGO_PKG_VERSION"), "problem": lock(&app.book).problem.take(), "crashed": app.crashed.swap(false, Ordering::Relaxed) })
 }
 
 type Bounds = (i32, i32, u32, u32);
@@ -568,11 +587,8 @@ fn pick_folder(handle: AppHandle, window: tauri::WebviewWindow) -> Res<Option<St
 #[tauri::command(async)]
 fn choose(handle: AppHandle, app: State<App>, vpn: String, folder: String) -> Res<()> {
     let _change = lock(&PREFERENCES);
-    let old = app.config();
+    let old = Config::to_change(&app.home, vpn.is_empty())?;
     let chosen = if vpn.is_empty() {
-        if old.as_ref().is_some_and(|c| !c.without_vpn()) {
-            return Err("Turn off “Only download through a VPN” in the settings instead.".into());
-        }
         Fingerprint::default()
     } else {
         Fingerprint::of(&adapters::list().into_iter().find(|a| a.guid == vpn && a.is_vpn()).ok_or("That VPN isn't there any more.")?)
@@ -601,8 +617,7 @@ fn choose(handle: AppHandle, app: State<App>, vpn: String, folder: String) -> Re
     if !app.stop(Duration::from_secs(25), false) {
         return Err(STILL_SAVING.into());
     }
-    save(&c, &app.home)?;
-    app.start();
+    app.start_with(&c)?;
     if !c.require_vpn {
         lock_in_the_way(&handle);
     }
@@ -1094,8 +1109,7 @@ fn set(handle: AppHandle, app: State<App>, name: String, value: Value) -> Res<()
         if !app.stop(Duration::from_secs(25), false) {
             return Err(STILL_SAVING.into());
         }
-        save(&c, &app.home)?;
-        app.start();
+        app.start_with(&c)?;
         if name == "require_vpn" && !c.require_vpn {
             lock_in_the_way(&handle);
         }
@@ -1439,11 +1453,80 @@ fn watch_for_shutdown(window: &tauri::WebviewWindow) {
 fn leave() {
     problems::finish();
     if let Some(app) = WINDOW.get().and_then(|w| w.try_state::<App>()) {
-        app.closing.store(true, Ordering::SeqCst); // nothing starts any more
-        save_frame(&app);
-        app.stop(Duration::from_millis(2500), true);
+        last_moment(&app);
     }
     problems::finish();
+}
+
+fn last_moment(app: &App) {
+    app.closing.store(true, Ordering::SeqCst); // nothing starts any more
+    save_frame(app);
+    app.stop(Duration::from_millis(2500), true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn made_up() -> App {
+        let home = std::env::temp_dir().join(format!("honryuu-window-{}", honryuu::rand::name()));
+        std::fs::create_dir_all(&home).unwrap();
+        App {
+            view: Arc::default(),
+            book: Arc::new(Mutex::new(Records::open(&home))),
+            home,
+            engine: Mutex::new(None),
+            looked: Mutex::default(),
+            next: AtomicU32::new(1),
+            closing: AtomicBool::new(false),
+            moving: Default::default(),
+            watching: Default::default(),
+            crashed: AtomicBool::new(false),
+            separate: true,
+        }
+    }
+
+    #[test]
+    fn settings_that_cant_be_saved_dont_stop_the_downloads() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let app = made_up();
+        let mut c = Config { download_dir: app.home.join("downloads"), ..Config::default() };
+        c.vpn.guid = "{made up}".into();
+        // The first start: without settings nothing starts.
+        std::fs::create_dir(Config::path(&app.home)).unwrap();
+        assert!(app.start_with(&c).is_err() && lock(&app.engine).is_none());
+        std::fs::remove_dir(Config::path(&app.home)).unwrap();
+        c.save(&app.home).unwrap();
+        // It can be read, but not replaced.
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(Config::path(&app.home)).unwrap();
+        c.require_vpn = false;
+        assert!(app.start_with(&c).is_err());
+        assert!(lock(&app.engine).is_some(), "it goes on");
+        assert!(app.config().unwrap().require_vpn, "with the guard it had");
+        assert!(app.stop(Duration::from_secs(10), true));
+    }
+
+    #[test]
+    fn at_a_shutdown_the_windows_place_is_saved_before_anything_slow() {
+        let app = made_up();
+        *lock(&FRAME) = Some(Frame { normal: Some((-1600, 90, 1200, 700)), screen: Some("Left".into()), maximized: true, minimized: false });
+        let (tx, rx) = mpsc::channel();
+        let file = app.home.join("window-position.json");
+        let (told, saved) = mpsc::channel();
+        // A download part that's busy when Windows says so.
+        let thread = std::thread::spawn(move || {
+            assert!(matches!(rx.recv(), Ok(Command::Quit)));
+            told.send(file.is_file()).unwrap();
+            std::thread::sleep(Duration::from_millis(3500));
+        });
+        *lock(&app.engine) = Some(Engine { tx, leaving: Leaving::default(), thread });
+        let start = std::time::Instant::now();
+        last_moment(&app);
+        assert!(saved.recv().unwrap(), "the place comes first");
+        assert!(start.elapsed() < Duration::from_millis(3400), "Windows doesn't wait");
+        let f = fs_frame(&app.home).unwrap();
+        assert!(f.normal == Some((-1600, 90, 1200, 700)) && f.screen.as_deref() == Some("Left") && f.maximized && !f.minimized);
+    }
 }
 
 fn main() {
@@ -1595,7 +1678,7 @@ fn main() {
             watch_for_shutdown(&window);
             let state = app.state::<App>();
             restore_frame(&window, &state);
-            if state.config().is_some() {
+            if Config::load_patiently(&state.home).is_ok() {
                 state.start();
             }
             watch_for_drive(app.handle());

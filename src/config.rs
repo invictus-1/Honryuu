@@ -169,6 +169,68 @@ impl Config {
     pub fn load(home: &Path) -> Result<Config, String> {
         let text = fs::read_to_string(Self::path(home))
             .map_err(|e| format!("can't read {}: {e}", Self::path(home).display()))?;
+        let c = Self::lines(&text);
+        if c.vpn.guid.is_empty() && c.require_vpn {
+            return Err("no VPN chosen yet: run `honryuu-engine choose`".into());
+        }
+        if c.download_dir.as_os_str().is_empty() {
+            return Err("no download folder set".into());
+        }
+        Ok(c)
+    }
+
+    /// The same at the start: a backup or a virus scanner that holds the file is done in a moment.
+    pub fn load_patiently(home: &Path) -> Result<Config, String> {
+        for _ in 0..30 {
+            if !matches!(Self::before(home), Before::Busy) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Self::load(home)
+    }
+
+    pub fn before(home: &Path) -> Before {
+        let bytes = match fs::read(Self::path(home)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Before::Nothing,
+            Err(_) => return Before::Busy,
+        };
+        if let Ok(c) = Self::load(home) {
+            return Before::Settings(Box::new(c));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let says = |line: &str| text.lines().any(|l| l == line);
+        let mut left = Self::lines(&text);
+        // Chosen anew by somebody. Until then the guard is wanted.
+        (left.vpn, left.require_vpn, left.download_dir) = (Fingerprint::default(), true, PathBuf::new());
+        // Nothing starts by itself or is written down because of a line that got lost.
+        (left.watch, left.watch_dir) = (false, PathBuf::new());
+        left.history &= says("history=true");
+        Before::Damaged { no_vpn: says("vpn_guid=") && says("vpn_name=") && says("require_vpn=false"), left: Box::new(left) }
+    }
+
+    /// For somebody who chooses a VPN, or none, and a folder: the settings they had, None at the first
+    /// start. Settings that are there and can't be read are never taken for a first start: they stay
+    /// where they are, or beside the new ones, and "I don't use a VPN" counts only if they say it too.
+    pub fn to_change(home: &Path, no_vpn: bool) -> Result<Option<Config>, String> {
+        match Self::before(home) {
+            Before::Nothing => Ok(None),
+            Before::Busy => Err("Honryuu's settings can't be read right now. Another program may be using them. Nothing was changed: try again in a moment.".into()),
+            Before::Settings(c) if no_vpn && !c.without_vpn() => Err("Turn off “Only download through a VPN” in the settings instead.".into()),
+            Before::Settings(c) => Ok(Some(*c)),
+            Before::Damaged { no_vpn: false, .. } if no_vpn => Err(format!(
+                "Honryuu's old settings are damaged, so it can't tell whether you had chosen a VPN, and it won't start without one. Connect your VPN and choose it here. If you never used one, close Honryuu, move the file engine.conf out of {} and open it again.",
+                home.display()
+            )),
+            Before::Damaged { left, .. } => {
+                fs::copy(Self::path(home), home.join(DAMAGED)).map_err(|_| "A copy of the old settings couldn't be kept, so nothing was changed. Is the disk full?")?;
+                Ok(Some(*left))
+            }
+        }
+    }
+
+    fn lines(text: &str) -> Config {
         let mut c = Config::default();
         for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -209,13 +271,7 @@ impl Config {
         // Older versions allowed more.
         c.active_downloads = c.active_downloads.min(MOST);
         c.active_seeds = c.active_seeds.min(MOST);
-        if c.vpn.guid.is_empty() && c.require_vpn {
-            return Err("no VPN chosen yet: run `honryuu-engine choose`".into());
-        }
-        if c.download_dir.as_os_str().is_empty() {
-            return Err("no download folder set".into());
-        }
-        Ok(c)
+        c
     }
 
     /// Whether a label can be a folder's name.
@@ -262,9 +318,66 @@ impl Config {
     }
 }
 
+/// The settings that couldn't be read any more, kept beside the new ones.
+const DAMAGED: &str = "engine-damaged.conf";
+
+/// What the file with the settings is like.
+pub enum Before {
+    /// There is none: the first start.
+    Nothing,
+    /// It's there, but another program holds it.
+    Busy,
+    /// `no_vpn`: it still says that no VPN was ever chosen. `left`: what else can be read in it.
+    Damaged { no_vpn: bool, left: Box<Config> },
+    Settings(Box<Config>),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_that_cant_be_read_are_no_first_start() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("honryuu-conf-unread-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        assert!(Config::to_change(&home, true).unwrap().is_none(), "the first start");
+        let mut c = Config { download_dir: "D:\\T".into(), down_limit: 300, history: false, watch: true, watch_dir: "D:\\New".into(), ..Config::default() };
+        (c.vpn.guid, c.vpn.friendly_name) = ("{x}".into(), "Mine".into());
+        c.save(&home).unwrap();
+        let file = Config::path(&home);
+        // Held by another program: nothing may be chosen over it.
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        assert!(Config::to_change(&home, true).is_err() && Config::to_change(&home, false).is_err());
+        drop(lock);
+        assert_eq!(Config::to_change(&home, false).unwrap().unwrap().down_limit, 300);
+        assert!(Config::to_change(&home, true).is_err(), "a VPN was chosen");
+        // Damaged. Also if just the VPN's line is gone, and the guard was off.
+        c.require_vpn = false;
+        c.save(&home).unwrap();
+        let good = fs::read(&file).unwrap();
+        let mut odd = good.clone();
+        let at = odd.windows(9).position(|w| w == b"vpn_guid=").unwrap();
+        odd[at..at + 12].fill(0xff);
+        for bad in [odd.clone(), vec![0; 300], Vec::new(), good[..40].to_vec()] {
+            fs::write(&file, &bad).unwrap();
+            assert!(Config::load(&home).is_err());
+            assert!(Config::to_change(&home, true).is_err(), "never without the VPN by itself");
+            assert_eq!(fs::read(&file).unwrap(), bad);
+            let c = Config::to_change(&home, false).unwrap().unwrap();
+            assert!(c.require_vpn && c.vpn.guid.is_empty() && !c.watch && !c.history);
+            assert_eq!(fs::read(home.join(DAMAGED)).unwrap(), bad);
+        }
+        fs::write(&file, &odd).unwrap();
+        assert_eq!(Config::to_change(&home, false).unwrap().unwrap().down_limit, 300, "what can be read stays");
+        // Somebody who never had one isn't locked out by one odd letter.
+        c.vpn = Fingerprint::default();
+        c.save(&home).unwrap();
+        fs::write(&file, [&fs::read(&file).unwrap()[..], &[0xff]].concat()).unwrap();
+        assert!(Config::load(&home).is_err() && Config::to_change(&home, true).unwrap().is_some());
+        let _ = fs::remove_dir_all(home);
+    }
 
     #[test]
     fn live_changes_cannot_undo_a_new_vpn_choice() {
