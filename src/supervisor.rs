@@ -521,6 +521,58 @@ pub fn grant_box(home: &Path, cfg: &Config, exe: &Path) -> Result<(), String> {
     fs::write(&marker, want).map_err(|e| e.to_string())
 }
 
+/// The VPN's gateway, asked for a port in a thread of its own: one that's slow or never answers must not hold up the
+/// window's clicks. Its connection is bound to the VPN like before, and it ends within a moment when this goes.
+struct PortAsk {
+    /// Own address, adapter, gateway and own port: an answer only counts for these.
+    to: (Ipv4Addr, u32, Ipv4Addr, u16),
+    answer: Receiver<Result<PortAnswer, natpmp::Error>>,
+    thread: std::thread::JoinHandle<()>,
+    told: bool,
+    enough: Leaving,
+}
+
+struct PortAnswer {
+    udp: natpmp::Mapping,
+    tcp: natpmp::Mapping,
+    /// Only for tests.
+    seen: Option<Ipv4Addr>,
+}
+
+impl PortAsk {
+    fn new(to: (Ipv4Addr, u32, Ipv4Addr, u16), test_endpoint: bool) -> PortAsk {
+        let (tx, answer) = mpsc::channel();
+        let enough = Leaving::default();
+        let stop = enough.clone();
+        let thread = std::thread::spawn(move || {
+            let (local, if_index, gw, port) = to;
+            let ask = || {
+                let sock = natpmp::vpn_udp_socket(local, if_index).map_err(natpmp::Error::Socket)?;
+                let udp = natpmp::map(&sock, gw, Proto::Udp, port, &stop)?;
+                let tcp = natpmp::map(&sock, gw, Proto::Tcp, port, &stop)?;
+                let seen = if test_endpoint { natpmp::public_address(&sock, gw, &stop).ok() } else { None };
+                Ok(PortAnswer { udp, tcp, seen })
+            };
+            let _ = tx.send(ask());
+        });
+        PortAsk { to, answer, thread, told: false, enough }
+    }
+
+    /// True once, so that nobody waits for the next look at everything.
+    fn just_answered(&mut self) -> bool {
+        !self.told && self.thread.is_finished() && {
+            self.told = true;
+            true
+        }
+    }
+}
+
+impl Drop for PortAsk {
+    fn drop(&mut self) {
+        self.enough.say(false);
+    }
+}
+
 pub struct Supervisor {
     home: PathBuf,
     cfg: Config,
@@ -547,6 +599,7 @@ pub struct Supervisor {
 
     port: Option<u16>,
     natpmp_epoch: Option<u32>,
+    port_ask: Option<PortAsk>,
     /// How often in a row we got no port.
     no_ports: u32,
     /// How often everything's progress was saved.
@@ -713,6 +766,7 @@ impl Supervisor {
             known_vpn_addrs: HashSet::new(),
             port: None,
             natpmp_epoch: None,
+            port_ask: None,
             no_ports: 0,
             saves: 0,
             last_renew: old,
@@ -2951,6 +3005,10 @@ impl Supervisor {
         }
         self.state = s;
         self.state_since = Instant::now();
+        // Only the two that ask wait for the answer.
+        if !matches!(s, State::Starting | State::Up) {
+            self.port_ask = None;
+        }
         if s == State::Up {
             self.torrents.values_mut().filter(|t| t.seen && t.told.is_none()).for_each(|t| t.told = Some(Instant::now()));
         }
@@ -3033,12 +3091,24 @@ impl Supervisor {
         if self.port.is_some() { RENEW_EVERY } else { RENEW_EVERY * (1 << self.no_ports.saturating_sub(1).min(4)) }
     }
 
-    fn natpmp_round(&mut self, a: &Adapter) -> Result<u16, natpmp::Error> {
-        let local = a.ipv4[0];
-        let gw = self.gateway(a);
-        let sock = natpmp::vpn_udp_socket(local, a.if_index).map_err(natpmp::Error::Socket)?;
-        let udp = natpmp::map(&sock, gw, Proto::Udp, self.local_port, &self.leaving)?;
-        let tcp = natpmp::map(&sock, gw, Proto::Tcp, self.local_port, &self.leaving)?;
+    /// None while it's still being asked. The answer can take many seconds, and nobody has to wait for it here.
+    fn natpmp_round(&mut self, a: &Adapter) -> Option<Result<u16, natpmp::Error>> {
+        let to = (a.ipv4[0], a.if_index, self.gateway(a), self.local_port);
+        if self.port_ask.as_ref().is_none_or(|p| p.to != to) {
+            // An answer to another question, from before the VPN changed for example, counts for nothing.
+            self.port_ask = Some(PortAsk::new(to, self.test_endpoint));
+            return None;
+        }
+        let answer = match self.port_ask.as_ref()?.answer.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Disconnected) => Err(natpmp::Error::NoAnswer),
+        };
+        self.port_ask = None;
+        Some(answer.map(|x| self.port_given(x)))
+    }
+
+    fn port_given(&mut self, PortAnswer { udp, tcp, seen }: PortAnswer) -> u16 {
         if udp.public_port != tcp.public_port {
             log!("port: the VPN gave different ports for UDP ({}) and TCP ({}); using TCP's", udp.public_port, tcp.public_port);
         }
@@ -3054,10 +3124,8 @@ impl Supervisor {
         }
         self.natpmp_epoch = Some(tcp.epoch);
         self.no_ports = 0;
-        if self.test_endpoint {
-            if let Ok(ip) = natpmp::public_address(&sock, gw, &self.leaving) {
-                let _ = fs::write(self.home.join("test-endpoint.txt"), format!("{ip}:{}", tcp.public_port));
-            }
+        if let Some(ip) = seen {
+            let _ = fs::write(self.home.join("test-endpoint.txt"), format!("{ip}:{}", tcp.public_port));
         }
         // The same port next time: the VPN then hands out the same place again
         // instead of counting a new one.
@@ -3065,7 +3133,7 @@ impl Supervisor {
             self.saved_port = self.local_port;
             store::write_whole(&self.home.join("port.txt"), self.local_port.to_string().as_bytes());
         }
-        Ok(tcp.public_port)
+        tcp.public_port
     }
 
     /// Takes another port of our own, unless the user fixed one.
@@ -3209,7 +3277,7 @@ impl Supervisor {
             }
             self.drain();
             self.move_on();
-            if self.last_tick.elapsed() >= TICK {
+            if self.last_tick.elapsed() >= TICK || self.port_ask.as_mut().is_some_and(PortAsk::just_answered) {
                 self.last_tick = Instant::now();
                 self.tick();
                 // Outside tick(), which can end early (no VPN, sleep): a search always gets its answer.
@@ -3226,6 +3294,7 @@ impl Supervisor {
     /// Windows shuts down: in about two, also with a frozen worker.
     fn finish(&mut self) {
         self.leaving.say(false); // also stopped by a file, or by a window that's gone
+        self.port_ask = None;
         if let Some(m) = &self.moving {
             m.progress.stop.store(true, Ordering::Relaxed);
         }
@@ -3440,7 +3509,8 @@ impl Supervisor {
             }
             State::Starting => {
                 if self.cfg.natpmp && self.cfg.require_vpn {
-                    match self.natpmp_round(&a) {
+                    let Some(answer) = self.natpmp_round(&a) else { return };
+                    match answer {
                         Ok(p) => {
                             if self.port != Some(p) {
                                 log!("port: the VPN forwards port {p}{}", match self.port {
@@ -3546,14 +3616,16 @@ impl Supervisor {
                 // Keep the port.
                 if self.cfg.natpmp && self.cfg.require_vpn && self.last_renew.elapsed() >= self.renew_every() {
                     let here = self.local_port;
-                    let renewed = self.natpmp_round(&a);
+                    let answer = self.natpmp_round(&a);
                     if self.leaving.asked() || !self.still_current(&a) {
                         self.go_quiet();
                         self.set_state(State::NoVpn, "changed during renewal");
                         return;
                     }
-                    match renewed {
-                        Ok(p) => {
+                    // Without an answer yet, everything else goes on.
+                    match answer {
+                        None => {}
+                        Some(Ok(p)) => {
                             self.renew_failures = 0;
                             self.renewals += 1;
                             self.last_renew = Instant::now();
@@ -3572,7 +3644,7 @@ impl Supervisor {
                                 return;
                             }
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             self.renew_failures += 1;
                             self.no_ports = self.no_ports.saturating_add(1);
                             self.last_renew = Instant::now();
@@ -4792,6 +4864,80 @@ mod attack {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A gateway that never answers holds nothing up, and an answer to an old question isn't used.
+    #[test]
+    fn the_port_is_asked_beside_everything_else() {
+        let gw = Ipv4Addr::new(127, 0, 0, 77);
+        let adapter = |ip: Ipv4Addr| {
+            let mut a = adapters::list().into_iter().find(|a| a.ipv4.contains(&Ipv4Addr::LOCALHOST)).unwrap();
+            a.ipv4 = vec![ip];
+            a
+        };
+        let (a, mut s) = (adapter(Ipv4Addr::LOCALHOST), victim());
+        s.cfg.natpmp_gateway = Some(gw);
+        let silent = std::net::UdpSocket::bind((gw, 5351)).unwrap();
+        let start = Instant::now();
+        assert!(s.natpmp_round(&a).is_none() && s.natpmp_round(&a).is_none());
+        assert!(start.elapsed() < Duration::from_millis(400), "{:?}", start.elapsed());
+        let ask = s.port_ask.take().unwrap();
+        ask.enough.say(false);
+        let from = Instant::now();
+        while !ask.thread.is_finished() {
+            assert!(from.elapsed() < Duration::from_secs(5), "it goes on asking");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(from.elapsed() < Duration::from_secs(2), "{:?}", from.elapsed());
+        // Now one that answers: port 4000 for the first, 4001 for the second and so on.
+        let answers = std::thread::spawn(move || {
+            silent.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (mut buf, mut given) = ([0u8; 64], std::collections::HashMap::new());
+            loop {
+                let from = match silent.recv_from(&mut buf) {
+                    Ok((12, from)) => from,
+                    // An answer to one that has stopped asking comes back as this.
+                    Err(e) if e.raw_os_error() == Some(10054) => continue,
+                    _ => return,
+                };
+                let n = 4000 + given.len() as u16;
+                let port = *given.entry(from.ip()).or_insert(n);
+                let mut r = [0u8; 16];
+                r[1] = 128 + buf[1];
+                r[8..10].copy_from_slice(&buf[4..6]);
+                r[10..12].copy_from_slice(&port.to_be_bytes());
+                r[15] = 60;
+                silent.send_to(&r, from).unwrap();
+            }
+        });
+        let wait = |s: &mut Supervisor, a: &Adapter| {
+            let from = Instant::now();
+            loop {
+                if let Some(r) = s.natpmp_round(a) {
+                    return r.unwrap();
+                }
+                assert!(from.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let first = wait(&mut s, &a);
+        // Asked over one address, and then the VPN has another: the first answer is thrown away.
+        assert!(s.natpmp_round(&a).is_none());
+        let from = Instant::now();
+        while !s.port_ask.as_mut().unwrap().just_answered() {
+            assert!(from.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!s.port_ask.as_mut().unwrap().just_answered(), "said once");
+        let second = wait(&mut s, &adapter(Ipv4Addr::new(127, 0, 0, 5)));
+        assert!(first != second, "{first} {second}");
+        // Asleep or without the VPN, nothing asks.
+        assert!(s.natpmp_round(&a).is_none() && s.port_ask.is_some());
+        s.set_state(State::NoVpn, "test");
+        assert!(s.port_ask.is_none());
+        let bye = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        bye.send_to(&[0], (gw, 5351)).unwrap();
+        answers.join().unwrap();
+    }
+
     /// What was added, stopped and ordered is still so after a restart.
     #[test]
     fn choices_survive() {
@@ -4827,10 +4973,75 @@ mod box_rights {
         s.contains("s-1-15-2-") || s.contains("honryuu download part") || s.contains("honryuu.engine")
     }
 
+    /// A folder for one test that goes with it, also when a check fails. One whose test was ended from outside goes at
+    /// the next run.
+    struct Passing(PathBuf);
+    impl Passing {
+        fn new(kind: &str) -> Passing {
+            let all = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+            fs::create_dir_all(&all).unwrap();
+            for old in fs::read_dir(&all).unwrap().flatten() {
+                let name = old.file_name().to_string_lossy().into_owned();
+                if let Some(id) = name.strip_prefix(kind).and_then(|n| n.strip_prefix('-')).and_then(|n| n.parse::<u32>().ok()) {
+                    if !runs(id) {
+                        drop(Passing(old.path()));
+                    }
+                }
+            }
+            Passing(all.join(format!("{kind}-{}", std::process::id())))
+        }
+    }
+    impl Drop for Passing {
+        fn drop(&mut self) {
+            // Written like this, Windows also finds "a.". Links in there go, not what's behind them.
+            let _ = fs::remove_dir_all(format!(r"\\?\{}", self.0.display()));
+        }
+    }
+
+    fn runs(id: u32) -> bool {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE}};
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+            let on = !h.is_null() && WaitForSingleObject(h, 0) != 0;
+            CloseHandle(h);
+            on
+        }
+    }
+
+    /// A folder like "a.", which the Explorer can't delete. Windows itself takes it away with the handle: also when the
+    /// test is ended from outside.
+    fn odd_folder(path: &str) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE_READ: u32 = 0x0011_0000 | 0x8000_0000;
+        const BACKUP_SEMANTICS_DELETE_ON_CLOSE: u32 = 0x0200_0000 | 0x0400_0000;
+        fs::create_dir(path).unwrap();
+        fs::OpenOptions::new().access_mode(DELETE_READ).share_mode(7).custom_flags(BACKUP_SEMANTICS_DELETE_ON_CLOSE).open(path).unwrap()
+    }
+
+    #[test]
+    fn nothing_stays_behind() {
+        let p = Passing::new("odd");
+        fs::create_dir_all(&p.0).unwrap();
+        let odd = format!(r"\\?\{}\a.", p.0.display());
+        drop(odd_folder(&odd));
+        assert!(!Path::new(&odd).exists());
+        fs::create_dir(&odd).unwrap();
+        let root = p.0.clone();
+        drop(p);
+        assert!(!root.exists());
+        // One of a test that isn't there any more: no process has an odd number.
+        let old = root.with_file_name("odd-4294967295");
+        fs::create_dir_all(old.join("in")).unwrap();
+        fs::create_dir(format!(r"\\?\{}\a.", old.display())).unwrap();
+        let _p = Passing::new("odd");
+        assert!(!old.exists());
+    }
+
     /// Removed and installed again. Not in the usual folder for tests: the box gets nothing in there.
     #[test]
     fn taken_back_and_given_again() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(format!("rights-{}", std::process::id()));
+        let passing = Passing::new("rights");
+        let root = passing.0.clone();
         let (home, own, film, other) = (root.join("home"), root.join("Own"), root.join("Mixed").join("film.mkv"), root.join("Other"));
         let (private, earlier, older, old_dl) = (root.join("Private"), root.join("Earlier"), root.join("Older"), root.join("Downloads"));
         for d in [&home.join("torrents"), &own.join("Inside"), &root.join("Mixed"), &other, &private, &earlier, &older, &old_dl] {
@@ -4852,7 +5063,7 @@ mod box_rights {
 
         // The box makes a name that Windows takes for another one, with a link behind it.
         let odd = format!(r"\\?\{}\a.", own.display());
-        fs::create_dir(&odd).unwrap();
+        let kept = odd_folder(&odd);
         assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(own.join("a")).arg(&own).output().unwrap().status.success());
         // And the download folder is reached through a link.
         let via = root.join("via");
@@ -4877,17 +5088,17 @@ mod box_rights {
         assert!(may(&own.join("Inside").join("a.bin")) && may(&film) && !may(&root.join("Mixed")) && !may(&secret) && !may(&other));
         let left = fs::read_to_string(home.join(AGAIN)).unwrap();
         assert!(left.contains("Other") && left.contains("B:\\") && !left.contains("Own") && !left.contains("film") && !may(&private), "{left}");
-        fs::remove_dir(&other).unwrap();
-        fs::remove_dir(&odd).unwrap();
-        fs::remove_dir(&via).unwrap();
-        fs::remove_dir(own.join("a")).unwrap();
-        fs::remove_dir_all(&root).unwrap();
+        assert!(Path::new(&odd).is_dir());
+        drop(kept);
+        drop(passing);
+        assert!(!root.exists());
     }
 
     /// A folder that was cut off from what's above it stays cut off, and nobody else's right changes.
     #[test]
     fn only_the_box_changes() {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(format!("cut-{}", std::process::id()));
+        let passing = Passing::new("cut");
+        let d = passing.0.clone();
         fs::create_dir_all(&d).unwrap();
         let icacls = |a: &[&str]| String::from_utf8_lossy(&std::process::Command::new("icacls").arg(&d).args(a).output().unwrap().stdout).into_owned();
         icacls(&["/inheritance:d"]);
@@ -4898,6 +5109,5 @@ mod box_rights {
         assert!(sandbox::has_own(&d, &sid).unwrap() && !icacls(&[]).contains("(I)"));
         sandbox::revoke(&d, &sid).unwrap();
         assert_eq!(icacls(&[]), before);
-        fs::remove_dir(&d).unwrap();
     }
 }

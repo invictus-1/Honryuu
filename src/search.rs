@@ -208,10 +208,15 @@ pub fn local_get(url: &str, origin: &str, most: usize) -> Result<Local, String> 
     let host = o.trim_start_matches("http://");
     let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Honryuu\r\nAccept: application/rss+xml, application/xml, application/x-bittorrent, */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
     s.write_all(ask.as_bytes()).map_err(|_| "connect")?;
+    read_answer(s, most, deadline)
+}
+
+/// What came back, read carefully.
+fn read_answer<S: Read>(s: S, most: usize, deadline: Instant) -> Result<Local, String> {
     let mut r = BufReader::new(s);
     let mut line = String::new();
     let mut head_bytes = 0usize;
-    let next_line = |r: &mut BufReader<TcpStream>, line: &mut String, total: &mut usize, limit: usize| -> Result<(), String> {
+    let next_line = |r: &mut BufReader<S>, line: &mut String, total: &mut usize, limit: usize| -> Result<(), String> {
         line.clear();
         let n = r.by_ref().take(8192).read_line(line).map_err(|_| "slow")?;
         *total += n;
@@ -355,44 +360,42 @@ mod tests {
     }
 
     #[test]
-    fn a_source_on_this_pc_is_asked_carefully() {
+    fn a_source_on_this_pc_is_asked() {
         let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
         let o = serve(ok("<rss/>"), Duration::ZERO);
         assert_eq!(local_get(&format!("{o}/api?q=x"), &o, 1000), Ok(Local::Body(b"<rss/>".to_vec())));
         // Chunked.
         let o = serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n<rs\r\n3\r\ns/>\r\n0\r\n\r\n".to_vec(), Duration::ZERO);
         assert_eq!(local_get(&format!("{o}/"), &o, 1000), Ok(Local::Body(b"<rss/>".to_vec())));
-        let o = serve(b"OTHER 200 OK\r\n\r\n".to_vec(), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("answer".into()));
-        let o = serve([&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
-            &b"1\r\nx\r\n".repeat(14000), b"0\r\n\r\n"].concat(), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/"), &o, 14000), Ok(Local::Body(vec![b'x'; 14000])));
-        // Too big, said or not said.
-        let o = serve(ok(&"x".repeat(2000)), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("big".into()));
-        let o = serve([&b"HTTP/1.1 200 OK\r\n\r\n"[..], &vec![b'x'; 5000]].concat(), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("big".into()));
-        let o = serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\n".to_vec(), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("big".into()));
-        // A size that would overflow after a first small piece: refused, not a crash.
-        let o = serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nffffffffffffffff\r\n".to_vec(), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("big".into()));
-        // Redirects: only to a magnet link.
-        let m = format!("magnet:?xt=urn:btih:{}", "a".repeat(40));
-        let o = serve(format!("HTTP/1.1 302 Found\r\nLocation: {m}\r\nContent-Length: 0\r\n\r\n").into_bytes(), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/dl/1"), &o, 1000), Ok(Local::Magnet(m)));
-        let o = serve(b"HTTP/1.1 302 Found\r\nLocation: http://evil.org/x.torrent\r\n\r\n".to_vec(), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/dl/1"), &o, 1000), Err("redirect".into()));
-        // Packed, odd, endless head.
-        let o = serve(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n".to_vec(), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("packed".into()));
-        let o = serve(b"nonsense".to_vec(), Duration::ZERO);
-        assert!(local_get(&format!("{o}/"), &o, 1000).is_err());
-        let o = serve([&b"HTTP/1.1 200 OK\r\n"[..], &b"X: y\r\n".repeat(20_000)].concat(), Duration::ZERO);
-        assert_eq!(local_get(&format!("{o}/"), &o, 1000), Err("answer".into()));
         // Only the source's own address.
         let o = serve(ok(""), Duration::ZERO);
         assert_eq!(local_get("http://127.0.0.1:1/", &o, 1000), Err("home".into()));
         assert_eq!(local_get("http://example.org/", "http://example.org", 1000), Err("home".into()));
+    }
+
+    /// Without a connection: a program like AdGuard stands between the two ends of one, for every program it hasn't
+    /// seen before (each new build of this test), and answers a broken answer with its own "502".
+    #[test]
+    fn answers_are_read_carefully() {
+        let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+        let read = |answer: Vec<u8>, most| read_answer(&answer[..], most, Instant::now() + Duration::from_secs(SECONDS));
+        assert_eq!(read(ok("<rss/>"), 1000), Ok(Local::Body(b"<rss/>".to_vec())));
+        assert_eq!(read(b"OTHER 200 OK\r\n\r\n".to_vec(), 1000), Err("answer".into()));
+        assert_eq!(read([&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"1\r\nx\r\n".repeat(14000), b"0\r\n\r\n"].concat(), 14000), Ok(Local::Body(vec![b'x'; 14000])));
+        // Too big, said or not said.
+        assert_eq!(read(ok(&"x".repeat(2000)), 1000), Err("big".into()));
+        assert_eq!(read([&b"HTTP/1.1 200 OK\r\n\r\n"[..], &vec![b'x'; 5000]].concat(), 1000), Err("big".into()));
+        assert_eq!(read(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\n".to_vec(), 1000), Err("big".into()));
+        // A size that would overflow after a first small piece: refused, not a crash.
+        assert_eq!(read(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nffffffffffffffff\r\n".to_vec(), 1000), Err("big".into()));
+        // Redirects: only to a magnet link.
+        let m = format!("magnet:?xt=urn:btih:{}", "a".repeat(40));
+        assert_eq!(read(format!("HTTP/1.1 302 Found\r\nLocation: {m}\r\nContent-Length: 0\r\n\r\n").into_bytes(), 1000), Ok(Local::Magnet(m)));
+        assert_eq!(read(b"HTTP/1.1 302 Found\r\nLocation: http://evil.org/x.torrent\r\n\r\n".to_vec(), 1000), Err("redirect".into()));
+        // Packed, odd, endless head.
+        assert_eq!(read(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n".to_vec(), 1000), Err("packed".into()));
+        assert!(read(b"nonsense".to_vec(), 1000).is_err());
+        assert_eq!(read([&b"HTTP/1.1 200 OK\r\n"[..], &b"X: y\r\n".repeat(20_000)].concat(), 1000), Err("answer".into()));
     }
 }
