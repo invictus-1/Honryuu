@@ -472,12 +472,22 @@ fn fs_frame(home: &Path) -> Option<Frame> {
     serde_json::from_slice(&std::fs::read(home.join("window-position.json")).ok()?).ok()
 }
 
+#[link(name = "user32")]
+unsafe extern "system" { fn IsZoomed(hwnd: *mut std::ffi::c_void) -> i32; }
+
+/// Asked of Windows itself: maximized with Win+Up, the window has moved before the library knows why,
+/// and the size of the whole screen was kept as its normal one.
+fn maximized(w: &tauri::Window) -> Option<bool> {
+    // SAFETY: the window is there while its own event is being handled.
+    w.hwnd().map(|h| unsafe { IsZoomed(h.0) != 0 }).ok()
+}
+
 fn remember_frame(w: &tauri::Window) {
     if !w.is_visible().unwrap_or(false) { return; }
     let Some(mut last) = lock(&FRAME).clone() else { return };
     last.minimized = w.is_minimized().unwrap_or(last.minimized);
     if !last.minimized {
-        last.maximized = w.is_maximized().unwrap_or(last.maximized);
+        last.maximized = maximized(w).unwrap_or(last.maximized);
         if !last.maximized {
             if let (Ok(p), Ok(s)) = (w.outer_position(), w.inner_size()) {
                 if s.width > 0 && s.height > 0 {
