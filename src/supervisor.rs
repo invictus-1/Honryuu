@@ -35,7 +35,7 @@ use crate::proto::{clean, read_line, FromWorker, ToWorker, MAX_LINE};
 use crate::relocate::{self, Outcome, Plan, Progress, To};
 use crate::sandbox::{self, Boxed, ContainerSid};
 use crate::sockets::{self, Kind, Where};
-use crate::store::{self, Prefs};
+use crate::store::{self, Prefs, Unread};
 use crate::view::{self, Act, Command, FileRow, Info, Leaving, Light, Reply, Row, Shared, Source};
 use crate::{dns, power};
 
@@ -160,6 +160,13 @@ struct TorrentInfo {
     gone: bool,
     /// The worker lets go of it and gets it again, with what we know now.
     again: bool,
+    /// Why its notes can't be read right now. Until they can, nobody knows where its files are:
+    /// it stays stopped.
+    unread: Option<&'static str>,
+    /// A note about it was damaged. It says so until somebody starts it.
+    damaged: bool,
+    /// How often its look had to wait for another torrent that can't be read.
+    waits: u32,
     /// It was in the list before, so half a file with its name is its own.
     known: bool,
     /// When we asked what's in its place, see `look_around`.
@@ -173,7 +180,7 @@ impl TorrentInfo {
 
     /// It mustn't run now, whatever the user wants.
     fn held(&self) -> bool {
-        self.stuck || self.gone
+        self.stuck || self.gone || self.unread.is_some()
     }
 
     /// Its files are known and the user hasn't chosen yet: nothing may be fetched.
@@ -196,6 +203,9 @@ impl TorrentInfo {
         }
         if !self.seen || self.again {
             return "checking";
+        }
+        if self.damaged && !self.error.is_empty() {
+            return "error";
         }
         if self.waits_for_choice() && n[at::ERROR] == 0 && self.error.is_empty() {
             return "choose";
@@ -336,6 +346,24 @@ fn local_day_minute() -> (u32, u32) {
 
 /// The download part belongs to another version of Honryuu.
 const OTHER_VERSION: &str = "worker of another version";
+
+const BUSY: &str = "Honryuu's note about it can't be read right now, so it's stopped. Another program may be using it. It goes on by itself once the note can be read.";
+const DAMAGED: &str = "Honryuu's note about it was damaged, so it's stopped. Check its folder, its name and its files, then press Start. A copy of the old note is kept.";
+
+/// What couldn't be read about the torrents in our folder.
+#[derive(Default)]
+struct Unreadable {
+    /// The .torrent itself, and its place in the queue: tried again.
+    later: HashMap<PathBuf, Option<i64>>,
+    /// Places of those that could be read after all, until the worker has them.
+    places: HashMap<PathBuf, i64>,
+    /// Not taken by the download part: it never uses any files.
+    refused: HashSet<PathBuf>,
+    /// Its notes: stopped until they can be read.
+    held: HashSet<PathBuf>,
+    damaged: HashSet<PathBuf>,
+    tried: Option<Instant>,
+}
 
 /// The answer while the download part is (again) starting.
 pub const NOT_YET: &str = "The download part isn't running yet. Try again in a moment.";
@@ -546,6 +574,7 @@ pub struct Supervisor {
     outside_total: u64,
     torrents: BTreeMap<String, TorrentInfo>,
     added_files: HashSet<PathBuf>,
+    unread: Unreadable,
     /// Changed since the window last heard.
     changed: BTreeSet<String>,
     window: Option<Receiver<Command>>,
@@ -703,6 +732,7 @@ impl Supervisor {
             outside_total: 0,
             torrents: BTreeMap::new(),
             added_files: HashSet::new(),
+            unread: Unreadable::default(),
             changed: BTreeSet::new(),
             window: None,
             view: Shared::default(),
@@ -992,6 +1022,7 @@ impl Supervisor {
         self.send_block_list();
         self.send(ToWorker::Pause);
         self.added_files.clear();
+        self.unread = Unreadable { damaged: std::mem::take(&mut self.unread.damaged), ..Unreadable::default() };
         // It reads what may only just have been changed.
         self.save_files(Duration::from_secs(60), Duration::ZERO);
         self.scan_torrents();
@@ -1072,33 +1103,98 @@ impl Supervisor {
             if let Err(e) = self.add_file(f.clone(), None) {
                 log!("torrent: {} skipped ({e})", f.file_name().unwrap_or_default().to_string_lossy());
                 tell(Problem::TorrentRestore, Detail::None);
+                if let Some(p) = self.unread.later.get_mut(&f) {
+                    *p = f.file_stem().and_then(|s| s.to_str()).and_then(|s| place.get(s)).map(|p| *p as i64);
+                }
             }
         }
         self.scanned = true;
     }
 
+    /// Another program held them, or their disk wasn't ready: now it may work.
+    fn read_again(&mut self) {
+        if self.unread.tried.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        self.unread.tried = Some(Instant::now());
+        for (f, place) in std::mem::take(&mut self.unread.later) {
+            if self.add_file(f.clone(), None).is_err() {
+                if let Some(p) = self.unread.later.get_mut(&f) {
+                    *p = place;
+                }
+            } else if let Some(p) = place {
+                self.unread.places.insert(f, p);
+            }
+        }
+        let busy = |f: &Path| Prefs::read(f) == Err(Unread::Busy) || is_torrent(f) && store::names(f) == Err(Unread::Busy);
+        let back: Vec<String> = self.torrents.iter().filter(|(_, t)| t.unread.is_some() && t.seen && !t.again && !busy(&t.file)).map(|(id, _)| id.clone()).collect();
+        for id in back {
+            self.get_again(&id);
+        }
+    }
+
     /// Gives a .torrent or .magnet from our own folder to the worker.
     fn add_file(&mut self, f: PathBuf, reply: Option<Reply<String>>) -> Result<(), String> {
         self.added_files.insert(f.clone());
-        let len = fs::metadata(&f).map_err(|e| e.to_string())?.len();
-        if len > 32 * 1024 * 1024 {
-            return Err("too big".into());
-        }
-        let bytes = fs::read(&f).map_err(|e| e.to_string())?;
-        let mut prefs = self.prefs_of(&f);
+        let bytes = match fs::metadata(&f).and_then(|m| if m.len() > 32 * 1024 * 1024 { Ok(None) } else { fs::read(&f).map(Some) }) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                self.unread.refused.insert(f);
+                return Err("too big".into());
+            }
+            Err(e) => {
+                // It's there, so it isn't given up.
+                if reply.is_none() && e.kind() != std::io::ErrorKind::NotFound {
+                    self.added_files.remove(&f);
+                    self.unread.later.insert(f, None);
+                }
+                return Err(e.to_string());
+            }
+        };
         let magnet = f.extension().is_some_and(|x| x.eq_ignore_ascii_case("magnet"));
+        let conf = f.with_extension("conf");
+        let (mut damaged, mut fresh) = (false, false);
+        let note = Prefs::read(&f).or_else(|why| {
+            // Kept beside first: what's written now takes its place.
+            damaged = why == Unread::Damaged && fs::copy(&conf, f.with_extension(store::DAMAGED[0])).is_ok();
+            if damaged { Ok(None) } else { Err(why) }
+        });
+        let mut prefs = self.filled(note.clone());
         // Without our note it's a leftover, or a power cut emptied it: it doesn't start by itself.
-        if self.window.is_some() && Prefs::load(&f).is_none() {
+        if note == Ok(None) && (self.window.is_some() || damaged) {
             (prefs.added, prefs.paused, prefs.look) = (crate::unix_now(), true, true);
             prefs.save(&f);
+            fresh = true;
             tell(Problem::TorrentRestore, Detail::None);
         }
+        let mut names = if magnet { Ok(None) } else { store::names(&f) };
+        if names == Err(Unread::Damaged) && note.is_ok() {
+            // Which files are its own isn't known any more: it looks before it writes, like a new one.
+            // That's written down before the names go.
+            (prefs.paused, prefs.look) = (true, true);
+            if prefs.save(&f) && fs::rename(f.with_extension("names"), f.with_extension(store::DAMAGED[1])).is_ok() {
+                (damaged, fresh, names) = (true, true, Ok(None));
+                tell(Problem::TorrentRestore, Detail::None);
+            }
+        }
+        if damaged {
+            self.unread.damaged.insert(f.clone());
+        }
+        let unread = note.is_err() || names.is_err();
+        if unread {
+            self.unread.held.insert(f.clone());
+            tell(Problem::TorrentRestore, Detail::None);
+        } else {
+            self.unread.held.remove(&f);
+        }
+        // What it found in files that may not be its own isn't its progress.
+        let mut resume = if magnet || fresh || unread { None } else { fs::read(f.with_extension("resume")).ok().filter(|r| r.len() <= 32 * 1024 * 1024) };
         let save_path = prefs.folder.to_string_lossy().into_owned();
         self.token = self.token.wrapping_add(1);
         let token = self.token;
         // Cut off in a move, see relocate.rs: it waits.
         let stuck = f.with_extension(relocate::NOTE).exists();
-        let gone = !stuck && !magnet && prefs.finished > 0 && {
+        let gone = !stuck && !magnet && !unread && prefs.finished > 0 && {
             let all = relocate::own_places(&f, &prefs.folder).unwrap_or_default();
             !all.is_empty() && !all.iter().any(|p| p.exists())
         };
@@ -1106,12 +1202,12 @@ impl Supervisor {
             prefs.forced = false;
             prefs.save(&f);
         }
-        if prefs.look && !magnet && self.others_places(&f).is_some_and(|other| is_free(&bytes, &f, &prefs.folder, &other)) {
+        if prefs.look && !magnet && !unread && self.others_places(&f).is_some_and(|other| is_free(&bytes, &f, &prefs.folder, &other)) {
             prefs.look = false;
             prefs.save(&f);
         }
         let mut flags = prefs.flags();
-        if stuck || gone {
+        if stuck || gone || unread {
             flags = flags & !2 | 1;
         }
         if prefs.look && !magnet {
@@ -1122,21 +1218,20 @@ impl Supervisor {
             let uri = String::from_utf8(bytes).map_err(|_| "unreadable")?.trim().to_string();
             ToWorker::AddMagnet { token, uri, save_path, flags }
         } else {
-            let mut resume = fs::read(f.with_extension("resume")).ok().filter(|r| r.len() <= 32 * 1024 * 1024);
-            let names = f.with_extension("names");
-            let names = match fs::read_to_string(&names) {
-                Ok(text) => {
+            let names = match names {
+                Ok(Some(text)) => {
                     let mut now: Vec<String> = text.split('\n').map(String::from).collect();
                     if prefs.finished > 0 {
                         moving::really_there(&prefs.folder, &mut now);
                     }
                     let now = now.join("\n");
                     if now != text {
-                        self.writer.put(names, Some(now.clone().into_bytes()));
+                        self.writer.put(f.with_extension("names"), Some(now.clone().into_bytes()));
                     }
                     now
                 }
-                Err(_) => String::new(),
+                // Unread: it's stopped, so it uses none.
+                _ => String::new(),
             };
             // It goes over as one line, two letters for each byte.
             let long = bytes.len() + names.len() + prefs.prio.len() + save_path.len();
@@ -1172,7 +1267,14 @@ impl Supervisor {
     }
 
     fn prefs_of(&self, f: &Path) -> Prefs {
-        let mut p = Prefs::load(f).unwrap_or_default();
+        self.filled(Prefs::read(f))
+    }
+
+    fn filled(&self, note: Result<Option<Prefs>, Unread>) -> Prefs {
+        let mut p = match note {
+            Ok(p) => p.unwrap_or_default(),
+            Err(_) => Prefs { unread: true, paused: true, ..Prefs::default() },
+        };
         if p.added == 0 {
             p.added = crate::unix_now();
         }
@@ -1185,7 +1287,9 @@ impl Supervisor {
     /// Our own files about a torrent (never what it downloaded).
     fn drop_files(&mut self, file: &Path) {
         self.added_files.remove(file);
-        for ext in ["torrent", "magnet", "resume", "conf", "names", relocate::NOTE] {
+        self.unread.refused.remove(file);
+        self.unread.damaged.remove(file);
+        for ext in ["torrent", "magnet", "resume", "conf", "names", relocate::NOTE].into_iter().chain(store::DAMAGED) {
             self.writer.put(file.with_extension(ext), None);
         }
     }
@@ -1203,7 +1307,14 @@ impl Supervisor {
             .map(|t| (t.n[at::PLACE], t.file.file_stem().unwrap_or_default().to_string_lossy().into_owned()))
             .collect();
         v.sort();
-        let text: String = v.into_iter().map(|(_, s)| s + "\n").collect();
+        let mut v: Vec<String> = v.into_iter().map(|(_, s)| s).collect();
+        // Those that can't be read yet keep their place.
+        let mut later: Vec<(i64, String)> = self.unread.later.iter().filter_map(|(f, p)| Some(((*p)?, f.file_stem()?.to_string_lossy().into_owned()))).collect();
+        later.sort();
+        for (p, s) in later {
+            v.insert((p.max(0) as usize).min(v.len()), s);
+        }
+        let text: String = v.into_iter().map(|s| s + "\n").collect();
         let path = self.home.join("order.txt");
         if fs::read_to_string(&path).unwrap_or_default() != text {
             store::write_whole(&path, text.as_bytes());
@@ -1486,6 +1597,10 @@ impl Supervisor {
             self.notice("bad", CUT_OFF.into());
             return;
         }
+        if let Some(why) = t.unread {
+            self.notice("bad", why.into());
+            return;
+        }
         if t.waits_for_choice() && matches!(act, Act::Resume | Act::Force | Act::Recheck) {
             let text = format!("“{}” waits until you've seen its files and chosen which ones to download.", t.name);
             self.notice("info", text);
@@ -1504,6 +1619,8 @@ impl Supervisor {
                 t.prefs.paused = false;
                 t.prefs.forced = room;
                 t.error.clear();
+                t.damaged = false;
+                self.unread.damaged.remove(&t.file);
                 None
             }
             Act::InOrder(on) => {
@@ -1579,7 +1696,7 @@ impl Supervisor {
         let others = match self.torrents.get(id) {
             Some(t) => match self.others_places(&t.file) {
                 Some(paths) => paths,
-                None => return, // still held for a look, retry when the list is readable
+                None => return self.cant_look(id), // still held for a look, retry when the list is readable
             },
             None => return,
         };
@@ -1629,6 +1746,16 @@ impl Supervisor {
         self.notice("info", text);
     }
 
+    /// Said once, after about a minute: a virus scanner is done sooner.
+    fn cant_look(&mut self, id: &str) {
+        let Some(t) = self.torrents.get_mut(id) else { return };
+        t.waits += 1;
+        if t.waits == 4 {
+            let text = format!("“{}” hasn't started yet: another torrent in your list can't be read right now, so it isn't certain which files belong to whom. Honryuu keeps trying.", t.name);
+            self.notice("bad", text);
+        }
+    }
+
     /// Where the other torrents in the list keep their files, in small letters. Read from the
     /// torrents' folder, as this is also asked while they're taken in at the start. A magnet link
     /// whose files aren't known yet looks for itself once they are.
@@ -1636,7 +1763,7 @@ impl Supervisor {
         let mut all = HashSet::new();
         for entry in fs::read_dir(self.torrents_dir()).ok()? {
             let f = entry.ok()?.path();
-            if f == me || !is_torrent(&f) {
+            if f == me || !is_torrent(&f) || self.unread.refused.contains(&f) {
                 continue;
             }
             let folder = Prefs::load(&f)?.folder;
@@ -1682,6 +1809,10 @@ impl Supervisor {
                 Err(e) => e.kind() != std::io::ErrorKind::NotFound,
             }
         };
+        // Nobody knows where the files of those are.
+        if !self.unread.later.is_empty() || self.torrents.iter().any(|(i, t)| *i != id && t.unread.is_some()) {
+            return (mine, true);
+        }
         let mut used = HashSet::new();
         for (_, t) in self.torrents.iter().filter(|(i, t)| *i != id && maybe(t)) {
             let Some(places) = relocate::own_places(&t.file, &t.prefs.folder) else { return (mine, true) };
@@ -1693,6 +1824,10 @@ impl Supervisor {
     /// The files to throw away with it: only its own, and none that another one has too.
     fn to_throw_away(&self, id: &str, blob: &[u8]) -> Vec<PathBuf> {
         let Some(t) = self.torrents.get(id) else { return Vec::new() };
+        if t.unread.is_some() {
+            self.notice("bad", format!("“{}” was removed, but its files are still there: Honryuu's note about where they are couldn't be read.", t.name));
+            return Vec::new();
+        }
         let folder = &t.prefs.folder;
         if !relocate::honest(&self.job(id, t, To::Folder(folder.clone())), blob) {
             self.notice("bad", format!("“{}” was removed, but its files are still there. Other things are in that folder too, and it isn't certain which files belong to it.", t.name));
@@ -1841,6 +1976,7 @@ impl Supervisor {
         let why = match t.state() {
             _ if self.worker.is_none() => NOT_YET,
             _ if t.stuck => CUT_OFF,
+            _ if t.unread.is_some() => BUSY,
             _ if t.gone => "Its files aren't there any more. Is the drive connected?",
             _ if t.prefs.look || t.again => "It has only just been added. Try again in a moment.",
             _ if t.n[at::META] == 0 => "Its files aren't known yet.",
@@ -2117,18 +2253,28 @@ impl Supervisor {
                     let t = self.torrents.entry(id.clone()).or_default();
                     t.stuck = file.with_extension(relocate::NOTE).exists();
                     t.gone = gone;
+                    // Its note may have become unreadable just now: then it stops as well.
+                    let late = prefs.unread && !self.unread.held.contains(&file);
+                    t.unread = (prefs.unread || self.unread.held.contains(&file)).then_some(BUSY);
+                    t.damaged = self.unread.damaged.contains(&file);
                     t.known |= known;
                     if t.again {
                         (t.again, t.seen) = (false, false);
                         t.error.clear();
                     }
                     if t.held() {
-                        t.error = if t.stuck { CUT_OFF } else { GONE }.into();
+                        t.error = if t.stuck { CUT_OFF } else if let Some(why) = t.unread { why } else { GONE }.into();
+                    } else if t.damaged && prefs.paused {
+                        t.error = DAMAGED.into();
                     }
+                    let place = self.unread.places.remove(&file);
                     t.file = file;
                     t.prefs = prefs;
                     self.changed.insert(id.clone());
-                    if let Some(place) = self.torrents.get_mut(&id).and_then(|t| t.back_to.take()) {
+                    if late {
+                        self.send(ToWorker::Command { id: id.clone(), what: "flags".into(), arg: 1 });
+                    }
+                    if let Some(place) = self.torrents.get_mut(&id).and_then(|t| t.back_to.take()).or(place) {
                         self.back_in_queue(&id, place);
                     }
                     if let Some(r) = reply {
@@ -2146,6 +2292,9 @@ impl Supervisor {
                         let _ = r.send(Err(e));
                     } else {
                         tell(Problem::TorrentRestore, Detail::None);
+                        if !self.torrents.values().any(|t| t.file == file) {
+                            self.unread.refused.insert(file.clone());
+                        }
                         // One that had moved is in the list already.
                         if let Some((id, t)) = self.torrents.iter_mut().find(|(_, t)| t.file == file && (!t.seen || t.again)) {
                             t.again = false;
@@ -3476,6 +3625,7 @@ impl Supervisor {
             self.last_report = Instant::now();
             self.send(ToWorker::Report);
             if self.worker.is_some() {
+                self.read_again();
                 self.stop_sharing();
                 self.look_around();
             }
@@ -4300,6 +4450,133 @@ mod attack {
         // One with another name doesn't matter.
         s.torrents.get_mut(&b).unwrap().own = "other".into();
         assert_eq!(s.to_throw_away(&a, blob), [s.cfg.download_dir.join("t")]);
+    }
+
+    /// Held by another program, as a backup or a virus scanner does it.
+    fn held(f: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).write(true).share_mode(0).open(f).unwrap()
+    }
+
+    fn put_in(s: &mut Supervisor, file: &Path, id: &str) {
+        s.add_file(file.into(), None).unwrap();
+        s.handle(FromWorker::Added(s.token, id.into()));
+        // It has told about it.
+        s.torrents.get_mut(id).unwrap().seen = true;
+    }
+
+    /// The next look at what couldn't be read, and the worker letting go of what it had.
+    fn try_again(s: &mut Supervisor, id: &str) {
+        s.unread.tried = None;
+        s.read_again();
+        s.handle(FromWorker::Event { kind: "removed".into(), text: id.into(), blob: None });
+        s.handle(FromWorker::Added(s.token, id.into()));
+    }
+
+    #[test]
+    fn without_its_names_a_torrent_doesnt_run() {
+        let mut s = victim();
+        let id = "a".repeat(40);
+        let file = with_files(&mut s, &id, "x");
+        // Somebody else's files have its own names, so it's beside them.
+        let names = file.with_extension("names");
+        fs::write(&names, "t (2)\\a.txt\nt (2)\\sub\\b.mp4").unwrap();
+        let lock = held(&names);
+        put_in(&mut s, &file, &id);
+        assert_eq!((s.torrents[&id].state(), s.past), ("error", 0));
+        assert!(!s.torrents[&id].error.is_empty());
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::Resume });
+        assert_eq!(s.torrents[&id].state(), "error");
+        // Its files aren't known, so none are thrown away.
+        assert!(s.to_throw_away(&id, b"5 5 4 t\\a.txt\n3 3 4 t\\sub\\b.mp4\n").is_empty());
+        drop(lock);
+        try_again(&mut s, &id);
+        assert_ne!(s.torrents[&id].state(), "error");
+        // Damaged for good: it's kept beside, and the torrent waits, looks first and trusts no old progress.
+        fs::write(&names, [b't', 0xff, 0xfe]).unwrap();
+        put_in(&mut s, &file, &id);
+        let t = &s.torrents[&id];
+        assert!(t.prefs.paused && t.prefs.look && t.state() == "error" && !t.error.is_empty());
+        assert_eq!(fs::read(file.with_extension("names-damaged")).unwrap(), [b't', 0xff, 0xfe]);
+        assert!(!names.exists());
+    }
+
+    #[test]
+    fn a_note_that_cant_be_read_is_never_written_over() {
+        let mut s = victim();
+        let (_tx, rx) = mpsc::channel();
+        s.window = Some(rx);
+        let id = "a".repeat(40);
+        let file = with_files(&mut s, &id, "x");
+        let conf = file.with_extension("conf");
+        let folder = s.home.join("other");
+        assert!(Prefs { added: 5, finished: 7, folder: folder.clone(), labels: vec!["mine".into()], ..Prefs::default() }.save(&file));
+        let before = fs::read(&conf).unwrap();
+        let lock = held(&conf);
+        put_in(&mut s, &file, &id);
+        assert_eq!(s.torrents[&id].state(), "error");
+        // Whatever is changed meanwhile, the real note stays.
+        drop(lock);
+        s.command(Command::Label { ids: vec![id.clone()], label: "new".into(), on: true });
+        s.command(Command::Act { ids: vec![id.clone()], act: Act::Pause });
+        assert!(s.writer.wait(Duration::from_secs(5)));
+        assert_eq!(fs::read(&conf).unwrap(), before);
+        // Its folder isn't known, so another torrent's files can't be told apart from its own.
+        let other = with_files(&mut s, &"b".repeat(40), "y");
+        assert!(s.used_by_others(&"b".repeat(40), &s.cfg.download_dir.clone(), &view::parse_files(b"5 5 4 t\\a.txt\n", 0, true)).1);
+        fs::remove_file(other).unwrap();
+        s.torrents.remove(&"b".repeat(40));
+        try_again(&mut s, &id);
+        assert!(s.torrents[&id].prefs.folder == folder && s.torrents[&id].prefs.finished == 7 && !s.torrents[&id].prefs.paused);
+        // Damaged: kept beside, and it says so.
+        let odd = b"added=5\nfold\xff\xfe".to_vec();
+        fs::write(&conf, &odd).unwrap();
+        put_in(&mut s, &file, &id);
+        assert_eq!(fs::read(file.with_extension("conf-damaged")).unwrap(), odd);
+        assert!(Prefs::load(&file).unwrap().paused && s.torrents[&id].state() == "error");
+        s.remove(&id, Vec::new());
+        assert!(s.writer.wait(Duration::from_secs(5)) && !file.with_extension("conf-damaged").exists());
+        // Emptied by a power cut: as before.
+        let file = with_files(&mut s, &id, "z");
+        fs::write(file.with_extension("conf"), [0; 40]).unwrap();
+        put_in(&mut s, &file, &id);
+        assert!(Prefs::load(&file).unwrap().paused && !file.with_extension("conf-damaged").exists());
+    }
+
+    #[test]
+    fn a_torrent_thats_busy_at_the_start_comes_later() {
+        let mut s = victim();
+        let id = "a".repeat(40);
+        let file = with_files(&mut s, &id, "x");
+        s.torrents.clear();
+        fs::write(s.home.join("order.txt"), "x\n").unwrap();
+        let lock = held(&file);
+        s.scan_torrents();
+        assert!(s.adding.is_empty());
+        // Nobody writes down an order without it.
+        s.save_order();
+        assert_eq!(fs::read_to_string(s.home.join("order.txt")).unwrap(), "x\n");
+        drop(lock);
+        s.unread.tried = None;
+        s.read_again();
+        assert_eq!(s.adding.len(), 1);
+        s.handle(FromWorker::Added(s.token, id.clone()));
+        assert_eq!(s.torrents[&id].file, file);
+    }
+
+    #[test]
+    fn a_broken_torrent_file_doesnt_hold_up_the_others() {
+        let mut s = victim();
+        let file = with_files(&mut s, &"a".repeat(40), "x");
+        s.torrents.clear();
+        let bad = s.torrents_dir().join("bad.torrent");
+        fs::write(&bad, "d4:info").unwrap();
+        assert!(Prefs { added: 6, folder: s.cfg.download_dir.clone(), ..Prefs::default() }.save(&bad));
+        // As long as nobody knows what it is, it counts.
+        assert!(s.others_places(&file).is_none());
+        s.add_file(bad, None).unwrap();
+        s.handle(FromWorker::AddFailed(s.token, "bad torrent".into()));
+        assert!(s.others_places(&file).is_some());
     }
 
     #[test]

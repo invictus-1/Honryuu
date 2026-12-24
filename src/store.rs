@@ -44,7 +44,40 @@ pub struct Prefs {
     /// may start by itself: once its files are known it starts, unless one of
     /// them can run something; then it waits like 1.
     pub choose: u8,
+    /// Its note can't be read right now, so this isn't what's in it. Never saved over it.
+    pub unread: bool,
 }
+
+/// Why a note that's there can't be used. One that isn't there is something else.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unread {
+    /// Another program holds it, or its disk doesn't answer: a later try can work.
+    Busy,
+    /// What's in it isn't what we wrote.
+    Damaged,
+}
+
+/// None = it isn't there.
+fn read_note(path: &Path) -> Result<Option<String>, Unread> {
+    match fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(Unread::Damaged),
+        Err(_) => Err(Unread::Busy),
+    }
+}
+
+/// The names its files have on the disk, one a line. None = the torrent's own.
+pub fn names(torrent: &Path) -> Result<Option<String>, Unread> {
+    match read_note(&torrent.with_extension("names"))? {
+        // Never written like this, but a power cut can leave it.
+        Some(t) if t.is_empty() || t.contains('\0') => Err(Unread::Damaged),
+        t => Ok(t),
+    }
+}
+
+/// Our notes about a torrent that were damaged, kept beside the new ones.
+pub const DAMAGED: [&str; 2] = ["conf-damaged", "names-damaged"];
 
 /// Beside `Prefs::flags` (HR_LOOK in wall.h): it checks what's there and stops.
 pub const LOOK: u32 = 8;
@@ -55,10 +88,15 @@ impl Prefs {
     }
 
     pub fn load(torrent: &Path) -> Option<Prefs> {
-        let text = fs::read_to_string(torrent.with_extension("conf")).ok()?;
-        // After a power cut it can be empty.
+        Self::read(torrent).ok().flatten()
+    }
+
+    /// None = there's no note about it.
+    pub fn read(torrent: &Path) -> Result<Option<Prefs>, Unread> {
+        let Some(text) = read_note(&torrent.with_extension("conf"))? else { return Ok(None) };
         if !text.contains("folder=") {
-            return None;
+            // After a power cut it can be empty.
+            return if text.chars().all(|c| c == '\0' || c.is_whitespace()) { Ok(None) } else { Err(Unread::Damaged) };
         }
         let mut p = Prefs::default();
         for l in text.lines() {
@@ -81,7 +119,7 @@ impl Prefs {
                 _ => {}
             }
         }
-        Some(p)
+        Ok(Some(p))
     }
 
     fn text(&self) -> Vec<u8> {
@@ -107,11 +145,17 @@ impl Prefs {
     }
 
     pub fn save(&self, torrent: &Path) -> bool {
+        if self.unread {
+            return false;
+        }
         write_whole(&torrent.with_extension("conf"), &self.text())
     }
 
     /// The same, but without waiting for the disk.
     pub fn save_soon(&self, torrent: &Path, writer: &Writer) {
+        if self.unread {
+            return;
+        }
         writer.put(torrent.with_extension("conf"), Some(self.text()));
     }
 }
@@ -468,7 +512,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("honryuu-prefs-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let t = dir.join("x.torrent");
-        let p = Prefs { added: 5, finished: 9, created: 3, had: (4, 1 << 50), folder: "C:\\水\\a b".into(), paused: true, forced: true, in_order: true, enough: true, look: true, choose: 2, prio: vec![4, 0, 7], labels: vec!["a b".into(), "水".into()], name: "a=b 水".into() };
+        let p = Prefs { unread: false, added: 5, finished: 9, created: 3, had: (4, 1 << 50), folder: "C:\\水\\a b".into(), paused: true, forced: true, in_order: true, enough: true, look: true, choose: 2, prio: vec![4, 0, 7], labels: vec!["a b".into(), "水".into()], name: "a=b 水".into() };
         assert!(p.save(&t));
         assert_eq!(Prefs::load(&t).unwrap(), p);
         assert_eq!(p.flags(), 5);
