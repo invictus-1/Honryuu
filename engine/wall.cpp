@@ -973,12 +973,6 @@ void hr_free_buf(uint8_t* p)
 	std::free(p);
 }
 
-namespace {
-struct stop_making : std::exception {
-	char const* what() const noexcept override { return "stopped"; }
-};
-}
-
 int hr_make_torrent_for(const char* path, const char* trackers, const char* web_seeds,
 	int is_private, hr_progress_fn progress, void* ctx,
 	uint8_t** out, size_t* out_len, char* err, size_t errlen)
@@ -1008,10 +1002,24 @@ int hr_make_torrent_for(const char* path, const char* trackers, const char* web_
 		t.set_creator("");
 		auto const total = static_cast<uint32_t>(t.num_pieces());
 		lt::error_code ec;
-		lt::set_piece_hashes(t, parent, [&](lt::piece_index_t i) {
-			if (progress != nullptr && progress(ctx, static_cast<uint32_t>(static_cast<int>(i)) + 1, total) != 0)
-				throw stop_making();
-		}, ec);
+		// Stopping never throws out of set_piece_hashes: its disk threads read the next pieces
+		// with what lies on its stack, and that would be gone under them. They are ended first,
+		// then it comes back by itself, as after a read error.
+		lt::disk_interface* disk = nullptr;
+		bool stopped = false;
+		lt::set_piece_hashes(t, parent, lt::settings_pack(),
+			[&](lt::io_context& ios, lt::settings_interface const& sett, lt::counters& cnt) {
+				auto d = lt::default_disk_io_constructor(ios, sett, cnt);
+				disk = d.get();
+				return d;
+			},
+			[&](lt::piece_index_t i) {
+				if (stopped || progress == nullptr) return;
+				if (progress(ctx, static_cast<uint32_t>(static_cast<int>(i)) + 1, total) == 0) return;
+				stopped = true;
+				disk->abort(true);
+			}, ec);
+		if (stopped) { set_err(err, errlen, "stopped"); return -1; }
 		if (ec) { set_err(err, errlen, ec.message()); return -1; }
 		std::vector<char> buf = t.generate_buf();
 		auto* mem = static_cast<uint8_t*>(std::malloc(buf.size()));

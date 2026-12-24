@@ -462,7 +462,17 @@ mod tests {
         assert!(text.contains("piece layers"), "v2 too");
         // Without anything to do with this PC: no creator, no paths.
         assert!(!text.contains(&*dir.to_string_lossy()) && !text.contains("created by"));
-        assert_eq!(super::make_torrent_for(&path, "", "", false, |_, _| false), Err("stopped".into()));
+        // Stopped at every piece and many times: its disk threads are busy with the next pieces then,
+        // and they used to be left without what they read with (the program ended).
+        for i in 0..100 {
+            let (at, mut asked) = (i % seen + 1, 0);
+            let r = super::make_torrent_for(&path, "", "", false, |done, _| {
+                asked = done;
+                done < at
+            });
+            assert_eq!(r, Err("stopped".into()));
+            assert_eq!(asked, at, "not asked again after the stop");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
