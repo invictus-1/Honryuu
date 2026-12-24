@@ -87,6 +87,8 @@
 #top { background: radial-gradient(ellipse 210px 38px at 138px 0, var(--halo-2), transparent); }
 #speed { isolation: isolate; }
 #speed::before { content: ""; position: absolute; z-index: -1; inset: -44px -100px -50px -90px; background: radial-gradient(closest-side, color-mix(in srgb, var(--halo) 58%, transparent) 44%, transparent); pointer-events: none; }
+/* The lines of the woodblock print run right behind the small figures: a little more paper there. */
+[data-theme="nami"] #speed::before { background: radial-gradient(closest-side, color-mix(in srgb, var(--halo) 80%, transparent) 50%, transparent); }
 #speed :is(#s-sum, small, .lesser svg) { color: var(--ink); }
 html:not([data-theme="keiryu"]) #scene::after { height: 112px; background: linear-gradient(transparent, color-mix(in srgb, var(--deep) 72%, transparent) 52%, var(--deep) 92%); }
 
