@@ -237,14 +237,34 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> bool {
 
 /// `sure`: it's really on the disk before it takes the old one's place.
 fn replace(path: &Path, bytes: &[u8], sure: bool) -> bool {
-    let Some(parent) = path.parent() else { return false };
+    try_replace(path, bytes, sure).is_ok()
+}
+
+pub(crate) fn try_replace(path: &Path, bytes: &[u8], sure: bool) -> std::io::Result<()> {
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let tmp = parent.join(format!(".honryuu-{}.tmp", crate::rand::name()));
-    let write = || {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        if sure { f.sync_all() } else { Ok(()) }
-    };
-    write().is_ok() && fs::rename(&tmp, path).is_ok()
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = f.write_all(bytes).and_then(|_| if sure { f.sync_all() } else { Ok(()) });
+    drop(f);
+    let r = written.and_then(|_| fs::rename(&tmp, path));
+    if r.is_err() {
+        // Made just now by us alone. Left there, each try would take more of a full disk.
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_save_leaves_nothing_behind() {
+    let dir = std::env::temp_dir().join(crate::rand::name());
+    // A folder has its name: the last step fails, as on a disk that's full.
+    fs::create_dir_all(dir.join("notes")).unwrap();
+    assert!(!write_whole(&dir.join("notes"), b"new"));
+    fs::create_dir_all(crate::config::Config::path(&dir)).unwrap();
+    assert!(crate::config::Config::default().save(&dir).is_err());
+    let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[cfg(test)]
