@@ -113,5 +113,12 @@ test("each torrent says which one of how many it is", async () => {
 
 test("the window's own buttons are reached with Tab", async () => {
   await open();
-  assert.deepEqual(await js(`["w-min", "w-max", "w-close"].map(i => $(i).tabIndex)`), [0, 0, 0]);
+  const stops = () => js(`["w-min", "w-max", "w-close"].map(i => $(i).tabIndex)`);
+  assert.deepEqual(await stops(), [0, 0, 0]);
+  // Tab goes round inside an open question.
+  await js(`askRemove([...rows.keys()].slice(0, 1))`);
+  assert.deepEqual(await stops(), [-1, -1, -1]);
+  for (let i = 0; i < 6; i++) { await key("Tab"); assert.ok(await js(`document.activeElement === document.body || !!document.activeElement.closest(".box")`)); }
+  await key("Escape");
+  assert.deepEqual(await stops(), [0, 0, 0]);
 });

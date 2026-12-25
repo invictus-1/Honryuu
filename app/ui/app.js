@@ -397,6 +397,8 @@ function box(make, { wide = false, outside = false, onclose } = {}) {
 }
 function inert() {
   $("app").inert = boxes.length > 0;
+  // The mouse still reaches the window's own buttons, but Tab stays in the question.
+  for (const b of $("win").children) b.tabIndex = boxes.length ? -1 : 0;
   boxes.forEach((b, i) => { b.shade.inert = i < boxes.length - 1; });
 }
 addEventListener("keydown", ev => {
