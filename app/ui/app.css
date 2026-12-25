@@ -62,6 +62,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round
 .brand i { font-style: normal; font-size: 12px; color: var(--faint); padding-left: 4px; pointer-events: none; }
 #win { display: flex; }
 #win button { width: 46px; display: grid; place-items: center; color: var(--soft); transition: background .15s; }
+#win button:focus-visible { outline-offset: -3px; }
 #win button:hover { background: rgb(var(--tint) / .078); color: var(--ink); }
 #win #w-close:hover { background: #c9372a; color: #fff; }
 #win svg { width: 12px; height: 12px; stroke-width: 1.1; }
@@ -128,6 +129,8 @@ select option { background: var(--stone); color: var(--ink); }
 /* the list */
 #body { flex: 1; min-height: 0; display: flex; position: relative; }
 #list { flex: 1; min-width: 0; overflow-y: auto; position: relative; outline: 0; padding: 0; }
+/* The list has the keyboard from the start, so it only shows it once somebody goes about with keys. */
+.keys #list:focus { outline: 2px solid var(--foam); outline-offset: -2px; }
 .space { position: relative; width: 100%; }
 .row { position: absolute; left: 8px; right: 10px; height: 64px; border-radius: var(--round); background: var(--bed); overflow: hidden; contain: strict; transition: background .2s, box-shadow .2s; }
 .row:hover { background: var(--stone); }

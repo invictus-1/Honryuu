@@ -187,6 +187,8 @@ function paint() {
       space.append(p.e);
     }
     (table ? fillLine : fillRow)(p, r, i * STEP);
+    // Only what can be seen exists, so each says which one of how many it is.
+    if (p.nth !== i || p.of !== shown.length) { p.nth = i; p.of = shown.length; p.e.setAttribute("aria-posinset", i + 1); p.e.setAttribute("aria-setsize", p.of); }
   }
   list.setAttribute("aria-activedescendant", cursor && live.has(cursor) ? "t-" + cursor : "");
 }
@@ -360,7 +362,15 @@ function rowMenu(x, y) {
 }
 
 const boxes = [];
+let named = 0;
+/** Called by its heading, for whoever has the window read out. */
+function byHeading(e) {
+  const t = e.querySelector("h2, h3");
+  if (t) e.setAttribute("aria-labelledby", t.id ||= "heading-" + ++named);
+  return e;
+}
 /** A window inside the window. `make(close)` returns its content.
+ *  The keyboard goes to the good button. Where one removes something, to the one that doesn't.
  *  `outside`: it came by itself, so an Enter meant for another program must do nothing in here. */
 function box(make, { wide = false, outside = false, onclose } = {}) {
   closeFloat();
@@ -375,14 +385,14 @@ function box(make, { wide = false, outside = false, onclose } = {}) {
     onclose?.();
     back?.focus?.({ preventScroll: true });
   };
-  const b = h("div.box" + (wide ? ".wide" : ""), { role: "dialog", "aria-modal": "true", tabIndex: -1 }, make(close));
+  const b = byHeading(h("div.box" + (wide ? ".wide" : ""), { role: "dialog", "aria-modal": "true", tabIndex: -1 }, make(close)));
   shade.append(b);
   shade.addEventListener("pointerdown", ev => { if (ev.target === shade) close(); });
   const entry = { close, shade };
   boxes.push(entry);
   $("layer").append(shade);
   inert();
-  (outside ? b : b.querySelector("[autofocus]") || b.querySelector("footer .go, footer .bad") || b).focus({ preventScroll: true });
+  (outside ? b : b.querySelector("[autofocus]") || b.querySelector("footer .go") || b.querySelector("footer:has(.bad) .plain") || b).focus({ preventScroll: true });
   return { close, box: b };
 }
 function inert() {
@@ -860,7 +870,7 @@ function lightCard() {
   const row = (n, v) => [h("dt", {}, n), h("dd", {}, v)];
   const ok = l.state === "up" || l.state === "silent";
   if (l.state === "vpn-replaced" && !l.unguarded) {
-    const card = h("div.card", { role: "dialog", tabIndex: -1 }, h("h3", {}, t),
+    const card = h("div.card", { role: "dialog", tabIndex: -1, "aria-label": t }, h("h3", {}, t),
       h("p", {}, T("{vpn} was reinstalled or replaced, so Windows sees a new adapter. Honryuu doesn't use one by itself: everything stands still until you choose it again.", { vpn: l.vpn || T("Your VPN") })),
       h("button.go", { onclick: () => { closeFloat(); setup(false); } }, T("Choose it again")));
     closeFloat();
@@ -868,7 +878,7 @@ function lightCard() {
     card.focus({ preventScroll: true });
     return;
   }
-  const card = h("div.card", { role: "dialog", tabIndex: -1 }, h("h3", {}, t), h("p", {}, l.state === "broken" ? S(l.problem) : l.unguarded ? sentences(l.none ? T("You chose to use Honryuu without a VPN.") : T("“Only download through a VPN” is off in the settings."), T("Everything goes through your PC's own internet connection, and everyone you connect to sees your address.")) : ok ? T("Everything goes through your VPN. If it drops, the downloads stop at once and go on when it's back.") : T("{sentence}.||a short line with a full stop", { sentence: s })),
+  const card = h("div.card", { role: "dialog", tabIndex: -1, "aria-label": t }, h("h3", {}, t), h("p", {}, l.state === "broken" ? S(l.problem) : l.unguarded ? sentences(l.none ? T("You chose to use Honryuu without a VPN.") : T("“Only download through a VPN” is off in the settings."), T("Everything goes through your PC's own internet connection, and everyone you connect to sees your address.")) : ok ? T("Everything goes through your VPN. If it drops, the downloads stop at once and go on when it's back.") : T("{sentence}.||a short line with a full stop", { sentence: s })),
     h("dl", {}, row("VPN", l.unguarded ? T("Not used") : l.vpn || "–"), row(T("Open port"), l.port ? String(l.port) : T("None||no open port")), row(T("Connections that came to you"), (l.incoming || 0).toLocaleString(LOCALE)), row(T("Found without trackers through"), l.nodes > 0 ? TN(l.nodes, "1 PC", "{n} PCs") : "–"),
       !l.unguarded && row(T("Attempts past the VPN"), l.outside ? T("{n}, all stopped", { n: l.outside.toLocaleString(LOCALE) }) : T("None||no attempts"))));
   closeFloat();
@@ -1480,6 +1490,10 @@ function open() {
   // The language was changed there, and the page came back with it.
   if (sessionStorage.getItem("settings")) { sessionStorage.removeItem("settings"); settings(); }
 }
+
+// Where the keyboard is only shows while it's used to go about.
+addEventListener("keydown", ev => { if (/^(Tab|Arrow|Page|Home|End)/.test(ev.key)) document.documentElement.classList.add("keys"); }, true);
+addEventListener("pointerdown", () => document.documentElement.classList.remove("keys"), true);
 
 $("b-add").addEventListener("click", pickTorrents);
 $("e-move").addEventListener("click", moveIn);
