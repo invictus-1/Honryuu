@@ -26,8 +26,7 @@ const PAGES = {
 };
 const pages = which === "all" ? Object.keys(PAGES) : which.split(",");
 
-const NAMES = ["Harbour sounds at dawn", "Lantern festival, field notes", "Paper boats, the short film", "River survey maps 2026", "Old mill restoration, photos", "水の音 Field Recordings Vol. 3", "Kite workshop, all patterns",
-  "Night train (audiobook)", "Garden diary, four seasons", "Mountain hut weather archive", "Posters from the summer fair", "Tea house plans and drawings", "Snow walk, long version", "Bird calls of the valley"];
+const NAMES = JSON.parse(readFileSync(new URL("names.json", import.meta.url), "utf8"));
 const SEED = "let __s=7;Math.random=()=>{__s=(__s*16807)%2147483647;return __s/2147483647};";
 const TYPES = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html; charset=utf-8", ".woff2": "font/woff2" };
 const server = createServer((ask, answer) => {

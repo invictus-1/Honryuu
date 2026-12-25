@@ -1,5 +1,6 @@
 """Serves the window's page with made-up torrents, for design work: http://localhost:4183/ui/index.html
-?lang=de in another language, ?lang=long in one with longer words."""
+?lang=de in another language, ?lang=long in one with longer words, ?nice with names
+that are all made up."""
 import http.server
 import json
 import pathlib
@@ -24,6 +25,8 @@ class Page(http.server.BaseHTTPRequestHandler):
             body = body.replace(b'<script src="waters.js">', b'<script src="../dev/mock.js"></script><script src="waters.js">')
         if path == '/ui/words-now.js':
             body = speak.words(self.headers, 'words', 'said')
+        if path == '/dev/mock.js' and re.search('[?&]nice', self.headers.get('Referer', '')):
+            body = speak.nice(body)
         self.send_response(200)
         self.send_header('Content-Type', TYPES.get(file.suffix, 'application/octet-stream'))
         self.send_header('Content-Length', str(len(body)))
@@ -36,4 +39,6 @@ class Page(http.server.BaseHTTPRequestHandler):
         pass
 
 
+# With the usual five in line, a page loses some of its files as soon as two browsers ask.
+http.server.ThreadingHTTPServer.request_queue_size = 100
 http.server.ThreadingHTTPServer(('127.0.0.1', 4183), Page).serve_forever()

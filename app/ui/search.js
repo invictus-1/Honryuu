@@ -13,7 +13,7 @@ function search() {
     b.disabled = true;
     try {
       const a = await invoke("search_add", { n: r.n, title: r.title });
-      if (a.added) { b.textContent = T("Added"); toast("good", T("Added. Once its list of files arrives, you choose what to download.")); news(); }
+      if (a.added) { b.textContent = T("Added||on a button, once it was added"); toast("good", T("Added. Once its list of files arrives, you choose what to download.")); news(); }
       else { b.disabled = false; looked([a.look]); }
     } catch (e) { b.disabled = false; toast("bad", S(e)); }
   };

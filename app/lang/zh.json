@@ -137,7 +137,7 @@
   "Kind": "类型",
   "Folder": "文件夹",
   "Added": "添加时间",
-  "Finished": "完成时间",
+  "Finished": "已完成",
   "Torrent made": "种子制作时间",
   "Download in order": "按顺序下载",
   "More": "更多",
@@ -457,7 +457,7 @@
   "Clear": "清空",
   "Clear your history?": "清空历史记录？",
   "Everything that isn't in your list any more is forgotten. This can't be undone.": "所有已不在列表中的种子都会从历史记录中清除。此操作无法撤销。",
-  "Keep it": "保留历史记录",
+  "Keep it": "保留",
   "Magnet link": "磁力链接",
   "No magnet or .torrent link": "没有磁力链接或 .torrent 链接",
   "no date": "无日期",
@@ -824,7 +824,8 @@
   "Delete": "删除",
   "7 days": "7 天",
   "30 days": "30 天",
-  "12 months": "12 个月"
+  "12 months": "12 个月",
+  "Added||on a button, once it was added": "已添加"
  },
  "said": {
   "That address is too long.": "该地址太长。",
@@ -1266,7 +1267,7 @@
   "Close": "关闭",
   "Choose your water": "选择你的水景",
   "Remove": "移除",
-  "Keep it": "保留历史记录",
+  "Keep it": "保留",
   "Night river": "夜河",
   "A mountain stream under the moon": "月光下的山涧",
   "Autumn evening": "秋日黄昏",

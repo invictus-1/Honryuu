@@ -1,7 +1,7 @@
 // Every page of the window and the setup in other languages: pictures, and a list of what is cut off, jumps to a second
 // line or stands on something else. Needs app/dev/serve.py and installer/dev/serve.py running, and Edge, which runs
 // without a window and with a profile of its own.
-// node app/dev/languages.mjs <out folder> [de,ru,ja,long,... or all] [pages, or all] [water]    PICTURES=0: only the list
+// node app/dev/languages.mjs <out folder> [de,ru,ja,long,... or all] [pages, or all] [water]    PICTURES=0: only the list. NICE=1: every name made up, for pictures to show
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -79,14 +79,14 @@ const LOOK = `(() => {
   // Two neighbours in a row may not touch.
   for (const row of document.querySelectorAll("#bar, #hero, #speed .lesser, footer, .set, .row0, #heads, header, .legend")) { const all = [...row.children].filter(seen).map(x => [x, x.getBoundingClientRect()]); all.forEach(([x, a], i) => { const n = all[i + 1]; if (n && a.right > n[1].left + 1 && a.bottom > n[1].top + 1 && n[1].bottom > a.top + 1) bad.push("on top of each other: " + x.textContent.trim().slice(0, 40) + " / " + n[0].textContent.trim().slice(0, 40)); }); }
   // Words nobody translated.
-  if (!["en", "de", "es"].includes(LANG)) { const k = document.createTreeWalker(document.body, 4); while (k.nextNode()) { const t = k.currentNode.data.trim(); if (seen(k.currentNode.parentElement) && !k.currentNode.parentElement.closest("script, option, textarea, pre") && /(^|[ (])[a-z]{3,}([ ,.)]|$)/.test(t) && !k.currentNode.parentElement.closest(".name, .url, [title^='<'], pre, code") && !/[^\\x00-\\x7f]|[<_]|\\.(com|org|net|iso)|Sintel|Buck/.test(t)) bad.push("English: " + t.slice(0, 80)); } }
+  if (!["en", "de", "es"].includes(LANG) && !location.search.includes("nice")) { const k = document.createTreeWalker(document.body, 4); while (k.nextNode()) { const t = k.currentNode.data.trim(); if (seen(k.currentNode.parentElement) && !k.currentNode.parentElement.closest("script, option, textarea, pre") && /(^|[ (])[a-z]{3,}([ ,.)]|$)/.test(t) && !k.currentNode.parentElement.closest(".name, .url, [title^='<'], pre, code") && !/[^\\x00-\\x7f]|[<_]|\\.(com|org|net|iso)|Sintel|Buck/.test(t)) bad.push("English: " + t.slice(0, 80)); } }
   return [...new Set(bad)];
 })()`;
 for (const lang of langs) for (const page of pages) {
   const [ask, steps = [], size = [1240, 800]] = PAGES[page], setup = /^setup/.test(ask);
   at = `${lang} ${page}`;
   await send("Emulation.setDeviceMetricsOverride", { width: setup ? 860 : size[0], height: setup ? 560 : size[1], deviceScaleFactor: 1.25, mobile: false });
-  await send("Page.navigate", { url: (setup ? `http://localhost:4184/?${ask.slice(6)}` : `http://localhost:4183/ui/index.html?${ask}&water=${water}`) + `&lang=${lang}` });
+  await send("Page.navigate", { url: (setup ? `http://localhost:4184/?${ask.slice(6)}` : `http://localhost:4183/ui/index.html?${ask}&water=${water}${process.env.NICE ? "&nice" : ""}`) + `&lang=${lang}` });
   await sleep(200);
   const there = setup ? `document.readyState === "complete" && document.querySelector(".panel:not([inert])")` : `document.readyState === "complete" && (!document.querySelector("#app").hidden || !document.querySelector("#first").hidden || document.querySelector(".gate, .box"))`;
   for (let i = 0; i < 200 && !(await run(`!!(${there})`)); i++) await sleep(100);

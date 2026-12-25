@@ -335,7 +335,7 @@
   "Opening": "열기",
   "From another app": "다른 앱에서 가져오기",
   "With folders, progress and labels. You choose which.": "폴더, 진행률, 라벨까지 함께 가져와요. 가져올 토렌트는 직접 선택해요.",
-  "Look": "모양",
+  "Look": "살펴보기",
   "Privacy": "개인 정보",
   "Password for the window": "창 암호",
   "It keeps others out of this window. Downloads go on while it's locked, and nothing is encrypted.": "다른 사람이 이 창을 사용하지 못하게 해요. 잠겨 있는 동안에도 다운로드는 계속되며, 아무것도 암호화하지 않아요.",
@@ -824,7 +824,8 @@
   "Delete": "삭제",
   "7 days": "7일",
   "30 days": "30일",
-  "12 months": "12개월"
+  "12 months": "12개월",
+  "Added||on a button, once it was added": "추가됨"
  },
  "said": {
   "That address is too long.": "주소가 너무 길어요.",

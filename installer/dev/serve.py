@@ -49,4 +49,6 @@ class Page(http.server.BaseHTTPRequestHandler):
         pass
 
 
+# With the usual five in line, a page loses some of its files as soon as two browsers ask.
+http.server.ThreadingHTTPServer.request_queue_size = 100
 http.server.ThreadingHTTPServer(('127.0.0.1', 4184), Page).serve_forever()

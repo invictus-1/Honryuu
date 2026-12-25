@@ -10,6 +10,8 @@ import urllib.parse
 
 from PIL import Image
 
+import speak
+
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 APP = pathlib.Path(__file__).parent.parent
 DOCS = APP.parent / 'docs'
@@ -26,8 +28,6 @@ SHOTS = {
 
 # The made-up list has some nasty names for testing, and other companies' names. Not for pictures.
 BETTER = [
-    (b"<img src=x onerror=document.title='broken'><b>bold?</b>", b'Night on the Galactic Railroad (audiobook)'),
-    (b'ProtonVPN', b'My VPN'),
     (b'Some Series, Season 1', b'Field recordings, summer'),
     (b'Season 1\\\\Episode ${i + 1}.mkv', b'Day 1\\\\River ${i + 1}.flac'),
     (b'Extras\\\\Trailer.mp4.exe', b'Extras\\\\Cover.jpg.exe'),
@@ -43,12 +43,15 @@ class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
         file = APP / path[1:]
-        if '..' in path or file.suffix not in TYPES or not file.is_file():
+        if '..' in path or file.suffix not in TYPES or not file.is_file() and path != '/ui/words-now.js':
             return self.send_error(404)
-        body = file.read_bytes()
+        body = file.read_bytes() if file.is_file() else b''
         if path == '/ui/index.html':
             body = body.replace(b'<script src="waters.js">', b'<script src="../dev/mock.js"></script><script src="waters.js">')
+        if path == '/ui/words-now.js':
+            body = b'window.WORDS = {};'
         if path == '/dev/mock.js':
+            body = speak.nice(body)
             for old, new in BETTER:
                 assert old in body, old
                 body = body.replace(old, new)

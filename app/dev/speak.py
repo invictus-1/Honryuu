@@ -6,6 +6,14 @@ import re
 import urllib.parse
 
 LANG = pathlib.Path(__file__).parent.parent / 'lang'
+NAMES = json.loads(pathlib.Path(__file__).with_name('names.json').read_text('utf-8'))
+
+
+def nice(mock):
+    """mock.js for pictures that are shown: every name in the list made up, and no company's."""
+    mock, n = re.subn(r'const names = \[.*\];', lambda _: f'const names = {json.dumps(NAMES, ensure_ascii=False)};', mock.decode())
+    assert n == 1
+    return mock.replace('ProtonVPN', 'My VPN').replace('Big Buck Bunny 2008 1080p', NAMES[0]).encode()
 
 
 def longer(text):

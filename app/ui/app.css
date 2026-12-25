@@ -22,15 +22,19 @@
   --round: 12px; --out: cubic-bezier(.2, .8, .2, 1);
   color-scheme: dark;
 }
+/* The Latin letters alone: ours also hold a few Japanese characters, which would stand between those of another font. */
+@font-face { font-family: "Zen Kaku Latin"; font-weight: 400; font-display: swap; src: url("fonts/ZenKakuGothicNew-Regular.woff2") format("woff2"); unicode-range: U+0-2FF, U+2010-203A, U+20AC, U+2190-2212; }
+@font-face { font-family: "Zen Kaku Latin"; font-weight: 500; font-display: swap; src: url("fonts/ZenKakuGothicNew-Medium.woff2") format("woff2"); unicode-range: U+0-2FF, U+2010-203A, U+20AC, U+2190-2212; }
+@font-face { font-family: "Zen Kaku Latin"; font-weight: 700; font-display: swap; src: url("fonts/ZenKakuGothicNew-Bold.woff2") format("woff2"); unicode-range: U+0-2FF, U+2010-203A, U+20AC, U+2190-2212; }
+@font-face { font-family: "Shippori Latin"; font-weight: 600; font-display: swap; src: url("fonts/ShipporiMincho-SemiBold.woff2") format("woff2"); unicode-range: U+0-2FF, U+2010-203A, U+20AC, U+2190-2212; }
 /* Our own fonts have no Cyrillic, Chinese or Korean letters. Windows' own have, and each language gets its own: the same
    character is drawn differently in Chinese and in Japanese. What is Japanese on purpose (lang="ja") stays as it was drawn. */
 :root:lang(ru) { --sans: "Segoe UI Variable Text", "Segoe UI", sans-serif; --serif: "Shippori", Cambria, Georgia, serif; }
 /* One font for a whole title, not one for its Russian and one for its Latin words. The big numbers keep ours. */
-:root:lang(ru) :is(h1, h2, h3, h4, #cap, #over b) { font-family: Cambria, Georgia, serif; }
-:root:lang(ru) :is(h1:has(small), h1 small) { font-family: "Shippori", "Shippori JP", serif; }
-:root:lang(zh) { --sans: "Zen Kaku", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; --serif: "Shippori", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; }
-:root:lang(ja) { --sans: "Zen Kaku", "Yu Gothic UI", "Meiryo UI", sans-serif; }
-:root:lang(ko) { --sans: "Zen Kaku", "Malgun Gothic", sans-serif; --serif: "Shippori", "Malgun Gothic", sans-serif; }
+:root:lang(ru) :is(h1:not(:has(small)), h2, h3, h4, #cap, #over b) { font-family: Cambria, Georgia, serif; }
+:root:lang(zh) { --sans: "Zen Kaku Latin", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; --serif: "Shippori Latin", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; }
+:root:lang(ja) { --sans: "Zen Kaku Latin", "Yu Gothic UI", "Meiryo UI", sans-serif; }
+:root:lang(ko) { --sans: "Zen Kaku Latin", "Malgun Gothic", sans-serif; --serif: "Shippori Latin", "Malgun Gothic", sans-serif; }
 [lang="ja"]:not(:root) { --sans: "Zen Kaku", "Yu Gothic UI", "Meiryo UI", sans-serif; --serif: "Shippori", "Shippori JP", "Yu Mincho", serif; }
 /* Korean breaks between words, Japanese between phrases. */
 :root:lang(ko) body { word-break: keep-all; overflow-wrap: anywhere; }

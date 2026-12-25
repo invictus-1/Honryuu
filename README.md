@@ -53,9 +53,10 @@ With protection on, Honryuu binds transfers to the adapter you selected. Turning
 - Import supported torrents, progress and totals from qBittorrent. Keep the originals until you check the results.
 - Statistics, and a history that's locked to your Windows account. You can turn it off
 - An optional window password. It protects the interface. It does not encrypt your downloaded files or the whole list.
+- Seven languages: English, German, Spanish, Russian, Chinese, Japanese and Korean. It takes the language of Windows, and the settings have the choice
 - Check for updates accepts only updates signed with the suite’s key
 
-![Night river statistics and totals for the last seven days](docs/statistics.jpg)
+![Great wave statistics and totals for the last seven days](docs/statistics.jpg)
 
 ## Eight waters
 
