@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use crate::natpmp::{vpn_udp_socket, SLICE};
 use crate::view::Leaving;
 
+/// Tests ask a made-up name server of their own, never the PC's.
+pub const PORT: u16 = if cfg!(test) { 45353 } else { 53 };
+
 fn build_query(id: u16, name: &str) -> Option<Vec<u8>> {
     let mut q = Vec::with_capacity(64);
     q.extend_from_slice(&id.to_be_bytes());
@@ -112,9 +115,16 @@ fn public_answers_only() {
 
 /// Looks up `name` at `server` through the VPN adapter.
 pub fn resolve(name: &str, server: Ipv4Addr, local: Ipv4Addr, if_index: u32, leaving: &Leaving) -> Result<Vec<Ipv4Addr>, String> {
+    if leaving.asked() {
+        return Err("closing".into());
+    }
     let sock = vpn_udp_socket(local, if_index).map_err(|e| e.to_string())?;
-    let to = SocketAddr::V4(SocketAddrV4::new(server, 53));
+    let to = SocketAddr::V4(SocketAddrV4::new(server, PORT));
     for attempt in 0..3 {
+        // Once it's over nothing more goes out.
+        if leaving.asked() {
+            return Err("closing".into());
+        }
         let id = crate::rand::u16();
         let q = build_query(id, name).ok_or("not a valid name")?;
         sock.send_to(&q, to).map_err(|e| e.to_string())?;

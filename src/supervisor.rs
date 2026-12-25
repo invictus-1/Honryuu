@@ -57,6 +57,9 @@ const RENEW_EVERY: Duration = Duration::from_secs(45);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_PORT_GRACE: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const DHT_BOOTSTRAP: &[(&str, u16)] = &[("one.invalid", 6881), ("two.invalid", 6882), ("three.invalid", 6883), ("four.invalid", 6884)];
+#[cfg(not(test))]
 const DHT_BOOTSTRAP: &[(&str, u16)] = &[
     ("router.bittorrent.com", 6881),
     ("dht.transmissionbt.com", 6881),
@@ -70,6 +73,8 @@ enum State {
     NoVpn,
     /// VPN there: asking for the port.
     Starting,
+    /// Port known or not needed: looking up the DHT's first addresses.
+    Naming,
     /// Listening was requested: checking that it really happened.
     Checking,
     /// Working.
@@ -521,26 +526,35 @@ pub fn grant_box(home: &Path, cfg: &Config, exe: &Path) -> Result<(), String> {
     fs::write(&marker, want).map_err(|e| e.to_string())
 }
 
-/// The VPN's gateway, asked for a port in a thread of its own: one that's slow or never answers must not hold up the
-/// window's clicks. Its connection is bound to the VPN like before. When this goes, the thread sends nothing more and
-/// ends within a moment, and what it still hears reaches nobody.
-struct PortAsk {
-    /// The VPN as it was, its gateway and our own port: an answer only counts for these.
+/// Something asked over the VPN in a thread of its own: a server that's slow or never answers must not hold up the
+/// window's clicks. Its connections are bound to the VPN. When this goes, the thread sends nothing more and ends within
+/// a moment, and what it still hears reaches nobody.
+struct Aside<T> {
+    /// The VPN as it was, who is asked there and our own port: an answer only counts for these.
     on: Adapter,
-    gw: Ipv4Addr,
-    port: u16,
+    to: (Ipv4Addr, u16),
     since: Instant,
-    answer: Receiver<Result<PortAnswer, natpmp::Error>>,
+    answer: Receiver<T>,
     thread: std::thread::JoinHandle<()>,
     told: bool,
     enough: Leaving,
 }
+
+type PortAsk = Aside<Result<PortAnswer, natpmp::Error>>;
+type NamesAsk = Aside<Names>;
 
 struct PortAnswer {
     udp: natpmp::Mapping,
     tcp: natpmp::Mapping,
     /// Only for tests.
     seen: Option<Ipv4Addr>,
+}
+
+/// The DHT's first addresses, and what went wrong on the way.
+#[derive(Default)]
+struct Names {
+    nodes: Vec<String>,
+    failed: Vec<String>,
 }
 
 /// Set as long as a thread asks, so that there's never a second one.
@@ -556,29 +570,25 @@ impl Drop for Busy {
     }
 }
 
-impl PortAsk {
-    fn new(on: &Adapter, gw: Ipv4Addr, port: u16, test_endpoint: bool, busy: Busy) -> std::io::Result<PortAsk> {
+impl<T: Send + 'static> Aside<T> {
+    /// `ask` gets the VPN's address and adapter, and what tells it to stop.
+    fn new(what: &str, on: &Adapter, to: (Ipv4Addr, u16), busy: Busy, ask: impl FnOnce(Ipv4Addr, u32, &Leaving) -> T + Send + 'static) -> std::io::Result<Aside<T>> {
         let (tx, answer) = mpsc::channel();
         let enough = Leaving::default();
         let stop = enough.clone();
         let (local, if_index) = (on.ipv4[0], on.if_index);
-        let thread = std::thread::Builder::new().name("port".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name(what.into()).spawn(move || {
             let _busy = busy;
-            let ask = || {
-                let sock = natpmp::vpn_udp_socket(local, if_index).map_err(natpmp::Error::Socket)?;
-                let udp = natpmp::map(&sock, gw, Proto::Udp, port, &stop)?;
-                let tcp = natpmp::map(&sock, gw, Proto::Tcp, port, &stop)?;
-                let seen = if test_endpoint { natpmp::public_address(&sock, gw, &stop).ok() } else { None };
-                Ok(PortAnswer { udp, tcp, seen })
-            };
-            let _ = tx.send(ask());
+            let _ = tx.send(ask(local, if_index, &stop));
         })?;
-        Ok(PortAsk { on: on.clone(), gw, port, since: Instant::now(), answer, thread, told: false, enough })
+        Ok(Aside { on: on.clone(), to, since: Instant::now(), answer, thread, told: false, enough })
     }
+}
 
-    /// Whether an answer still counts. An old one doesn't: the port could be somebody else's by now.
-    fn fits(&self, a: &Adapter, gw: Ipv4Addr, port: u16) -> bool {
-        Supervisor::same_route(&self.on, a) && (self.gw, self.port) == (gw, port) && self.since.elapsed() < RENEW_EVERY
+impl<T> Aside<T> {
+    /// Whether an answer still counts. An old one doesn't: a port could be somebody else's by now.
+    fn fits(&self, a: &Adapter, to: (Ipv4Addr, u16)) -> bool {
+        Supervisor::same_route(&self.on, a) && self.to == to && self.since.elapsed() < RENEW_EVERY
     }
 
     /// True once, so that nobody waits for the next look at everything.
@@ -590,10 +600,36 @@ impl PortAsk {
     }
 }
 
-impl Drop for PortAsk {
+impl<T> Drop for Aside<T> {
     fn drop(&mut self) {
         self.enough.say(false);
     }
+}
+
+fn ask_port(local: Ipv4Addr, if_index: u32, gw: Ipv4Addr, port: u16, test_endpoint: bool, stop: &Leaving) -> Result<PortAnswer, natpmp::Error> {
+    let sock = natpmp::vpn_udp_socket(local, if_index).map_err(natpmp::Error::Socket)?;
+    let udp = natpmp::map(&sock, gw, Proto::Udp, port, stop)?;
+    let tcp = natpmp::map(&sock, gw, Proto::Tcp, port, stop)?;
+    let seen = if test_endpoint { natpmp::public_address(&sock, gw, stop).ok() } else { None };
+    Ok(PortAnswer { udp, tcp, seen })
+}
+
+fn ask_names(local: Ipv4Addr, if_index: u32, server: Ipv4Addr, stop: &Leaving) -> Names {
+    let mut n = Names::default();
+    let asked = Instant::now();
+    for (name, port) in DHT_BOOTSTRAP {
+        match dns::resolve(name, server, local, if_index, stop) {
+            Ok(ips) => n.nodes.extend(ips.iter().take(2).map(|ip| format!("{ip}:{port}"))),
+            Err(e) => {
+                n.failed.push(e);
+                // A name server that's silent is silent for the others too.
+                if stop.asked() || asked.elapsed() > Duration::from_secs(5) {
+                    break;
+                }
+            }
+        }
+    }
+    n
 }
 
 pub struct Supervisor {
@@ -624,6 +660,8 @@ pub struct Supervisor {
     natpmp_epoch: Option<u32>,
     port_ask: Option<PortAsk>,
     port_busy: Arc<AtomicBool>,
+    names_ask: Option<NamesAsk>,
+    names_busy: Arc<AtomicBool>,
     /// The VPN as a test wants it, there or gone.
     #[cfg(test)]
     made_up: Option<Option<Adapter>>,
@@ -795,6 +833,8 @@ impl Supervisor {
             natpmp_epoch: None,
             port_ask: None,
             port_busy: Arc::default(),
+            names_ask: None,
+            names_busy: Arc::default(),
             #[cfg(test)]
             made_up: None,
             no_ports: 0,
@@ -1023,6 +1063,9 @@ impl Supervisor {
 
     /// Whoever waits for an answer from a worker that's gone gets none.
     fn forget_questions(&mut self) {
+        // Without it nobody looks at the VPN until it's back, so nothing is asked there meanwhile.
+        self.port_ask = None;
+        self.names_ask = None;
         self.adding.clear();
         self.past = self.past_queue(Path::new(""));
         self.inspecting.clear();
@@ -2268,7 +2311,7 @@ impl Supervisor {
                 State::NoVpn if self.vpn.is_some() => "starting",
                 State::NoVpn if self.vpn_replaced => "vpn-replaced",
                 State::NoVpn => "no-vpn",
-                State::Starting | State::Checking => "connecting",
+                State::Starting | State::Naming | State::Checking => "connecting",
                 State::Up if self.last_answer.is_none() => "silent",
                 State::Up => "up",
                 State::Failed => "failed",
@@ -3049,6 +3092,9 @@ impl Supervisor {
         if !matches!(s, State::Starting | State::Up) {
             self.port_ask = None;
         }
+        if s != State::Naming {
+            self.names_ask = None;
+        }
         if s == State::Up {
             self.torrents.values_mut().filter(|t| t.seen && t.told.is_none()).for_each(|t| t.told = Some(Instant::now()));
         }
@@ -3103,8 +3149,9 @@ impl Supervisor {
 
     /// Closes everything: no listening, no connections, paused.
     fn go_quiet(&mut self) {
-        // Also before sleep, and when the VPN changed: whoever asked for a port then gets no answer.
+        // Also before sleep, and when the VPN changed: whoever asked for a port or for names then gets no answer.
         self.port_ask = None;
+        self.names_ask = None;
         // From here on nothing is shared, so that time doesn't count.
         for t in self.torrents.values_mut() {
             t.n[at::SHARED_FOR] = t.shared_for();
@@ -3135,13 +3182,13 @@ impl Supervisor {
 
     /// None while it's still being asked. The answer can take many seconds, and nobody has to wait for it here.
     fn natpmp_round(&mut self, a: &Adapter) -> Option<Result<u16, natpmp::Error>> {
-        let gw = self.gateway(a);
-        if !self.port_ask.as_ref().is_some_and(|p| p.fits(a, gw, self.local_port)) {
+        let (gw, port, test) = (self.gateway(a), self.local_port, self.test_endpoint);
+        if !self.port_ask.as_ref().is_some_and(|p| p.fits(a, (gw, port))) {
             // An answer to another question, from before the VPN changed for example, counts for nothing.
             self.port_ask = None;
             // The one before ends within a moment. Until then nobody else asks.
             let busy = Busy::new(&self.port_busy)?;
-            return match PortAsk::new(a, gw, self.local_port, self.test_endpoint, busy) {
+            return match Aside::new("port", a, (gw, port), busy, move |ip, index, stop| ask_port(ip, index, gw, port, test, stop)) {
                 Ok(p) => {
                     self.port_ask = Some(p);
                     None
@@ -3203,35 +3250,61 @@ impl Supervisor {
         a.name_server(!self.cfg.require_vpn).unwrap_or_else(|| self.gateway(a))
     }
 
-    fn resolve_bootstrap(&mut self, a: &Adapter) {
-        if !self.cfg.dht {
-            return;
-        }
-        if let Some(t) = self.bootstrap_at {
-            if t.elapsed() < Duration::from_secs(3600) && !self.bootstrap.is_empty() {
-                return;
-            }
+    /// None while they're still being looked up. Nothing to look up is an answer too.
+    fn names_round(&mut self, a: &Adapter) -> Option<Option<Names>> {
+        let known = !self.bootstrap.is_empty() && self.bootstrap_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3600));
+        if !self.cfg.dht || known {
+            self.names_ask = None;
+            return Some(None);
         }
         let server = self.name_server(a);
-        let mut nodes = Vec::new();
-        let asked = Instant::now();
-        for (name, port) in DHT_BOOTSTRAP {
-            match dns::resolve(name, server, a.ipv4[0], a.if_index, &self.leaving) {
-                Ok(ips) => nodes.extend(ips.iter().take(2).map(|ip| format!("{ip}:{port}"))),
-                Err(e) => {
-                    log!("DHT: couldn't look up a start node through the VPN: {e}");
-                    // A name server that's silent is silent for the others too.
-                    if asked.elapsed() > Duration::from_secs(5) {
-                        break;
-                    }
+        if !self.names_ask.as_ref().is_some_and(|n| n.fits(a, (server, dns::PORT))) {
+            self.names_ask = None;
+            // The one before ends within a moment. Until then nobody else asks.
+            let busy = Busy::new(&self.names_busy)?;
+            return match Aside::new("names", a, (server, dns::PORT), busy, move |ip, index, stop| ask_names(ip, index, server, stop)) {
+                Ok(n) => {
+                    self.names_ask = Some(n);
+                    None
                 }
-            }
+                Err(e) => Some(Some(Names { nodes: Vec::new(), failed: vec![e.to_string()] })),
+            };
         }
-        log!("DHT: {} start nodes looked up through the VPN", nodes.len());
-        if !nodes.is_empty() {
-            self.bootstrap = nodes.join(",");
+        let names = match self.names_ask.as_ref()?.answer.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Ok(n) => n,
+            Err(mpsc::TryRecvError::Disconnected) => Names::default(),
+        };
+        self.names_ask = None;
+        Some(Some(names))
+    }
+
+    fn names_given(&mut self, n: Names) {
+        for e in &n.failed {
+            log!("DHT: couldn't look up a start node through the VPN: {e}");
+        }
+        log!("DHT: {} start nodes looked up through the VPN", n.nodes.len());
+        if !n.nodes.is_empty() {
+            self.bootstrap = n.nodes.join(",");
             self.bootstrap_at = Some(Instant::now());
         }
+    }
+
+    /// The last step before the connections open. It can take many seconds, and nobody has to wait for it here.
+    fn name_and_listen(&mut self, a: &Adapter) {
+        let answer = self.names_round(a);
+        // Whatever was heard counts for nothing once the VPN went or changed.
+        if self.leaving.asked() || !self.still_current(a) {
+            self.go_quiet();
+            self.set_state(State::NoVpn, "changed during lookup");
+            return;
+        }
+        let Some(names) = answer else { return };
+        if let Some(n) = names {
+            self.names_given(n);
+        }
+        self.apply_listen(false);
+        self.set_state(State::Checking, "opening connections on the VPN");
     }
 
     fn apply_listen(&mut self, reopen: bool) {
@@ -3335,7 +3408,7 @@ impl Supervisor {
             }
             self.drain();
             self.move_on();
-            if self.last_tick.elapsed() >= TICK || self.port_ask.as_mut().is_some_and(PortAsk::just_answered) {
+            if self.last_tick.elapsed() >= TICK || self.port_ask.as_mut().is_some_and(Aside::just_answered) || self.names_ask.as_mut().is_some_and(Aside::just_answered) {
                 self.last_tick = Instant::now();
                 self.tick();
                 // Outside tick(), which can end early (no VPN, sleep): a search always gets its answer.
@@ -3353,6 +3426,7 @@ impl Supervisor {
     fn finish(&mut self) {
         self.leaving.say(false); // also stopped by a file, or by a window that's gone
         self.port_ask = None;
+        self.names_ask = None;
         if let Some(m) = &self.moving {
             m.progress.stop.store(true, Ordering::Relaxed);
         }
@@ -3613,15 +3687,10 @@ impl Supervisor {
                     self.set_state(State::NoVpn, "changed during port request");
                     return;
                 }
-                self.resolve_bootstrap(&a);
-                if self.leaving.asked() || !self.still_current(&a) {
-                    self.go_quiet();
-                    self.set_state(State::NoVpn, "changed during lookup");
-                    return;
-                }
-                self.apply_listen(false);
-                self.set_state(State::Checking, "port known, opening connections on the VPN");
+                self.set_state(State::Naming, "port known");
+                self.name_and_listen(&a);
             }
+            State::Naming => self.name_and_listen(&a),
             State::Checking => {
                 let lt_ok = self.listen_tcp.is_some() && self.listen_utp.is_some();
                 if lt_ok && tcp_ok && udp_ok {
@@ -5197,11 +5266,15 @@ mod port_beside {
 
     /// Some filters on a PC (seen here) swallow whatever the first one says to a door that has just been opened.
     pub fn opened(at: Ipv4Addr) -> UdpSocket {
-        let sock = UdpSocket::bind((at, 5351)).unwrap();
+        opened_at(at, 5351)
+    }
+
+    fn opened_at(at: Ipv4Addr, port: u16) -> UdpSocket {
+        let sock = UdpSocket::bind((at, port)).unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         let heard = (0..25).any(|_| {
             let knock = UdpSocket::bind("127.0.0.1:0").unwrap();
-            knock.send_to(&[0], (at, 5351)).unwrap();
+            knock.send_to(&[0], (at, port)).unwrap();
             sock.recv_from(&mut [0u8; 64]).is_ok()
         });
         assert!(heard, "nothing gets to {at}");
@@ -5559,5 +5632,294 @@ mod port_beside {
             assert_eq!(after, if had.is_some() { vec![(1, 0), (2, 0)] } else { vec![] });
             fs::remove_dir_all(&s.home).unwrap();
         }
+    }
+
+    /// A made-up name server: notes when it's asked, and by whom, and answers as it's told.
+    struct NameServer {
+        at: Ipv4Addr,
+        asked: Arc<Mutex<Vec<(Instant, SocketAddr)>>>,
+        end: Arc<AtomicBool>,
+        t: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl NameServer {
+        /// `how`: after so long, with that address. None: silence.
+        fn new(last: u8, how: impl Fn() -> Option<(Duration, [u8; 4])> + Send + 'static) -> NameServer {
+            let at = Ipv4Addr::new(127, 0, 0, last);
+            let sock = opened_at(at, dns::PORT);
+            sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+            let (asked, end) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+            let (list, stop, start) = (asked.clone(), end.clone(), Instant::now());
+            let t = std::thread::spawn(move || {
+                let mut later = Vec::<(Instant, Vec<u8>, SocketAddr)>::new();
+                let mut buf = [0u8; 512];
+                while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
+                    if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                        if n > 12 {
+                            list.lock().unwrap().push((Instant::now(), from));
+                            if let Some((wait, ip)) = how() {
+                                let mut r = buf[..n].to_vec();
+                                (r[2], r[3], r[7]) = (0x81, 0x80, 1);
+                                r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                                r.extend_from_slice(&ip);
+                                later.push((Instant::now() + wait, r, from));
+                            }
+                        }
+                    }
+                    later.retain(|(due, r, to)| {
+                        let wait = *due > Instant::now();
+                        if !wait {
+                            let _ = sock.send_to(r, to);
+                        }
+                        wait
+                    });
+                }
+            });
+            NameServer { at, asked, end, t: Some(t) }
+        }
+        fn since(&self, t: Instant) -> usize {
+            self.asked.lock().unwrap().iter().filter(|q| q.0 > t).count()
+        }
+        fn places(&self) -> usize {
+            self.asked.lock().unwrap().iter().map(|q| q.1).collect::<HashSet<_>>().len()
+        }
+        fn vpn(&self, ip: Ipv4Addr) -> Adapter {
+            let mut a = vpn(ip);
+            a.dns = vec![IpAddr::V4(self.at)];
+            a
+        }
+    }
+
+    impl Drop for NameServer {
+        fn drop(&mut self) {
+            self.end.store(true, Ordering::SeqCst);
+            let _ = self.t.take().unwrap().join();
+        }
+    }
+
+    /// The port comes at once, and then the names are looked up.
+    fn ready_for_names(gw: &Gateway, a: &Adapter) -> (Supervisor, Said) {
+        let (mut s, said) = ready(gw, a);
+        s.cfg.dht = true;
+        (s, said)
+    }
+
+    const NODES: &str = "dht_bootstrap_nodes=8.8.1.1:6881,8.8.1.1:6882,8.8.1.1:6883,8.8.1.1:6884\n";
+
+    /// The real loop, and a name server that takes its time with each of the four. The window always hears back at once.
+    #[test]
+    fn the_window_hears_back_while_names_are_looked_up() {
+        let gw = Gateway::new(91, |_| Some((Duration::ZERO, 4000)));
+        let names = NameServer::new(91, || Some((Duration::from_millis(700), [8, 8, 1, 1])));
+        let a = names.vpn(Ipv4Addr::LOCALHOST);
+        let (mut s, mut said) = ready_for_names(&gw, &a);
+        s.cfg.vpn.guid = "{test}".into();
+        let (tx, rx) = mpsc::channel();
+        s.window = Some(rx);
+        let window = std::thread::spawn(move || {
+            let (start, mut longest, mut n) = (Instant::now(), Duration::ZERO, 0);
+            while !said.has("listen_interfaces={test}") {
+                assert!(start.elapsed() < Duration::from_secs(25), "it doesn't open");
+                let (reply, answer) = mpsc::channel();
+                let asked = Instant::now();
+                tx.send(Command::Files { id: "nobody".into(), reply }).unwrap();
+                assert!(matches!(answer.recv_timeout(Duration::from_secs(20)), Err(mpsc::RecvTimeoutError::Disconnected)));
+                longest = longest.max(asked.elapsed());
+                n += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Opened only now, and with all four.
+            assert!(said.all.iter().any(|l| l.contains("listen_interfaces={test}") && l.contains(NODES)), "{:?}", said.all);
+            tx.send(Command::Quit).unwrap();
+            (start.elapsed(), longest, n)
+        });
+        s.go_on();
+        let (all, longest, n) = window.join().unwrap();
+        println!("{n} questions in {all:?}, the slowest answer after {longest:?}");
+        assert!(all > Duration::from_millis(2800) && longest < QUICK, "{longest:?} of {all:?}");
+        // The port was asked for once, not again while the names took their time.
+        assert_eq!((names.places(), gw.asked().iter().filter(|q| q.lease > 0).map(|q| q.from).collect::<HashSet<_>>().len()), (4, 1));
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// Silence: only the first name is tried, and then it goes on without.
+    #[test]
+    fn a_silent_name_server_holds_nothing_up() {
+        let gw = Gateway::new(92, |_| Some((Duration::ZERO, 4000)));
+        let names = NameServer::new(92, || None);
+        let a = names.vpn(Ipv4Addr::LOCALHOST);
+        let (mut s, mut said) = ready_for_names(&gw, &a);
+        let start = Instant::now();
+        let longest = look(&mut s, 25, |s| s.state == State::Checking);
+        assert!(start.elapsed() > Duration::from_secs(6) && longest < QUICK, "{longest:?} of {:?}", start.elapsed());
+        assert_eq!((names.places(), s.port, s.bootstrap.as_str()), (1, Some(4000), ""));
+        assert!(said.has("dht_bootstrap_nodes=\n"));
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// Closing in the middle waits for no name, and nothing more is asked.
+    #[test]
+    fn quitting_while_names_are_looked_up() {
+        let gw = Gateway::new(93, |_| Some((Duration::ZERO, 4000)));
+        let names = NameServer::new(93, || None);
+        let a = names.vpn(Ipv4Addr::LOCALHOST);
+        let (mut s, _said) = ready_for_names(&gw, &a);
+        let (tx, rx) = mpsc::channel();
+        s.window = Some(rx);
+        let asked = names.asked.clone();
+        let window = std::thread::spawn(move || {
+            let start = Instant::now();
+            while asked.lock().unwrap().is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(Command::Quit).unwrap();
+            Instant::now()
+        });
+        s.go_on();
+        let quit = window.join().unwrap();
+        println!("closed after {:?}", quit.elapsed());
+        assert!(quit.elapsed() < Duration::from_millis(3000), "{:?}", quit.elapsed());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(names.since(quit + Duration::from_millis(100)), 0);
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    // --- new
+    /// Looks until the names are being asked for and the first question is there.
+    fn asking(s: &mut Supervisor, names: &NameServer) {
+        let t = Instant::now();
+        look(s, 10, |s| s.state == State::Naming && names.since(t) > 0);
+        assert!(s.names_ask.is_some());
+    }
+
+    fn wait_for_names(s: &mut Supervisor) {
+        let t = Instant::now();
+        while !s.names_ask.as_mut().unwrap().just_answered() {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The VPN goes during it, or gets another address, or only another gateway: names from before count for nothing.
+    #[test]
+    fn names_from_before_count_for_nothing() {
+        let gw = Gateway::new(94, |_| Some((Duration::ZERO, 4000)));
+        let now = Arc::new(AtomicBool::new(false));
+        let new = now.clone();
+        let names = NameServer::new(94, move || Some(if new.load(Ordering::SeqCst) { (Duration::ZERO, [8, 8, 1, 1]) } else { (Duration::from_millis(300), [9, 9, 9, 9]) }));
+        let a = names.vpn(Ipv4Addr::LOCALHOST);
+        let mut same_address = a.clone();
+        same_address.gateways = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 99))];
+        for (gone, then) in [(true, a.clone()), (false, names.vpn(Ipv4Addr::new(127, 0, 0, 8))), (false, same_address)] {
+            now.store(false, Ordering::SeqCst);
+            let (mut s, mut said) = ready_for_names(&gw, &a);
+            asking(&mut s, &names);
+            if gone {
+                s.made_up = Some(None);
+                s.tick();
+                let gone = Instant::now();
+                assert!(s.state == State::NoVpn && s.names_ask.is_none());
+                std::thread::sleep(Duration::from_millis(1500));
+                s.tick();
+                assert_eq!(names.since(gone), 0, "asked on without the VPN");
+            } else {
+                // All four answered, but nobody looked.
+                wait_for_names(&mut s);
+            }
+            now.store(true, Ordering::SeqCst);
+            s.made_up = Some(Some(then));
+            let longest = look(&mut s, 20, |s| s.state == State::Checking);
+            assert!(longest < QUICK, "{longest:?}");
+            assert!(said.has(NODES) && !said.has("9.9.9.9") && !s.bootstrap.contains("9.9.9.9"));
+            fs::remove_dir_all(&s.home).unwrap();
+        }
+    }
+
+    /// Ready to be used, and at that moment the VPN is gone: nothing stays, nothing opens. Old ones are asked for again.
+    #[test]
+    fn the_vpn_is_checked_once_more_before_names_are_used() {
+        let gw = Gateway::new(95, |_| Some((Duration::ZERO, 4000)));
+        let names = NameServer::new(95, || Some((Duration::ZERO, [8, 8, 1, 1])));
+        let a = names.vpn(Ipv4Addr::LOCALHOST);
+        let (mut s, mut said) = ready_for_names(&gw, &a);
+        s.cfg.vpn.guid = "{test}".into();
+        s.vpn = Some(a.clone());
+        s.set_state(State::Naming, "test");
+        s.name_and_listen(&a);
+        wait_for_names(&mut s);
+        s.names_ask.as_mut().unwrap().since -= Duration::from_secs(60);
+        s.name_and_listen(&a);
+        assert!(s.state == State::Naming && s.bootstrap.is_empty());
+        let t = Instant::now();
+        while s.names_ask.is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            s.name_and_listen(&a);
+        }
+        wait_for_names(&mut s);
+        s.made_up = Some(None);
+        s.name_and_listen(&a);
+        assert_eq!((s.state, s.names_ask.is_none(), s.bootstrap.as_str(), s.bootstrap_at), (State::NoVpn, true, "", None));
+        assert!(!said.has("listen_interfaces={test}") && !said.has("8.8.1.1"));
+        // Switched off meanwhile: nothing is asked, and it opens.
+        (s.made_up, s.cfg.dht) = (Some(Some(a.clone())), false);
+        s.set_state(State::Naming, "test");
+        let t = Instant::now();
+        s.name_and_listen(&a);
+        assert_eq!((s.state, names.since(t)), (State::Checking, 0));
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// Before sleep, and when the download part is gone, no further name is asked for.
+    #[test]
+    fn no_name_is_asked_once_it_went_quiet() {
+        let gw = Gateway::new(96, |_| Some((Duration::ZERO, 4000)));
+        let names = NameServer::new(96, || Some((Duration::from_millis(300), [8, 8, 1, 1])));
+        let a = names.vpn(Ipv4Addr::LOCALHOST);
+        for sleep in [true, false] {
+            let (mut s, said) = ready_for_names(&gw, &a);
+            asking(&mut s, &names);
+            if sleep {
+                (s.sleep_announced, s.sleep_at) = (true, Instant::now());
+                s.go_quiet();
+            } else {
+                drop(said);
+                s.last_failed_try = Instant::now();
+                s.drain();
+                assert!(s.worker.is_none());
+            }
+            let quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_millis(1500) {
+                s.tick();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!((names.since(quiet), s.names_ask.is_none(), s.bootstrap.as_str()), (0, true, ""));
+            fs::remove_dir_all(&s.home).unwrap();
+        }
+    }
+
+    /// A VPN that changes all the time: always only one thread looks up names.
+    #[test]
+    fn names_are_never_asked_by_two() {
+        let names = NameServer::new(97, || None);
+        let gw = Gateway::new(97, |_| None);
+        let (a, b) = (names.vpn(Ipv4Addr::LOCALHOST), names.vpn(Ipv4Addr::new(127, 0, 0, 9)));
+        let (mut s, _said) = ready_for_names(&gw, &a);
+        let (t, mut rounds) = (Instant::now(), 0);
+        while t.elapsed() < Duration::from_millis(1500) {
+            assert!(s.names_round(if rounds % 2 == 0 { &a } else { &b }).is_none());
+            rounds += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let places = names.places();
+        println!("{rounds} changes, {places} rounds");
+        assert!(rounds > 30 && places >= 2 && places <= rounds / 2, "{places} of {rounds}");
+        s.names_ask = None;
+        let t = Instant::now();
+        while s.names_busy.load(Ordering::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir_all(&s.home).unwrap();
     }
 }
