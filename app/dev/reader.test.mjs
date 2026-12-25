@@ -111,6 +111,14 @@ test("each torrent says which one of how many it is", async () => {
   assert.deepEqual(await js(`(() => { const e = live.get(shown[200].id).e; return [e.getAttribute("aria-posinset"), e.getAttribute("aria-setsize")]; })()`), ["201", "400"]);
 });
 
+test("a torrent begins with its name", async () => {
+  await open();
+  const { result: { nodes } } = await send("Accessibility.getFullAXTree");
+  const said = nodes.filter((n) => n.role?.value === "option" && !n.ignored).map((n) => n.name.value.trim()), names = await js(`[...live.keys()].map((id) => rows.get(id).name)`);
+  assert.ok(names.length > 3);
+  for (const n of names) assert.ok(said.some((s) => s.startsWith(n)), `${n}: ${said.join(" | ")}`);
+});
+
 test("the window's own buttons are reached with Tab", async () => {
   await open();
   const stops = () => js(`["w-min", "w-max", "w-close"].map(i => $(i).tabIndex)`);

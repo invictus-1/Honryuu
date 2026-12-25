@@ -122,7 +122,8 @@ function makeRow(id) {
     e, fill: h("div.fill", {}, h("b"), h("i")), icon: shape("0 0 16 16", PLAY), name: h("div.name"), what: h("div.what"),
     rate: h("div.rate"), down: h("b"), up: h("span"), num: document.createTextNode(""),
   };
-  p.play = h("button.play", { tabIndex: -1, onclick: ev => { ev.stopPropagation(); toggle([id]); }, ondblclick: ev => ev.stopPropagation() }, p.icon);
+  // Not for a screen reader: it would come before the torrent's name, and Space does the same.
+  p.play = h("button.play", { tabIndex: -1, "aria-hidden": "true", onclick: ev => { ev.stopPropagation(); toggle([id]); }, ondblclick: ev => ev.stopPropagation() }, p.icon);
   p.rate.append(p.down, p.up);
   p.fill.classList.add("jump");
   e.append(p.fill, h("div.in", {}, p.play, h("div", { style: "min-width:0" }, h("div.title", {}, p.name, p.chips = h("span.chips")), p.what), p.rate, h("div.pct", {}, p.num, h("small", {}, "%"))));
