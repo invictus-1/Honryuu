@@ -118,7 +118,9 @@ test("the window's own buttons are reached with Tab", async () => {
   // Tab goes round inside an open question.
   await js(`askRemove([...rows.keys()].slice(0, 1))`);
   assert.deepEqual(await stops(), [-1, -1, -1]);
+  assert.equal(await js(`document.querySelectorAll('#win [aria-hidden="true"]').length`), 3);
   for (let i = 0; i < 6; i++) { await key("Tab"); assert.ok(await js(`document.activeElement === document.body || !!document.activeElement.closest(".box")`)); }
   await key("Escape");
   assert.deepEqual(await stops(), [0, 0, 0]);
+  assert.equal(await js(`document.querySelectorAll('#win [aria-hidden]').length`), 0);
 });
