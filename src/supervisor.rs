@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -522,10 +522,14 @@ pub fn grant_box(home: &Path, cfg: &Config, exe: &Path) -> Result<(), String> {
 }
 
 /// The VPN's gateway, asked for a port in a thread of its own: one that's slow or never answers must not hold up the
-/// window's clicks. Its connection is bound to the VPN like before, and it ends within a moment when this goes.
+/// window's clicks. Its connection is bound to the VPN like before. When this goes, the thread sends nothing more and
+/// ends within a moment, and what it still hears reaches nobody.
 struct PortAsk {
-    /// Own address, adapter, gateway and own port: an answer only counts for these.
-    to: (Ipv4Addr, u32, Ipv4Addr, u16),
+    /// The VPN as it was, its gateway and our own port: an answer only counts for these.
+    on: Adapter,
+    gw: Ipv4Addr,
+    port: u16,
+    since: Instant,
     answer: Receiver<Result<PortAnswer, natpmp::Error>>,
     thread: std::thread::JoinHandle<()>,
     told: bool,
@@ -539,13 +543,27 @@ struct PortAnswer {
     seen: Option<Ipv4Addr>,
 }
 
+/// Set as long as a thread asks, so that there's never a second one.
+struct Busy(Arc<AtomicBool>);
+impl Busy {
+    fn new(flag: &Arc<AtomicBool>) -> Option<Busy> {
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Busy(flag.clone()))
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl PortAsk {
-    fn new(to: (Ipv4Addr, u32, Ipv4Addr, u16), test_endpoint: bool) -> PortAsk {
+    fn new(on: &Adapter, gw: Ipv4Addr, port: u16, test_endpoint: bool, busy: Busy) -> std::io::Result<PortAsk> {
         let (tx, answer) = mpsc::channel();
         let enough = Leaving::default();
         let stop = enough.clone();
-        let thread = std::thread::spawn(move || {
-            let (local, if_index, gw, port) = to;
+        let (local, if_index) = (on.ipv4[0], on.if_index);
+        let thread = std::thread::Builder::new().name("port".into()).spawn(move || {
+            let _busy = busy;
             let ask = || {
                 let sock = natpmp::vpn_udp_socket(local, if_index).map_err(natpmp::Error::Socket)?;
                 let udp = natpmp::map(&sock, gw, Proto::Udp, port, &stop)?;
@@ -554,8 +572,13 @@ impl PortAsk {
                 Ok(PortAnswer { udp, tcp, seen })
             };
             let _ = tx.send(ask());
-        });
-        PortAsk { to, answer, thread, told: false, enough }
+        })?;
+        Ok(PortAsk { on: on.clone(), gw, port, since: Instant::now(), answer, thread, told: false, enough })
+    }
+
+    /// Whether an answer still counts. An old one doesn't: the port could be somebody else's by now.
+    fn fits(&self, a: &Adapter, gw: Ipv4Addr, port: u16) -> bool {
+        Supervisor::same_route(&self.on, a) && (self.gw, self.port) == (gw, port) && self.since.elapsed() < RENEW_EVERY
     }
 
     /// True once, so that nobody waits for the next look at everything.
@@ -600,6 +623,10 @@ pub struct Supervisor {
     port: Option<u16>,
     natpmp_epoch: Option<u32>,
     port_ask: Option<PortAsk>,
+    port_busy: Arc<AtomicBool>,
+    /// The VPN as a test wants it, there or gone.
+    #[cfg(test)]
+    made_up: Option<Option<Adapter>>,
     /// How often in a row we got no port.
     no_ports: u32,
     /// How often everything's progress was saved.
@@ -767,6 +794,9 @@ impl Supervisor {
             port: None,
             natpmp_epoch: None,
             port_ask: None,
+            port_busy: Arc::default(),
+            #[cfg(test)]
+            made_up: None,
             no_ports: 0,
             saves: 0,
             last_renew: old,
@@ -2969,10 +2999,20 @@ impl Supervisor {
             == (&f.ipv4, &f.ipv6, &f.guid, f.if_index, f.ipv6_if_index, &f.dns, &f.gateways)
     }
 
+    /// The VPN as Windows shows it at this moment. With "Only download through a VPN" off, whatever
+    /// Windows uses for the internet takes its place.
+    fn way_now(&self) -> Option<Adapter> {
+        #[cfg(test)]
+        if let Some(a) = &self.made_up {
+            return a.clone();
+        }
+        if self.cfg.require_vpn { adapters::find(&self.cfg.vpn) } else { adapters::default_route() }
+    }
+
     // A port request or a name lookup can take several seconds. Don't act on
     // the old adapter after waiting, even if its address is still present.
     fn still_current(&self, a: &Adapter) -> bool {
-        let now = if self.cfg.require_vpn { adapters::find(&self.cfg.vpn) } else { adapters::default_route() };
+        let now = self.way_now();
         now.is_some_and(|v| Self::vpn_usable(&v) && Self::same_route(a, &v))
             && !self.sleep_announced && power::counts() == self.power_counts
             && power::asleep_ms().saturating_sub(self.asleep_ms) <= 2000
@@ -3063,6 +3103,8 @@ impl Supervisor {
 
     /// Closes everything: no listening, no connections, paused.
     fn go_quiet(&mut self) {
+        // Also before sleep, and when the VPN changed: whoever asked for a port then gets no answer.
+        self.port_ask = None;
         // From here on nothing is shared, so that time doesn't count.
         for t in self.torrents.values_mut() {
             t.n[at::SHARED_FOR] = t.shared_for();
@@ -3093,11 +3135,19 @@ impl Supervisor {
 
     /// None while it's still being asked. The answer can take many seconds, and nobody has to wait for it here.
     fn natpmp_round(&mut self, a: &Adapter) -> Option<Result<u16, natpmp::Error>> {
-        let to = (a.ipv4[0], a.if_index, self.gateway(a), self.local_port);
-        if self.port_ask.as_ref().is_none_or(|p| p.to != to) {
+        let gw = self.gateway(a);
+        if !self.port_ask.as_ref().is_some_and(|p| p.fits(a, gw, self.local_port)) {
             // An answer to another question, from before the VPN changed for example, counts for nothing.
-            self.port_ask = Some(PortAsk::new(to, self.test_endpoint));
-            return None;
+            self.port_ask = None;
+            // The one before ends within a moment. Until then nobody else asks.
+            let busy = Busy::new(&self.port_busy)?;
+            return match PortAsk::new(a, gw, self.local_port, self.test_endpoint, busy) {
+                Ok(p) => {
+                    self.port_ask = Some(p);
+                    None
+                }
+                Err(e) => Some(Err(natpmp::Error::Socket(e))),
+            };
         }
         let answer = match self.port_ask.as_ref()?.answer.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return None,
@@ -3105,6 +3155,10 @@ impl Supervisor {
             Err(mpsc::TryRecvError::Disconnected) => Err(natpmp::Error::NoAnswer),
         };
         self.port_ask = None;
+        // Gone or changed since we looked: the next look at everything sees that too, and asks again.
+        if answer.is_ok() && !self.still_current(a) {
+            return None;
+        }
         Some(answer.map(|x| self.port_given(x)))
     }
 
@@ -3266,6 +3320,10 @@ impl Supervisor {
         if let Err(e) = self.start_worker() {
             self.no_start(&e);
         }
+        self.go_on()
+    }
+
+    fn go_on(&mut self) -> i32 {
         loop {
             let file = self.home.join("stop");
             // Somebody waits for an answer: look more often.
@@ -3461,9 +3519,8 @@ impl Supervisor {
 
         self.chores();
 
-        // The VPN, looked up fresh every tick. With "Only download through a VPN" off, whatever
-        // Windows uses for the internet takes its place.
-        let found = if self.cfg.require_vpn { adapters::find(&self.cfg.vpn) } else { adapters::default_route() };
+        // The VPN, looked up fresh every tick.
+        let found = self.way_now();
         let usable = found.as_ref().map(Self::vpn_usable).unwrap_or(false);
         self.vpn_replaced = self.cfg.require_vpn && found.is_none() && adapters::replaced(&self.cfg.vpn, &adapters::list());
         if let Some(a) = found.as_ref().filter(|_| self.cfg.require_vpn) {
@@ -4875,7 +4932,8 @@ mod attack {
         };
         let (a, mut s) = (adapter(Ipv4Addr::LOCALHOST), victim());
         s.cfg.natpmp_gateway = Some(gw);
-        let silent = std::net::UdpSocket::bind((gw, 5351)).unwrap();
+        s.made_up = Some(Some(a.clone()));
+        let silent = super::port_beside::opened(gw);
         let start = Instant::now();
         assert!(s.natpmp_round(&a).is_none() && s.natpmp_round(&a).is_none());
         assert!(start.elapsed() < Duration::from_millis(400), "{:?}", start.elapsed());
@@ -4927,7 +4985,10 @@ mod attack {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!s.port_ask.as_mut().unwrap().just_answered(), "said once");
-        let second = wait(&mut s, &adapter(Ipv4Addr::new(127, 0, 0, 5)));
+        let other = adapter(Ipv4Addr::new(127, 0, 0, 5));
+        s.made_up = Some(Some(other.clone()));
+        let second = wait(&mut s, &other);
+        s.made_up = Some(Some(a.clone()));
         assert!(first != second, "{first} {second}");
         // Asleep or without the VPN, nothing asks.
         assert!(s.natpmp_round(&a).is_none() && s.port_ask.is_some());
@@ -5109,5 +5170,394 @@ mod box_rights {
         assert!(sandbox::has_own(&d, &sid).unwrap() && !icacls(&[]).contains("(I)"));
         sandbox::revoke(&d, &sid).unwrap();
         assert_eq!(icacls(&[]), before);
+    }
+}
+
+/// The port, asked for with a made-up VPN (this PC's own loopback), a made-up gateway on it and nobody in the box.
+#[cfg(test)]
+mod port_beside {
+    use super::*;
+    use std::net::{SocketAddr, UdpSocket};
+
+    #[derive(Clone, Copy, Debug)]
+    struct Asked {
+        at: Instant,
+        from: SocketAddr,
+        op: u8,
+        lease: u32,
+    }
+
+    /// A gateway that notes every question and answers as it's told: after so long, with that port. None: silence.
+    struct Gateway {
+        at: Ipv4Addr,
+        asked: Arc<Mutex<Vec<Asked>>>,
+        end: Arc<AtomicBool>,
+        t: Option<std::thread::JoinHandle<()>>,
+    }
+
+    /// Some filters on a PC (seen here) swallow whatever the first one says to a door that has just been opened.
+    pub fn opened(at: Ipv4Addr) -> UdpSocket {
+        let sock = UdpSocket::bind((at, 5351)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let heard = (0..25).any(|_| {
+            let knock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            knock.send_to(&[0], (at, 5351)).unwrap();
+            sock.recv_from(&mut [0u8; 64]).is_ok()
+        });
+        assert!(heard, "nothing gets to {at}");
+        sock
+    }
+
+    impl Gateway {
+        fn new(last: u8, how: impl Fn(Asked) -> Option<(Duration, u16)> + Send + 'static) -> Gateway {
+            let at = Ipv4Addr::new(127, 0, 0, last);
+            let sock = opened(at);
+            sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+            let (asked, end) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+            let (list, stop, start) = (asked.clone(), end.clone(), Instant::now());
+            let t = std::thread::spawn(move || {
+                let mut later = Vec::<(Instant, [u8; 16], SocketAddr)>::new();
+                let mut buf = [0u8; 64];
+                while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
+                    if let Ok((12, from)) = sock.recv_from(&mut buf) {
+                        let q = Asked { at: Instant::now(), from, op: buf[1], lease: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]) };
+                        list.lock().unwrap().push(q);
+                        let known = later.iter().any(|l| l.2 == from && l.1[1] == 128 + q.op);
+                        if let Some((wait, port)) = how(q).filter(|_| !known) {
+                            let mut r = [0u8; 16];
+                            r[1] = 128 + q.op;
+                            r[8..10].copy_from_slice(&buf[4..6]);
+                            r[10..12].copy_from_slice(&port.to_be_bytes());
+                            r[15] = 60;
+                            later.push((q.at + wait, r, from));
+                        }
+                    }
+                    later.retain(|(due, r, to)| {
+                        let wait = *due > Instant::now();
+                        if !wait {
+                            let _ = sock.send_to(r, to);
+                        }
+                        wait
+                    });
+                }
+            });
+            Gateway { at, asked, end, t: Some(t) }
+        }
+        fn asked(&self) -> Vec<Asked> {
+            self.asked.lock().unwrap().clone()
+        }
+        /// Every round comes from a place of its own.
+        fn places(&self, t: Instant) -> usize {
+            self.asked().iter().filter(|q| q.at > t).map(|q| q.from).collect::<HashSet<_>>().len()
+        }
+        fn since(&self, t: Instant) -> usize {
+            self.asked().iter().filter(|q| q.at > t).count()
+        }
+    }
+
+    impl Drop for Gateway {
+        fn drop(&mut self) {
+            self.end.store(true, Ordering::SeqCst);
+            let _ = self.t.take().unwrap().join();
+        }
+    }
+
+    fn vpn(ip: Ipv4Addr) -> Adapter {
+        let mut a = adapters::list().into_iter().find(|a| a.ipv4.contains(&Ipv4Addr::LOCALHOST)).unwrap();
+        a.ipv4 = vec![ip];
+        a.up = true;
+        a
+    }
+
+    /// Somebody in the box who only listens to what's said.
+    struct Said {
+        lines: Receiver<String>,
+        all: Vec<String>,
+        _open: mpsc::SyncSender<(usize, Option<FromWorker>)>,
+    }
+    impl Said {
+        fn has(&mut self, what: &str) -> bool {
+            self.all.extend(self.lines.try_iter().map(|l| match ToWorker::decode(&l) {
+                Some(ToWorker::Settings(s)) => s,
+                _ => l,
+            }));
+            self.all.iter().any(|l| l.contains(what))
+        }
+    }
+
+    fn ready(gw: &Gateway, a: &Adapter) -> (Supervisor, Said) {
+        let home = std::env::temp_dir().join(format!("honryuu-port-{}-{}", std::process::id(), rand::u16()));
+        fs::create_dir_all(home.join("torrents")).unwrap();
+        let cfg = Config { download_dir: home.join("downloads"), dht: false, natpmp_gateway: Some(gw.at), ..Config::default() };
+        let exe = home.join("none.exe");
+        let mut s = Supervisor::new(home, cfg, exe, false, None).unwrap();
+        s.made_up = Some(Some(a.clone()));
+        s.power_counts = power::counts();
+        s.asleep_ms = power::asleep_ms();
+        let (lines, heard) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(16);
+        s.worker = Some(WorkerConn { boxed: sandbox::Boxed::nobody(), rx, waiting: Arc::default(), lines, unsent: Arc::default(), owes: None, stuck: false });
+        (s, Said { lines: heard, all: Vec::new(), _open: tx })
+    }
+
+    /// Works, with this port, and it's time to ask again.
+    fn up(s: &mut Supervisor, a: &Adapter, port: Option<u16>) {
+        s.vpn = Some(a.clone());
+        s.port = port;
+        s.set_state(State::Up, "test");
+        s.last_renew = Instant::now() - Duration::from_secs(3600);
+    }
+
+    /// Looks at everything again and again, like the loop does. The longest look comes back.
+    fn look(s: &mut Supervisor, most: u64, mut done: impl FnMut(&mut Supervisor) -> bool) -> Duration {
+        let (start, mut longest) = (Instant::now(), Duration::ZERO);
+        while !done(s) {
+            assert!(start.elapsed() < Duration::from_secs(most), "not in {most} s: {:?} port {:?}", s.state, s.port);
+            let t = Instant::now();
+            s.tick();
+            longest = longest.max(t.elapsed());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        longest
+    }
+
+    const QUICK: Duration = Duration::from_millis(1000);
+
+    /// The real loop, and a gateway that takes five seconds. The window asks all the time and always hears back at once.
+    #[test]
+    fn the_window_hears_back_while_the_vpn_thinks() {
+        let gw = Gateway::new(81, |_| Some((Duration::from_millis(2500), 4000)));
+        let a = vpn(Ipv4Addr::LOCALHOST);
+        let (mut s, mut said) = ready(&gw, &a);
+        let (tx, rx) = mpsc::channel();
+        s.window = Some(rx);
+        let window = std::thread::spawn(move || {
+            let (start, mut longest, mut n) = (Instant::now(), Duration::ZERO, 0);
+            while !said.has("announce_port=4000") {
+                assert!(start.elapsed() < Duration::from_secs(25), "no port");
+                let (reply, answer) = mpsc::channel();
+                let asked = Instant::now();
+                tx.send(Command::Files { id: "nobody".into(), reply }).unwrap();
+                // It knows no such torrent, so it lets go of the question.
+                assert!(matches!(answer.recv_timeout(Duration::from_secs(20)), Err(mpsc::RecvTimeoutError::Disconnected)));
+                longest = longest.max(asked.elapsed());
+                n += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            tx.send(Command::Quit).unwrap();
+            (start.elapsed(), longest, n)
+        });
+        assert_eq!((s.go_on(), s.port), (0, Some(4000)));
+        let (all, longest, n) = window.join().unwrap();
+        println!("{n} questions in {all:?}, the slowest answer after {longest:?}");
+        assert!(all > Duration::from_secs(5) && longest < QUICK, "{longest:?} of {all:?}");
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// Silence: one round after the other, never two at once, and on without a port, asking less and less often.
+    #[test]
+    fn silence_costs_no_time_and_is_asked_less_and_less() {
+        let gw = Gateway::new(82, |_| None);
+        let a = vpn(Ipv4Addr::LOCALHOST);
+        let (mut s, _said) = ready(&gw, &a);
+        s.no_ports = 3; // silent before: three seconds are enough
+        let longest = look(&mut s, 25, |s| s.state == State::Checking);
+        assert!(longest < QUICK, "{longest:?}");
+        assert_eq!((s.port, s.no_ports), (None, 4));
+        // One round, about UDP. (The tries after the first may be swallowed by a filter on the PC.)
+        let q = gw.asked();
+        assert!(!q.is_empty() && q.iter().all(|q| q.op == 1 && q.lease == 60) && q.iter().all(|x| x.from == q[0].from), "{q:?}");
+        let mut every = Vec::new();
+        for n in 1..8 {
+            s.no_ports = n;
+            every.push(s.renew_every().as_secs());
+        }
+        assert_eq!(every, [45, 90, 180, 360, 720, 720, 720]);
+        // Up and without one: not asked before it's time, and then once more.
+        up(&mut s, &a, None);
+        (s.last_renew, s.no_ports) = (Instant::now(), 4);
+        let t = Instant::now();
+        look(&mut s, 5, |_| t.elapsed() > Duration::from_millis(500));
+        assert_eq!(gw.since(t), 0);
+        s.last_renew -= s.renew_every();
+        look(&mut s, 25, |s| { s.state_since = Instant::now(); s.no_ports == 5 });
+        assert_eq!((gw.places(t), s.state), (1, State::Up));
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// The VPN goes while it's asked, or gets another address, or only another gateway: the answer to that counts for nothing.
+    #[test]
+    fn an_answer_from_before_counts_for_nothing() {
+        // 4999 for every question from before the change, however late it's heard.
+        let now = Arc::new(AtomicBool::new(false));
+        let new = now.clone();
+        let gw = Gateway::new(83, move |_| Some(if new.load(Ordering::SeqCst) { (Duration::from_millis(20), 4001) } else { (Duration::from_millis(400), 4999) }));
+        let a = vpn(Ipv4Addr::LOCALHOST);
+        let mut same_address = a.clone();
+        same_address.gateways = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 99))];
+        for (gone, then) in [(true, a.clone()), (false, vpn(Ipv4Addr::new(127, 0, 0, 6))), (false, same_address)] {
+            now.store(false, Ordering::SeqCst);
+            let (mut s, mut said) = ready(&gw, &a);
+            up(&mut s, &a, Some(4000));
+            let t = Instant::now();
+            s.tick();
+            assert!(s.port_ask.is_some());
+            while gw.since(t) == 0 {
+                assert!(t.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Asked, and answered already if it has only changed, but nobody looked.
+            std::thread::sleep(Duration::from_millis(if gone { 100 } else { 1500 }));
+            let changed = Instant::now();
+            if gone {
+                s.made_up = Some(None);
+                s.tick();
+                assert_eq!(s.state, State::NoVpn);
+                assert!(s.port_ask.is_none());
+                std::thread::sleep(Duration::from_millis(1500));
+                s.tick();
+                assert_eq!(gw.since(changed), 0, "asked on without the VPN");
+            }
+            now.store(true, Ordering::SeqCst);
+            s.made_up = Some(Some(then));
+            let longest = look(&mut s, 20, |s| s.state == State::Checking);
+            assert!(longest < QUICK, "{longest:?}");
+            assert_eq!(s.port, Some(4001));
+            assert!(said.has("announce_port=4001") && !said.has("4999"));
+            fs::remove_dir_all(&s.home).unwrap();
+        }
+    }
+
+    /// Ready to be used, and at that moment the VPN is gone: nothing of the answer stays.
+    #[test]
+    fn the_vpn_is_checked_once_more_before_an_answer_is_used() {
+        let gw = Gateway::new(84, |_| Some((Duration::ZERO, 4002)));
+        let a = vpn(Ipv4Addr::LOCALHOST);
+        let (mut s, _said) = ready(&gw, &a);
+        s.vpn = Some(a.clone());
+        s.saved_port = 1;
+        let ours = s.local_port;
+        assert!(s.natpmp_round(&a).is_none());
+        let t = Instant::now();
+        while !s.port_ask.as_mut().unwrap().just_answered() {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.made_up = Some(None);
+        assert!(s.natpmp_round(&a).is_none() && s.port_ask.is_none());
+        assert_eq!((s.port, s.local_port, s.saved_port, s.natpmp_epoch), (None, ours, 1, None));
+        // And one that lay around for a minute is asked for again.
+        s.made_up = Some(Some(a.clone()));
+        assert!(s.natpmp_round(&a).is_none());
+        let t = Instant::now();
+        while !s.port_ask.as_mut().unwrap().just_answered() {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.port_ask.as_mut().unwrap().since -= Duration::from_secs(60);
+        assert!(s.natpmp_round(&a).is_none() && s.port_ask.as_ref().unwrap().since.elapsed() < Duration::from_secs(10));
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// Everything closes before sleep, the question too, and it isn't asked any further.
+    #[test]
+    fn nothing_is_asked_once_it_went_quiet() {
+        // UDP is answered just after everything closed: the question about TCP doesn't follow any more.
+        let gw = Gateway::new(85, |_| Some((Duration::from_millis(330), 4003)));
+        let a = vpn(Ipv4Addr::LOCALHOST);
+        let (mut s, _said) = ready(&gw, &a);
+        up(&mut s, &a, Some(4000));
+        s.tick();
+        let t = Instant::now();
+        while gw.asked().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        (s.sleep_announced, s.sleep_at) = (true, Instant::now());
+        s.go_quiet();
+        let quiet = Instant::now();
+        while quiet.elapsed() < Duration::from_millis(2500) {
+            s.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(gw.since(quiet), 0, "{:?}", gw.asked());
+        assert_eq!((s.port, s.port_ask.is_none()), (Some(4000), true));
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// The VPN hands out another port at a renewal: it's told on, and nothing else stops.
+    #[test]
+    fn another_port_at_a_renewal() {
+        let gw = Gateway::new(86, |_| Some((Duration::from_millis(700), 4004)));
+        let a = vpn(Ipv4Addr::LOCALHOST);
+        let (mut s, mut said) = ready(&gw, &a);
+        up(&mut s, &a, Some(4000));
+        let longest = look(&mut s, 20, |s| { s.state_since = Instant::now(); s.port == Some(4004) });
+        assert!(longest < QUICK, "{longest:?}");
+        assert_eq!((s.state, s.renewals, s.renew_failures), (State::Up, 1, 0));
+        assert!(said.has("announce_port=4004") && s.last_renew.elapsed() < Duration::from_secs(5));
+        let q = gw.asked();
+        assert_eq!(q.iter().map(|q| q.op).collect::<BTreeSet<_>>(), BTreeSet::from([1, 2]));
+        assert!(q.iter().all(|x| x.lease == 60 && x.from == q[0].from));
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// A VPN that changes all the time: always only one thread, and one place that asks.
+    #[test]
+    fn never_two_at_once() {
+        let gw = Gateway::new(87, |_| None);
+        let (a, b) = (vpn(Ipv4Addr::LOCALHOST), vpn(Ipv4Addr::new(127, 0, 0, 7)));
+        let (mut s, _said) = ready(&gw, &a);
+        let t = Instant::now();
+        let mut rounds = 0;
+        while t.elapsed() < Duration::from_millis(1500) {
+            let _ = s.natpmp_round(if rounds % 2 == 0 { &a } else { &b });
+            rounds += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let places = gw.asked().iter().map(|q| q.from).collect::<HashSet<_>>().len();
+        println!("{rounds} changes, {places} rounds");
+        // One ends within a tenth of a second at most, but not before it looked.
+        assert!(rounds > 30 && places >= 2 && places <= rounds / 2, "{places} of {rounds}");
+        s.port_ask = None;
+        let t = Instant::now();
+        while s.port_busy.load(Ordering::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// Closing in the middle waits for no answer. The port it has is given back, and that's the last thing said.
+    #[test]
+    fn quitting_in_the_middle() {
+        for had in [None, Some(4000)] {
+            let gw = Gateway::new(88, |q| (q.lease == 0).then_some((Duration::ZERO, 1)));
+            let a = vpn(Ipv4Addr::LOCALHOST);
+            let (mut s, _said) = ready(&gw, &a);
+            let (tx, rx) = mpsc::channel();
+            s.window = Some(rx);
+            up(&mut s, &a, had);
+            let asked = gw.asked.clone();
+            let window = std::thread::spawn(move || {
+                let start = Instant::now();
+                while asked.lock().unwrap().is_empty() {
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                tx.send(Command::Quit).unwrap();
+                Instant::now()
+            });
+            s.go_on();
+            let quit = window.join().unwrap();
+            println!("closed after {:?}", quit.elapsed());
+            assert!(quit.elapsed() < Duration::from_millis(3000), "{:?}", quit.elapsed());
+            std::thread::sleep(Duration::from_millis(800));
+            // One question may have been on its way when it was told to close.
+            let after: Vec<_> = gw.asked().into_iter().filter(|q| q.at > quit + Duration::from_millis(100)).map(|q| (q.op, q.lease)).collect();
+            assert_eq!(after, if had.is_some() { vec![(1, 0), (2, 0)] } else { vec![] });
+            fs::remove_dir_all(&s.home).unwrap();
+        }
     }
 }

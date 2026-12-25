@@ -378,6 +378,15 @@ impl Boxed {
     }
 }
 
+#[cfg(test)]
+impl Boxed {
+    /// Nobody in the box, and already ended: for tests of what goes on around it.
+    pub fn nobody() -> Boxed {
+        let ended = unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 1, std::ptr::null()) };
+        Boxed { job: Handle(std::ptr::null_mut()), process: Handle(ended), pid: u32::MAX, input: None, output: None }
+    }
+}
+
 impl Drop for Boxed {
     fn drop(&mut self) {
         self.kill();

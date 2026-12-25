@@ -20,6 +20,9 @@
 //!   honryuu-testpeer chain-check <new folder> <honryuu-engine.exe> <adapter>
 //!       the same with everything together: taken names, files two torrents
 //!       have, files that are gone. <adapter>: the id of one that stays on this PC.
+//!   honryuu-testpeer port-check <new folder> <honryuu-engine.exe> <adapter>
+//!       a VPN that never answers when it's asked for a port: does the window hear back at
+//!       once, and does closing wait? <adapter>: the id of one that stays on this PC.
 //!   honryuu-testpeer caller-check <seconds>
 //!       others call and hang up at once, while the ports open and close.
 //!   honryuu-testpeer close-check <new folder> <honryuu-engine.exe> <how many>
@@ -693,6 +696,59 @@ fn hangup_check(seconds: u64) -> Result<(), String> {
         }
     }
     if calls.load(std::sync::atomic::Ordering::Relaxed) < 100 { Err("hardly any call came through: that tests nothing".into()) } else { println!("still there after {rounds} rounds"); Ok(()) }
+}
+
+/// The real download part in its box, and a gateway that never answers (the adapter's own address, so nothing leaves
+/// the PC): the window hears back at once all the time, it goes on without a port, and closing waits for nothing.
+fn port_check(dir: &Path, exe: &Path, adapter: &str) -> Result<(), String> {
+    let home = dir.join("home");
+    fs::create_dir_all(home.join("torrents")).map_err(|e| e.to_string())?;
+    let a = honryuu::adapters::list().into_iter().find(|a| a.guid.eq_ignore_ascii_case(adapter)).ok_or("that adapter isn't there")?;
+    if !a.gateways.is_empty() {
+        return Err("that adapter leads out of this PC: only one without a gateway".into());
+    }
+    let own = *a.ipv4.first().ok_or("that adapter has no address")?;
+    let mut cfg = Config { download_dir: dir.join("downloads"), natpmp: true, natpmp_gateway: Some(own), dht: false, ..Config::default() };
+    cfg.vpn = honryuu::adapters::Fingerprint::of(&a);
+    cfg.save(&home).map_err(|e| e.to_string())?;
+    grant_box(&home, &cfg, exe)?;
+    // Asks like the window does, for a torrent nobody has: the longest time until it lets go of the question.
+    let ask = |r: &Running| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let from = Instant::now();
+        let _ = r.tx.send(Command::Files { id: "nobody".into(), reply: tx });
+        let _ = rx.recv_timeout(Duration::from_secs(20));
+        from.elapsed()
+    };
+    let light = |r: &Running| r.view.lock().unwrap().light.state;
+    let r = Running::start(&home, &cfg, exe);
+    r.until("the box is there", 60, |r| light(r) == "connecting")?;
+    let (start, mut longest, mut n) = (Instant::now(), Duration::ZERO, 0);
+    while light(&r) != "silent" {
+        if start.elapsed() > Duration::from_secs(90) {
+            return Err(format!("it doesn't go on without a port: {}", light(&r)));
+        }
+        longest = longest.max(ask(&r));
+        n += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("on without a port after {:?}; {n} questions meanwhile, the slowest answer after {longest:?}", start.elapsed());
+    if longest > Duration::from_secs(1) {
+        return Err("the window had to wait".into());
+    }
+    r.end(false);
+    for hurry in [false, true] {
+        let r = Running::start(&home, &cfg, exe);
+        r.until("the box is there", 60, |r| light(r) == "connecting")?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let from = Instant::now();
+        r.end(hurry);
+        println!("closed in the middle of asking after {:?}{}", from.elapsed(), if hurry { ", in a hurry" } else { "" });
+        if from.elapsed() > Duration::from_secs(4) {
+            return Err("closing took too long".into());
+        }
+    }
+    Ok(())
 }
 
 fn chain_check(dir: &Path, exe: &Path, adapter: &str) -> Result<(), String> {
@@ -1674,6 +1730,7 @@ fn main() {
         Some("limit-check") if args.len() == 3 => limit_check(Path::new(&args[1]), args[2].parse().unwrap_or(55)),
         Some("look-check") if args.len() == 2 => look_check(Path::new(&args[1])),
         Some("chain-check") if args.len() == 4 => chain_check(Path::new(&args[1]), Path::new(&args[2]), &args[3]),
+        Some("port-check") if args.len() == 4 => port_check(Path::new(&args[1]), Path::new(&args[2]), &args[3]),
         Some("caller-check") if args.len() == 2 => caller_check(args[1].parse().unwrap_or(60)),
         Some("close-check") if args.len() == 4 => close_check(Path::new(&args[1]), Path::new(&args[2]), args[3].parse().unwrap_or(40)),
         Some("relocate-check") if args.len() == 5 => relocate_check(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &args[4]),

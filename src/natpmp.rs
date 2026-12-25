@@ -132,6 +132,10 @@ fn exchange(sock: &UdpSocket, gw: Ipv4Addr, req: &[u8], want_op: u8, want_len: u
     let to = SocketAddr::V4(SocketAddrV4::new(gw, 5351));
     let mut wait = Duration::from_millis(250);
     for _ in 0..4 {
+        // Once it's over nothing more goes out, not even the first try.
+        if leaving.asked() {
+            return Err(Error::NoAnswer);
+        }
         sock.send_to(req, to).map_err(Error::Socket)?;
         let deadline = std::time::Instant::now() + wait;
         loop {
