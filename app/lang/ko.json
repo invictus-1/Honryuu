@@ -579,7 +579,7 @@
   "There's no list of qBittorrent on this PC, or nothing is in it.": "이 PC에 qBittorrent 목록이 없거나 목록이 비어 있어요.",
   "One step in qBittorrent first": "먼저 qBittorrent에서 한 가지를 바꿔야 해요",
   "Your qBittorrent keeps its list in a database that Honryuu can't read yet. It can switch back by itself:": "사용 중인 qBittorrent는 Honryuu가 아직 읽을 수 없는 데이터베이스에 목록을 보관해요. qBittorrent에서 직접 되돌릴 수 있어요.",
-  "Open qBittorrent, then Tools, Options, Advanced. Set \"Resume data storage type\" to \"Fastresume files\". Close qBittorrent, open it once more, close it again, and look again here.": "qBittorrent를 열고 도구, 옵션, 고급(Tools, Options, Advanced)으로 이동하세요. “Resume data storage type”을 “Fastresume files”로 설정하세요. qBittorrent를 닫고, 한 번 더 열었다가 다시 닫은 다음 여기에서 다시 살펴보세요.",
+  "Open qBittorrent, then Tools, Options, Advanced. Set \"Resume data storage type\" to \"Fastresume files\". Close qBittorrent, open it once more, close it again, and look again here.": "qBittorrent를 열고 도구, 옵션, 고급(Tools, Options, Advanced)으로 이동하세요. “이어받기 데이터 저장소 유형”(Resume data storage type)을 “Fastresume 파일”(Fastresume files)로 설정하세요. qBittorrent를 닫고, 한 번 더 열었다가 다시 닫은 다음 여기에서 다시 살펴보세요.",
   "Ready to come over": "가져올 준비 완료",
   "Private torrents": "비공개 토렌트",
   "Many private sites only allow certain apps and may lock your account over another one. Look at the site's rules before you tick them.": "많은 비공개 사이트는 특정 앱만 허용하며, 다른 앱을 쓰면 계정을 잠글 수 있어요. 선택하기 전에 사이트 규칙을 확인하세요.",

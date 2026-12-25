@@ -579,7 +579,7 @@
   "There's no list of qBittorrent on this PC, or nothing is in it.": "Auf diesem PC gibt es keine Liste von qBittorrent, oder sie ist leer.",
   "One step in qBittorrent first": "Zuerst ein Schritt in qBittorrent",
   "Your qBittorrent keeps its list in a database that Honryuu can't read yet. It can switch back by itself:": "Dein qBittorrent bewahrt seine Liste in einer Datenbank auf, die Honryuu noch nicht lesen kann. Es kann von selbst zurückwechseln:",
-  "Open qBittorrent, then Tools, Options, Advanced. Set \"Resume data storage type\" to \"Fastresume files\". Close qBittorrent, open it once more, close it again, and look again here.": "Öffne qBittorrent, dann die Optionen und dort den Bereich „Erweitert“ (Tools, Options, Advanced). Stelle „Resume data storage type“ auf „Fastresume files“. Schließe qBittorrent, öffne es noch einmal, schließe es wieder und sieh hier noch einmal nach.",
+  "Open qBittorrent, then Tools, Options, Advanced. Set \"Resume data storage type\" to \"Fastresume files\". Close qBittorrent, open it once more, close it again, and look again here.": "Öffne qBittorrent, dann „Werkzeuge“, „Optionen“, „Erweitert“. Stelle „Speichertyp der Fortsetzungsdaten“ (Resume data storage type) auf „Fastresume Dateien“ (Fastresume files). Schließe qBittorrent, öffne es noch einmal, schließe es wieder und sieh hier noch einmal nach.",
   "Ready to come over": "Bereit zum Umziehen",
   "Private torrents": "Private Torrents",
   "Many private sites only allow certain apps and may lock your account over another one. Look at the site's rules before you tick them.": "Viele private Websites erlauben nur bestimmte Apps und sperren vielleicht dein Konto wegen einer anderen. Sieh dir die Regeln der Website an, bevor du sie ankreuzt.",

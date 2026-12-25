@@ -579,7 +579,7 @@
   "There's no list of qBittorrent on this PC, or nothing is in it.": "这台电脑上没有 qBittorrent 的列表，或者列表是空的。",
   "One step in qBittorrent first": "先在 qBittorrent 中完成一步",
   "Your qBittorrent keeps its list in a database that Honryuu can't read yet. It can switch back by itself:": "你的 qBittorrent 将列表保存在 Honryuu 尚不能读取的数据库中。它可以自行切换回来：",
-  "Open qBittorrent, then Tools, Options, Advanced. Set \"Resume data storage type\" to \"Fastresume files\". Close qBittorrent, open it once more, close it again, and look again here.": "打开 qBittorrent，进入“工具 > 选项 > 高级”。将“恢复数据存储类型”（Resume data storage type）设为“快速恢复文件”（Fastresume files）。关闭 qBittorrent，再打开一次，再次关闭，然后在这里重新查看。",
+  "Open qBittorrent, then Tools, Options, Advanced. Set \"Resume data storage type\" to \"Fastresume files\". Close qBittorrent, open it once more, close it again, and look again here.": "打开 qBittorrent，进入“工具 > 设置 > 高级”。将“恢复数据存储类型”（Resume data storage type）设为“快速恢复文件”（Fastresume files）。关闭 qBittorrent，再打开一次，再次关闭，然后在这里重新查看。",
   "Ready to come over": "可以迁移",
   "Private torrents": "私有种子",
   "Many private sites only allow certain apps and may lock your account over another one. Look at the site's rules before you tick them.": "许多私有网站只允许某些应用，使用其他应用可能会导致你的帐户被锁定。勾选之前，请查看网站的规则。",
