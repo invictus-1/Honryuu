@@ -1,12 +1,16 @@
 """Serves the setup's page without installing anything, for design work: http://localhost:4184/
-?remove shows the uninstaller, ?fail lets the work go wrong, ?old an update, ?slow takes its time. /ideas/ are the previews."""
+?remove shows the uninstaller, ?fail lets the work go wrong, ?old an update, ?slow takes its time. /ideas/ are the previews.
+?lang=de in another language, ?lang=long in one with longer words."""
 import http.server
 import json
 import pathlib
 import re
+import sys
 import urllib.parse
 
 ROOT = pathlib.Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT.parent / 'app' / 'dev'))
+import speak
 LOOK = [ROOT / 'ui', ROOT.parent / 'app' / 'ui']
 IDEAS = ROOT.parent / 'notes' / 'installer-ideas'
 TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html; charset=utf-8', '.woff2': 'font/woff2', '.png': 'image/png', '.webp': 'image/webp'}
@@ -30,6 +34,8 @@ class Page(http.server.BaseHTTPRequestHandler):
         body = file.read_bytes()
         if name == 'index.html':
             body = body.replace(b'<script src="waters.js">', b'<script src="mock.js"></script><script src="waters.js">')
+        if name == 'words-now.js':
+            body = speak.words(self.headers, 'setup', 'setup')
         self.send_response(200)
         self.send_header('Content-Type', TYPES.get(file.suffix, 'application/octet-stream'))
         self.send_header('Content-Length', str(len(body)))

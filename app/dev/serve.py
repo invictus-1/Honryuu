@@ -1,9 +1,12 @@
-"""Serves the window's page with made-up torrents, for design work: http://localhost:4183/ui/index.html"""
+"""Serves the window's page with made-up torrents, for design work: http://localhost:4183/ui/index.html
+?lang=de in another language, ?lang=long in one with longer words."""
 import http.server
 import json
 import pathlib
 import re
 import urllib.parse
+
+import speak
 
 ROOT = pathlib.Path(__file__).parent.parent
 TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html; charset=utf-8', '.woff2': 'font/woff2'}
@@ -19,6 +22,8 @@ class Page(http.server.BaseHTTPRequestHandler):
         body = file.read_bytes()
         if path == '/ui/index.html':
             body = body.replace(b'<script src="waters.js">', b'<script src="../dev/mock.js"></script><script src="waters.js">')
+        if path == '/ui/words-now.js':
+            body = speak.words(self.headers, 'words', 'said')
         self.send_response(200)
         self.send_header('Content-Type', TYPES.get(file.suffix, 'application/octet-stream'))
         self.send_header('Content-Length', str(len(body)))

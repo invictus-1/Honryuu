@@ -104,9 +104,13 @@ mod tests {
     #[test]
     fn a_text_in_every_language() {
         for l in 1..TAGS.len() {
-            assert_ne!(tr_in(l, "Starting…"), "Starting…");
+            // In the app's part and in the setup's: both use this file.
+            assert_ne!(tr_in(l, "Open Honryuu"), "Open Honryuu");
             assert_eq!(tr_in(l, "Nobody has||this one"), "Nobody has");
         }
-        assert_eq!((tr_in(0, "{amount}/s||a speed"), tr_in(3, "{amount}/s||a speed")), ("{amount}/s", "{amount}/с"));
+        assert_eq!(tr_in(0, "{amount}/s||a speed"), "{amount}/s");
+        if crate::PART == "native" {
+            assert_eq!(tr_in(3, "{amount}/s||a speed"), "{amount}/с");
+        }
     }
 }

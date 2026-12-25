@@ -40,7 +40,7 @@ impl Made {
         }
         for f in [
             "records.bin", "records.key", "order.txt", "order.txt.tmp", "records.bin.unreadable-1797230000", "feeds.conf", "feeds-found.txt", "feeds-done.txt", "search.conf",
-            "search.conf.tmp", "window password", "firewall lock.txt", "block list", "block list.txt",
+            "search.conf.tmp", "window password", "firewall lock.txt", "block list", "block list.txt", "language",
         ] {
             fs::write(self.p.home.join(f), "x").unwrap();
         }

@@ -13,7 +13,7 @@ body:has(#quick[hidden]) #b-add { margin-right: auto; }
 #menu { width: 212px; flex: none; display: flex; flex-direction: column; padding: 0 0 10px 12px; transition: width .35s var(--out); overflow: hidden; }
 #menu .scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; }
 #menu h4 { margin: 12px 10px 5px; padding-top: 11px; border-top: 1px solid rgb(var(--tint) / .071); font: 600 14px var(--serif); color: var(--soft); min-height: 1px; }
-.mi { position: relative; display: flex; align-items: center; gap: 11px; width: 100%; height: 32px; padding: 0 10px; border-radius: 10px; color: var(--soft); text-align: left; transition: background .18s, color .18s; }
+.mi { position: relative; display: flex; align-items: center; gap: 9px; width: 100%; height: 32px; padding: 0 10px; border-radius: 10px; color: var(--soft); text-align: left; transition: background .18s, color .18s; }
 .mi:focus-visible { outline-offset: -2px; }
 .mi svg { width: 18px; height: 18px; flex: none; transition: transform .3s var(--out); }
 .mi .dot { width: 9px; height: 9px; margin: 0 4.500px; border-radius: 50%; flex: none; }
@@ -41,7 +41,7 @@ body.narrow #menu .fold svg { transform: rotate(180deg); }
 .tag { display: inline-flex; align-items: center; gap: 6px; max-width: 160px; height: 28px; padding: 0 11px 0 10px; border-radius: 14px; color: var(--soft); box-shadow: inset 0 0 0 1px rgb(var(--tint) / .14); white-space: nowrap; overflow: hidden; }
 .tag[aria-pressed="true"] { color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--water); }
 .tag i { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.field.tagname { width: 130px; height: 28px; text-align: left; font-variant-numeric: normal; }
+.field.tagname { width: 150px; height: 28px; text-align: left; font-variant-numeric: normal; }
 .chip i, .menu .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .menu { max-height: calc(100vh - 16px); overflow-y: auto; }
 .menu button { justify-content: flex-start; align-items: center; gap: 10px; }
@@ -185,6 +185,13 @@ body.waits .bar i { animation-play-state: paused; filter: saturate(.35); }
   #menu { width: 62px; }
   #menu :is(.n, .c, h4 span, .fold) { display: none; }
   #find { width: 130px; }
+}
+/* The smallest window: what's for a chosen torrent is in its own menu and at the side, so the settings stay in reach. */
+@media (max-width: 960px) {
+  #quick > :nth-child(n+4) { display: none; }
+  #bar { gap: 4px; padding-inline: 14px; }
+  #sort { max-width: 158px; padding-inline: 10px 4px; }
+  #find { min-width: 84px; width: 104px; }
 }
 body.narrow #menu .scroll::-webkit-scrollbar { width: 0; }
 @media (max-width: 1020px) { #menu .scroll::-webkit-scrollbar { width: 0; } }

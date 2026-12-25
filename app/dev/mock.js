@@ -35,7 +35,7 @@
     if (what === "limit") looked([sample("River survey", k)]);
     if (what === "limits") looked([sample("River survey", k), sample("Notes", 2)]);
     if (what === "toasts") {
-      toast("bad", "Your watched folder can't be read right now. Honryuu keeps looking for it. If it was on a USB stick or a network drive, connect it again, or choose another folder in the settings.", 1e9);
+      toast("bad", S("Your watched folder can't be read right now. Honryuu keeps looking for it."), 1e9);
       toast("bad", "A_very_long_name.that.goes.on.and.on.without.any.spaces.so.that.it.has.to.be.cut.somewhere.in.the.middle.of.nowhere.2026.mkv, in your watched folder: That isn't a torrent.", 1e9);
       toast("info", "“Some Series, Season 1” waits until you've seen its files and chosen which ones to download.", 1e9);
       toast("good", "Finished: Big Buck Bunny 2008 1080p", 1e9);
@@ -52,7 +52,7 @@
     rev: 1, running: true, on: ask.get("feeds") !== "off", start: false, minutes: 30, vpn: ask.get("feedvpn") || "up",
     feeds: [
       { id: 1, on: true, host: "feeds.example.org", busy: false, ok: now - 420, said: "", entries: Array.from({ length: 24 }, (_, i) => entry(i)) },
-      { id: 2, on: true, host: "tracker.example.net", busy: false, ok: 0, said: "Its site answered too slowly.", entries: [] },
+      { id: 2, on: true, host: "tracker.example.net", busy: false, ok: 0, said: "Its site couldn't be reached.", entries: [] },
       { id: 3, on: false, host: "another-site-with-a-rather-long-name.example.com", busy: false, ok: now - 90000, said: "", entries: Array.from({ length: 3 }, (_, i) => entry(i + 30)) },
     ],
     rules: [{ id: 1, on: true, name: "Field recordings", must: "field recordings", not: "sample", whole: true, feeds: [1], min: 0, max: 4000, day: 5, doubles: true }, { id: 2, on: false, name: "", must: "1080p", not: "", whole: false, feeds: [], min: 500, max: 0, day: 2, doubles: true }],

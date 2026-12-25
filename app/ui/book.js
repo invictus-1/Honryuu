@@ -11,9 +11,9 @@ const day0 = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
 const RANGES = [
   ["hour", T("This hour"), T("The last 24 hours")],
   ["today", T("Today"), T("Today, hour by hour")],
-  ["week", "7 days", T("The last 7 days")],
-  ["month", "30 days", T("The last 30 days")],
-  ["year", "12 months", T("The last 12 months")],
+  ["week", T("7 days"), T("The last 7 days")],
+  ["month", T("30 days"), T("The last 30 days")],
+  ["year", T("12 months"), T("The last 12 months")],
   ["all", T("All time"), T("All time")],
 ];
 if (!RANGES.some(r => r[0] === range)) range = "week";
@@ -154,7 +154,7 @@ function chart(title, cols, per, grow) {
 function askForgetStats() {
   box(close => [
     h("h2", {}, T("Start counting from zero?")), h("p", {}, T("All statistics so far are deleted, with the totals from qBittorrent if you brought them. This can't be undone. Your history and torrents stay.")),
-    h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, T("Keep them")), h("button.bad", { onclick: () => { close(); invoke("forget_stats").then(() => showStats()).catch(bad); } }, "Delete")),
+    h("footer", {}, h("span.left"), h("button.plain", { onclick: close }, T("Keep them")), h("button.bad", { onclick: () => { close(); invoke("forget_stats").then(() => showStats()).catch(bad); } }, T("Delete"))),
   ]);
 }
 

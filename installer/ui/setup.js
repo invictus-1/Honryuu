@@ -13,7 +13,7 @@ canvas.height = H * dpr;
 ctx.scale(dpr, dpr);
 const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-let now = "", T = 0, last = 0, began = 0, water = WATERS[0];
+let now = "", time = 0, last = 0, began = 0, water = WATERS[0];
 /** What's really done, and what the picture shows. It never runs ahead of the real work. */
 let real = 0, shown = 0, after = null, open = false;
 
@@ -28,7 +28,7 @@ const panel = s => $(`.panel[data-s=${s}]`);
 
 function go(s) {
   now = s;
-  began = T;
+  began = time;
   shown = 0;
   $$(".panel").forEach(p => { p.inert = p.dataset.s !== s; });
   $("#waters0").inert = s !== "welcome";
@@ -55,16 +55,16 @@ function tick(ms) {
   // On a slow PC the picture takes larger steps, but nobody waits longer.
   const gone = Math.min(1, (ms - last) / 1000), dt = Math.min(.05, gone);
   last = ms;
-  T += gone;
+  time += gone;
   if (working()) {
-    const secs = calm ? 1.5 : IDEA.secs[now], x = Math.min(1, (T - began) / secs);
+    const secs = calm ? 1.5 : IDEA.secs[now], x = Math.min(1, (time - began) / secs);
     // After the real work has waited somewhere, the picture catches up instead of jumping.
     const p = Math.max(shown, Math.min(real, shown + gone * 1.8 / secs, x < 1 ? x * x * (3 - 2 * x) * .35 + x * .65 : 1));
     if (p !== shown) { shown = p; write(p); draw(() => IDEA.progress(p)); }
     if (p >= 1 && after) { const f = after; after = null; f(); }
   }
   ctx.clearRect(0, 0, W, H);
-  draw(() => IDEA.frame(T, dt));
+  draw(() => IDEA.frame(time, dt));
 }
 
 function wear(w) {
