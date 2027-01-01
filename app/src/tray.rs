@@ -271,8 +271,11 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
             if fits {
                 shown = now;
             } else if !state.closing.load(Ordering::SeqCst) {
-                app.remove_tray_by_id(ID);
-                if put_up(&app, &menu, &now).is_err() && !told {
+                // The same one signs in again, and the next round writes on it. Never a new one in its
+                // place: Tauri keeps a removed one alive, and every new taskbar would show that too.
+                if let Some(t) = app.tray_by_id(ID) {
+                    let _ = (t.set_visible(false), t.set_visible(true));
+                } else if put_up(&app, &menu, &now).is_err() && !told {
                     told = true;
                     note(Problem::ClockIcon, Detail::None);
                 }
